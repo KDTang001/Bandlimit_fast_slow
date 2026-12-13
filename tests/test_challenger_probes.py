@@ -548,3 +548,253 @@ def test_probe4_regression_event_b_exact_0_30_boundary():
     res_31 = rm.evaluate_event_b(0, 1, predicted_cleared_cids=range(100), real_cleared_cids=range(69), disconnected_steps=5)
     assert res_31.triggered and res_31.force_replan
     assert res_31.memory_entry is not None and len(res_31.memory_entry) <= 30
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 Post-Fix Regression Probes: Eval Invariants, RDV Gating, lambda_dev
+# ---------------------------------------------------------------------------
+
+
+def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
+    """Verify 144-row eval_episodes.csv LLM accounting, zero wait, and RDV gating."""
+    ep_path = os.path.join(PROJECT_ROOT, "results", "eval_episodes.csv")
+    with open(ep_path, "r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 144
+
+    by_cell = defaultdict(list)
+    for r in rows:
+        lc = int(r["llm_calls"])
+        l_ok = int(r["llm_success_calls"])
+        l_fb = int(r["llm_fallback_calls"])
+        assert lc == l_ok + l_fb
+        assert float(r["blocking_wait_ratio"]) == 0.0
+        by_cell[(r["config"], r["regime"])].append(r)
+
+    # RDV switch events must be 0 in IR2, Heuristic-FS, w/o Slow-RDV, and Ours-ideal
+    for cfg in ("IR2", "Heuristic-FS", "w/o Slow-RDV"):
+        for reg in ("ideal", "range_25m", "range_12m_drop50", "range_8m_blackout30"):
+            assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, reg)]) == 0
+    assert sum(int(x["rdv_switch_events"]) for x in by_cell[("Ours", "ideal")]) == 0
+
+    # Ours constrained regimes must exhibit real RDV transitions
+    for reg in ("range_25m", "range_12m_drop50", "range_8m_blackout30"):
+        assert sum(int(x["rdv_switch_events"]) for x in by_cell[("Ours", reg)]) > 0
+
+
+def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
+    """Verify RDV stability when hub frontier_count==0, ideal exclusion, and sync/15-step exits."""
+    from planner.mock_slow_planner import SlowPlan
+
+    hybrid_maps = sorted(glob.glob(os.path.join(PROJECT_ROOT, "DungeonMaps", "test", "hybrid", "*.png")))
+    assert hybrid_maps
+    map_path = hybrid_maps[0]
+
+    # (a) Hub frontier_count == 0 stability over steps 1..14 and max 15-step exit
+    cfg_25 = FSConfig.for_regime("range_25m")
+    env = FastSlowEnv(
+        map_path=map_path,
+        n_agent=3,
+        regime="range_25m",
+        fs_config=cfg_25,
+        seed=101,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    for k in (1, 2):
+        env.robot_positions[k] = np.array(
+            [
+                min(env.map_w - 20.0, env.robot_positions[0][0] + 220.0),
+                min(env.map_h - 20.0, env.robot_positions[0][1] + 220.0),
+            ],
+            dtype=np.float64,
+        )
+    env.prepare_step_observations()
+    tm0 = env.topo_managers[0]
+    hub_cid = sorted(tm0.communities.keys())[0]
+    tm0.communities[hub_cid].frontier_count = 0
+    env.unsynced_cells[0] = int(env.map_area * 0.05)
+    env.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "matched_cid": hub_cid,
+        "unsynced_gain_lvl": 5,
+        "target_coord": tuple(tm0.communities[hub_cid].centroid),
+    }
+
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[hub_cid],
+            rendezvous_hub=hub_cid,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="probe_rdv",
+            macro_path=[tuple(tm0.communities[hub_cid].centroid)],
+            created_step=0,
+        ),
+        step=0,
+    )
+    assert env.current_plans[0].mode == "RENDEZVOUS"
+
+    for st in range(1, 15):
+        env.step_count = st
+        tm0.communities[hub_cid].frontier_count = 0
+        env._update_communities_and_slow_plans()
+        assert env.current_plans[0].mode == "RENDEZVOUS"
+
+    env.step_count = 15
+    env._update_communities_and_slow_plans()
+    assert env.current_plans[0].mode == "EXPLORE"
+    assert any(e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "max_rdv_steps" for e in env.events_log)
+
+    # (b) ideal regime exclusion
+    cfg_id = FSConfig.for_regime("ideal")
+    env_id = FastSlowEnv(
+        map_path=map_path,
+        n_agent=3,
+        regime="ideal",
+        fs_config=cfg_id,
+        seed=101,
+        enable_lipschitz_portal=False,
+    )
+    env_id.prepare_step_observations()
+    hub_id = sorted(env_id.topo_managers[0].communities.keys())[0]
+    env_id.unsynced_cells[0] = int(env_id.map_area * 0.05)
+    env_id.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[hub_id],
+            rendezvous_hub=hub_id,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=True,
+            reason_summary="probe_ideal",
+            macro_path=[(50.0, 50.0)],
+        ),
+        step=0,
+    )
+    assert env_id.current_plans[0].mode == "EXPLORE"
+    assert env_id.current_plans[0].rendezvous_hub is None
+    assert not env_id.awaiting_first_comm_switch[0]
+
+    # (c) HIGH_BW sync completion exit from RENDEZVOUS -> EXPLORE
+    env_sync = FastSlowEnv(
+        map_path=map_path,
+        n_agent=3,
+        regime="range_25m",
+        fs_config=cfg_25,
+        seed=101,
+        enable_lipschitz_portal=False,
+    )
+    for k in (1, 2):
+        env_sync.robot_positions[k] = np.array(
+            [
+                min(env_sync.map_w - 20.0, env_sync.robot_positions[0][0] + 220.0),
+                min(env_sync.map_h - 20.0, env_sync.robot_positions[0][1] + 220.0),
+            ],
+            dtype=np.float64,
+        )
+    env_sync.prepare_step_observations()
+    hub_s = sorted(env_sync.topo_managers[0].communities.keys())[0]
+    env_sync.unsynced_cells[0] = int(env_sync.map_area * 0.05)
+    env_sync.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "matched_cid": hub_s,
+        "unsynced_gain_lvl": 5,
+        "target_coord": tuple(env_sync.topo_managers[0].communities[hub_s].centroid),
+    }
+    env_sync.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[hub_s],
+            rendezvous_hub=hub_s,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="probe_sync",
+            macro_path=[tuple(env_sync.topo_managers[0].communities[hub_s].centroid)],
+        ),
+        step=1,
+    )
+    assert env_sync.current_plans[0].mode == "RENDEZVOUS"
+    env_sync.step_count = 2
+    env_sync.robot_positions[1] = env_sync.robot_positions[0].copy() + np.array([10.0, 0.0])
+    env_sync.prepare_step_observations()
+    assert env_sync.current_plans[0].mode == "EXPLORE"
+    assert any(
+        e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "highbw_sync_complete"
+        for e in env_sync.events_log
+    )
+
+
+def test_probe7_reward_shaper_lambda_dev_scaling():
+    """Verify RewardShaper.compute_step_reward honors lambda_dev = 0.25 < 1.0."""
+    from config.fs_config import RewardConfig
+    from graph import Graph
+
+    g = Graph()
+    for u in ((10, 10), (30, 10), (10, 30)):
+        g.add_node(u)
+    g.add_edge((10, 10), (30, 10), 20.0)
+    g.add_edge((30, 10), (10, 10), 20.0)
+    g.add_edge((10, 10), (10, 30), 20.0)
+    g.add_edge((10, 30), (10, 10), 20.0)
+    coords = np.array([[10, 10], [30, 10], [10, 30]], dtype=np.float64)
+
+    sh0 = RewardShaper(RewardConfig(lambda_dev=0.0))
+    sh25 = RewardShaper(RewardConfig(lambda_dev=0.25))
+    sh10 = RewardShaper(RewardConfig(lambda_dev=1.0))
+
+    r0, _ = sh0.compute_step_reward((10, 10), (10, 30), 20.0, 100, 2, g, coords, mode="RENDEZVOUS", rendezvous_pos=(30, 10))
+    r25, info25 = sh25.compute_step_reward((10, 10), (10, 30), 20.0, 100, 2, g, coords, mode="RENDEZVOUS", rendezvous_pos=(30, 10))
+    r10, info10 = sh10.compute_step_reward((10, 10), (10, 30), 20.0, 100, 2, g, coords, mode="RENDEZVOUS", rendezvous_pos=(30, 10))
+
+    assert info25["r_dev"] < -0.1
+    assert abs((r25 - r0) - 0.25 * info25["r_dev"]) < 1e-9
+    assert abs((r10 - r0) - 1.00 * info10["r_dev"]) < 1e-9
+
+
+def test_probe8_collect_experience_terminal_rollout():
+    """Verify terminal collect_experience=True rollout builds 19-slot replay buffer cleanly."""
+    from config.fs_config import CO_FEATURE_DIM, MAX_TEAMMATES
+
+    gt = np.full((180, 180), 255, dtype=np.int32)
+    gt[0:2, :] = 1
+    gt[-2:, :] = 1
+    gt[:, 0:2] = 1
+    gt[:, -2:] = 1
+
+    cfg = FSConfig.for_regime("range_25m")
+    env = FastSlowEnv(
+        n_agent=3,
+        ground_truth_array=gt,
+        start_position=(90, 90),
+        regime="range_25m",
+        fs_config=cfg,
+        max_steps=8,
+        seed=42,
+        done_explored_thresh=0.70,
+        enable_lipschitz_portal=False,
+    )
+    net = AttentionPolicyNet()
+    out = env.run_episode(policy_net=net, greedy=True, device="cpu", collect_experience=True)
+
+    assert env.done is True
+    assert env.step_count >= 1
+    assert len(env.comm_channel.step_bits_log) == env.step_count
+
+    buf = out["buffer"]
+    assert isinstance(buf, list) and len(buf) == 19
+    expected_n = env.step_count * env.n_agent
+    assert all(len(slot) == expected_n for slot in buf)
+
+    for idx in range(expected_n):
+        assert buf[6][idx].shape == (MAX_TEAMMATES, CO_FEATURE_DIM)
+        assert buf[6][idx].dtype == torch.float32
+        assert buf[17][idx].shape == (MAX_TEAMMATES, CO_FEATURE_DIM)
+        assert buf[17][idx].dtype == torch.float32
+        assert buf[7][idx].shape == (1, MAX_TEAMMATES)
+        assert buf[7][idx].dtype == torch.float32
+        assert buf[18][idx].shape == (1, MAX_TEAMMATES)
+        assert buf[18][idx].dtype == torch.float32

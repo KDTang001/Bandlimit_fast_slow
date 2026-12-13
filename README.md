@@ -54,7 +54,7 @@ Bandlimit_fast_slow/
 │   ├── test_m2a_maps_model_planner.py # Maps, AttentionNet, MockSlowPlanner tests (11 tests)
 │   ├── test_r2_fast_rl.py             # Stage 2 fast RL, reward shaper, long-range decoy tests (9 tests)
 │   ├── test_r3_llm_reflection.py      # Stage 3 live vLLM, async non-blocking, Event A/B trace (6 tests)
-│   └── test_challenger_probes.py      # Adversarial decentralization, 24-bit, differential audit probes (6 tests)
+│   └── test_challenger_probes.py      # Adversarial decentralization, 24-bit, differential audit probes (10 tests)
 └── results/
     ├── rl_training_log.csv            # 599-episode zero-LLM RL convergence log
     ├── eval_episodes.csv              # All 144 real episodes (6 configs x 4 regimes x 6 seeds)
@@ -74,15 +74,16 @@ Bandlimit_fast_slow/
 
 ## Environment Setup & Reproduction
 
-All training, evaluation, and verification tests run in `conda` environment **`ex`** (Python 3.11, PyTorch 2.6+cu124, Ray 2.51, `networkx`, `igraph`, `leidenalg`, `ortools`, `pydantic`, `matplotlib`, `pytest`), with `vLLM` serving `Qwen2.5-7B-Instruct-AWQ` locally on `http://127.0.0.1:8000/v1`.
+All training, evaluation, and verification tests run in `conda` environment **`ex`** (Python 3.11, PyTorch 2.6+cu124, Ray 2.51, `networkx`, `igraph`, `leidenalg`, `ortools`, `pydantic`, `matplotlib`, `pytest`), with isolated `conda` environment **`vllm_srv`** serving `Qwen2.5-7B-Instruct-AWQ` locally on `http://127.0.0.1:8000/v1`.
 
 ### 1. Start Local `vLLM` Server (for Stage 3 & Stage 4)
-Download `Qwen/Qwen2.5-7B-Instruct-AWQ` into `models/Qwen2.5-7B-Instruct-AWQ` (excluded from Git due to 5.2 GB size), then launch:
+Download `Qwen/Qwen2.5-7B-Instruct-AWQ` into `models/Qwen2.5-7B-Instruct-AWQ` (excluded from Git due to 5.2 GB size), then launch inside `vllm_srv`:
 ```bash
-bash scripts/start_vllm.sh
+huggingface-cli download Qwen/Qwen2.5-7B-Instruct-AWQ --local-dir models/Qwen2.5-7B-Instruct-AWQ
+conda activate vllm_srv && bash scripts/start_vllm.sh
 ```
 
-### 2. Run Full Verification Test Suite (47 / 47 Passing)
+### 2. Run Full Verification Test Suite (51 / 51 Passing)
 ```bash
 conda activate ex
 pytest -v tests/

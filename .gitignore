@@ -14,8 +14,13 @@ htmlcov/
 
 # Large external LLM weights (5.2 GB; place Qwen2.5-7B-Instruct-AWQ here on GPU server)
 models/
+*.safetensors
+*.bin
 
-# Transient runtime logs & PID files
+# Transient runtime logs, temp & backup files
+*.log~
+*.tmp
+*.bak
 results/vllm_server.log
 results/vllm_server.pid
 mar_inference/test_results/log/

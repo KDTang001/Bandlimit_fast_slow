@@ -1249,6 +1249,8 @@ class FastSlowEnv:
         obs = gg.build_graph_observation_tensors(self.robot_positions[robot_id], node_feats)
         obs["node_features_raw"] = node_feats
         obs["mode"] = mode
+        obs["f_co_neighbors"] = np.zeros((MAX_TEAMMATES, CO_FEATURE_DIM), dtype=np.float32)
+        obs["coop_padding_mask"] = np.ones((1, MAX_TEAMMATES), dtype=np.float32)
         return obs
 
     def prepare_step_observations(
