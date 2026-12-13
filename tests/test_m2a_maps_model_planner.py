@@ -1,0 +1,387 @@
+"""Black-box acceptance tests for Milestone 2A:
+- maps/dungeon_generator.py
+- model/attention_net.py & backward compat with model/stage2/checkpoint.pth
+- planner/mock_slow_planner.py
+"""
+
+import ast
+import os
+import sys
+import time
+
+import numpy as np
+import pytest
+import torch
+
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from maps.dungeon_generator import (
+    FREE_VAL,
+    START_VAL,
+    WALL_VAL,
+    generate_dungeon_map,
+    verify_map_bfs,
+)
+from model.attention_net import AttentionPolicyNet, AttentionQNet
+from planner.mock_slow_planner import MockSlowPlanner
+
+
+# ---------------------------------------------------------------------------
+# 1. maps/dungeon_generator.py Black-Box Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "style,h,w,seed",
+    [("hybrid_gen", 500, 500, 101), ("complex_gen", 800, 800, 202)],
+)
+def test_dungeon_generator_and_verify_map_bfs(style, h, w, seed):
+    arr, stats = generate_dungeon_map(height=h, width=w, style=style, seed=seed, n_candidates=2)
+    assert arr.shape == (h, w)
+    assert arr.dtype == np.uint8
+
+    uniq = set(np.unique(arr).tolist())
+    assert uniq == {WALL_VAL, FREE_VAL, START_VAL}
+    assert int(np.sum(arr == START_VAL)) == 25 * 25
+
+    ok, vstats = verify_map_bfs(arr)
+    assert ok is True, f"Generated map failed verify_map_bfs: {vstats}"
+    assert vstats["unreachable_free_count"] == 0
+    assert vstats["start_patch_valid"] is True
+    assert vstats["geodesic_diameter"] >= 0.60 * max(h, w)
+    assert vstats["num_branches"] >= 3
+    assert vstats["bottleneck_count"] >= 2
+
+
+def test_verify_map_bfs_rejects_invalid_and_disconnected_maps():
+    arr, _ = generate_dungeon_map(height=500, width=500, style="hybrid_gen", seed=77, n_candidates=1)
+
+    disc = arr.copy()
+    disc[10:25, 10:25] = WALL_VAL
+    disc[12:22, 12:22] = FREE_VAL
+    ok_disc, stats_disc = verify_map_bfs(disc)
+    assert ok_disc is False
+    assert stats_disc["unreachable_free_count"] > 0
+
+    bad_val = arr.copy()
+    bad_val[0, 0] = 255
+    ok_val, _ = verify_map_bfs(bad_val)
+    assert ok_val is False
+
+    no_start = arr.copy()
+    no_start[no_start == START_VAL] = FREE_VAL
+    ok_start, _ = verify_map_bfs(no_start)
+    assert ok_start is False
+
+    ok_3d, _ = verify_map_bfs(arr[:, :, None])
+    assert ok_3d is False
+
+
+# ---------------------------------------------------------------------------
+# 2. model/attention_net.py Black-Box Tests
+# ---------------------------------------------------------------------------
+
+def _make_dummy_graph_tensors(bsz: int = 2, n_nodes: int = 16, k_size: int = 30, n_tm: int = 5):
+    torch.manual_seed(0)
+    node_inputs = torch.randn(bsz, n_nodes, 8)
+    edge_inputs = torch.zeros(bsz, 1, k_size, dtype=torch.long)
+    edge_padding_mask = torch.ones(bsz, 1, k_size, dtype=torch.long)
+    for b in range(bsz):
+        nbrs = torch.arange(1, 6, dtype=torch.long)
+        edge_inputs[b, 0, :5] = nbrs
+        edge_padding_mask[b, 0, :5] = 0
+    current_index = torch.zeros(bsz, 1, 1, dtype=torch.long)
+    edge_mask = torch.zeros(bsz, n_nodes, n_nodes)
+    f_co = torch.rand(bsz, n_tm, 32) * 2.0 - 1.0
+    coop_mask = torch.zeros(bsz, 1, n_tm, dtype=torch.float32)
+    coop_mask[:, 0, 3:] = 1.0
+    return node_inputs, edge_inputs, current_index, edge_padding_mask, edge_mask, f_co, coop_mask
+
+
+def test_attention_policy_and_q_net_forward_split_and_fco_bounds():
+    policy = AttentionPolicyNet(node_input_dim=8, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5)
+    qnet = AttentionQNet(node_input_dim=8, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5)
+    policy.eval()
+    qnet.eval()
+
+    node_inputs, edge_inputs, current_index, edge_padding_mask, edge_mask, f_co, coop_mask = _make_dummy_graph_tensors()
+
+    with torch.no_grad():
+        logp, state = policy(
+            node_inputs,
+            edge_inputs,
+            current_index,
+            edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask,
+            f_co_neighbors=f_co,
+            coop_padding_mask=coop_mask,
+            return_state=True,
+        )
+        assert logp.shape == (2, 30)
+        assert torch.isfinite(logp).all()
+        assert torch.allclose(logp.exp().sum(dim=-1), torch.ones(2), atol=1e-5)
+
+        enh, st2 = policy.encode_graph_and_state(node_inputs, current_index, edge_mask=edge_mask)
+        logp_split = policy.decode_with_coop(
+            enh,
+            st2,
+            edge_inputs,
+            edge_padding_mask=edge_padding_mask,
+            f_co_neighbors=f_co,
+            coop_padding_mask=coop_mask,
+            current_index=current_index,
+        )
+        assert torch.allclose(logp, logp_split, atol=1e-5)
+
+        fco_normal = policy.encode_coop_feature(state)
+        fco_extreme = policy.encode_coop_feature(state * 1000.0)
+        assert fco_normal.shape == (2, 32)
+        assert (fco_normal >= -1.0).all() and (fco_normal <= 1.0).all()
+        assert (fco_extreme >= -1.0).all() and (fco_extreme <= 1.0).all()
+
+        qvals, attn = qnet(
+            node_inputs,
+            edge_inputs,
+            current_index,
+            edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask,
+            f_co_neighbors=f_co,
+            coop_padding_mask=coop_mask,
+            return_attention=True,
+        )
+        assert qvals.shape == (2, 30, 1)
+        assert torch.isfinite(qvals).all()
+        assert torch.isfinite(attn).all()
+
+
+def test_attention_nets_permutation_invariance_over_teammates():
+    policy = AttentionPolicyNet().eval()
+    qnet = AttentionQNet().eval()
+    node_inputs, edge_inputs, current_index, edge_padding_mask, edge_mask, f_co, coop_mask = _make_dummy_graph_tensors()
+
+    perm = torch.tensor([3, 1, 4, 0, 2], dtype=torch.long)
+    f_co_perm = f_co[:, perm, :]
+    coop_mask_perm = coop_mask[:, :, perm]
+
+    with torch.no_grad():
+        logp1 = policy(
+            node_inputs, edge_inputs, current_index,
+            edge_padding_mask=edge_padding_mask, edge_mask=edge_mask,
+            f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        logp2 = policy(
+            node_inputs, edge_inputs, current_index,
+            edge_padding_mask=edge_padding_mask, edge_mask=edge_mask,
+            f_co_neighbors=f_co_perm, coop_padding_mask=coop_mask_perm,
+        )
+        assert torch.allclose(logp1, logp2, atol=1e-5)
+
+        q1 = qnet(
+            node_inputs, edge_inputs, current_index,
+            edge_padding_mask=edge_padding_mask, edge_mask=edge_mask,
+            f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        q2 = qnet(
+            node_inputs, edge_inputs, current_index,
+            edge_padding_mask=edge_padding_mask, edge_mask=edge_mask,
+            f_co_neighbors=f_co_perm, coop_padding_mask=coop_mask_perm,
+        )
+        assert torch.allclose(q1, q2, atol=1e-5)
+
+
+def test_attention_nets_all_masked_finite_fallback():
+    policy = AttentionPolicyNet()
+    qnet = AttentionQNet()
+    node_inputs, edge_inputs, current_index, _, edge_mask, f_co, _ = _make_dummy_graph_tensors()
+
+    all_coop_masked = torch.ones(2, 1, 5, dtype=torch.float32)
+    all_edges_masked = torch.ones(2, 1, 30, dtype=torch.long)
+
+    logp = policy(
+        node_inputs,
+        edge_inputs,
+        current_index,
+        edge_padding_mask=all_edges_masked,
+        edge_mask=edge_mask,
+        f_co_neighbors=f_co,
+        coop_padding_mask=all_coop_masked,
+    )
+    assert torch.isfinite(logp).all()
+    logp.sum().backward()
+    for p in policy.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+    qvals = qnet(
+        node_inputs,
+        edge_inputs,
+        current_index,
+        edge_padding_mask=all_edges_masked,
+        edge_mask=edge_mask,
+        f_co_neighbors=None,
+        coop_padding_mask=None,
+    )
+    assert torch.isfinite(qvals).all()
+    qvals.sum().backward()
+    for p in qnet.parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all()
+
+
+def test_native_ir2_checkpoint_backward_compatibility():
+    from model import PolicyNet
+
+    ckpt_path = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
+    assert os.path.exists(ckpt_path), f"Missing checkpoint: {ckpt_path}"
+
+    net = PolicyNet(6, 128)
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    net.load_state_dict(ckpt["policy_model"])
+    net.eval()
+
+    node_inputs = torch.randn(1, 10, 6)
+    edge_inputs = torch.zeros(1, 1, 30, dtype=torch.long)
+    edge_inputs[0, 0, :3] = torch.tensor([1, 2, 3])
+    edge_padding_mask = torch.ones(1, 1, 30, dtype=torch.long)
+    edge_padding_mask[0, 0, :3] = 0
+    current_index = torch.zeros(1, 1, 1, dtype=torch.long)
+    edge_mask = torch.zeros(1, 10, 10)
+
+    with torch.no_grad():
+        logp = net(node_inputs, edge_inputs, current_index, None, edge_padding_mask, edge_mask)
+    assert logp.shape == (1, 30)
+    assert torch.isfinite(logp).all()
+    assert torch.allclose(logp.exp().sum(dim=-1), torch.ones(1), atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 3. planner/mock_slow_planner.py Black-Box Tests
+# ---------------------------------------------------------------------------
+
+def _make_sample_community_graph(n_comm: int = 16):
+    nodes = {}
+    adj = {i: {} for i in range(n_comm)}
+    for i in range(n_comm):
+        r, c = i // 4, i % 4
+        f_cnt = 10 if (i % 3 != 0) else 0
+        nodes[i] = {
+            "cid": i,
+            "centroid": (50.0 + c * 80.0, 50.0 + r * 80.0),
+            "frontier_count": f_cnt,
+            "total_utility": float(f_cnt * 2),
+        }
+    for i in range(n_comm):
+        r, c = i // 4, i % 4
+        for dr, dc in ((1, 0), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if nr < 4 and nc < 4:
+                j = nr * 4 + nc
+                adj[i][j] = 80.0
+                adj[j][i] = 80.0
+    return {"nodes": nodes, "edges": adj}
+
+
+def test_mock_slow_planner_ortools_tsp_under_5ms():
+    cg = _make_sample_community_graph(16)
+    planner = MockSlowPlanner(rng_seed=42)
+    teammates = {1: {"robot_id": 1, "matched_cid": 14, "unsynced_gain_lvl": 8, "pos": (290.0, 290.0)}}
+    sub_clusters = {1: [(120.0, 45.0), (140.0, 60.0), (110.0, 70.0)]}
+
+    planner.plan(0, cg, (50.0, 50.0), step=0, teammate_beliefs=teammates, frontier_sub_clusters=sub_clusters)
+
+    times_ms = []
+    for s in range(1, 25):
+        t0 = time.perf_counter()
+        plan = planner.plan(
+            0, cg, (50.0, 50.0), step=s, teammate_beliefs=teammates, frontier_sub_clusters=sub_clusters
+        )
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert len(plan.macro_path) >= 1
+        assert len(plan.target_sequence) >= 1
+
+    median_ms = float(np.median(times_ms))
+    mean_ms = float(np.mean(times_ms))
+    assert median_ms < 5.0, f"Median OR-Tools plan time {median_ms:.2f} ms >= 5 ms"
+    assert mean_ms < 5.0, f"Mean OR-Tools plan time {mean_ms:.2f} ms >= 5 ms"
+
+
+def test_mock_slow_planner_60_20_20_distribution():
+    cg = _make_sample_community_graph(16)
+    planner = MockSlowPlanner(rng_seed=2026)
+    teammates = {1: {"robot_id": 1, "matched_cid": 14, "unsynced_gain_lvl": 7, "pos": (290.0, 290.0)}}
+
+    n_draws = 600
+    counts = {"heuristic": 0, "random": 0, "rdv": 0}
+    for s in range(n_draws):
+        plan = planner.plan(0, cg, (50.0, 50.0), step=s, teammate_beliefs=teammates)
+        if plan.mode == "RENDEZVOUS":
+            counts["rdv"] += 1
+        elif plan.reason_summary.startswith("random_frontier"):
+            counts["random"] += 1
+        elif plan.reason_summary.startswith("heuristic_explore"):
+            counts["heuristic"] += 1
+        else:
+            pytest.fail(f"Unexpected plan reason: {plan.reason_summary}")
+
+    p_heur = counts["heuristic"] / n_draws
+    p_rand = counts["random"] / n_draws
+    p_rdv = counts["rdv"] / n_draws
+    assert 0.52 <= p_heur <= 0.68, f"Heuristic proportion out of bounds: {p_heur:.3f}"
+    assert 0.14 <= p_rand <= 0.26, f"Random proportion out of bounds: {p_rand:.3f}"
+    assert 0.14 <= p_rdv <= 0.26, f"RDV proportion out of bounds: {p_rdv:.3f}"
+
+
+def test_mock_slow_planner_replan_interval_and_zero_frontier_trigger():
+    cg = _make_sample_community_graph(16)
+    planner = MockSlowPlanner(rng_seed=1, replan_interval_range=(15, 25))
+    intervals = []
+    for trial in range(12):
+        planner.reset(rng_seed=100 + trial)
+        p0 = planner.update(0, cg, (50.0, 50.0), step=0)
+        assert p0.created_step == 0
+        if p0.mode == "EXPLORE":
+            for s in range(1, 15):
+                assert planner.should_replan(0, cg, step=s) is False
+                cached = planner.update(0, cg, (50.0, 50.0), step=s)
+                assert cached.created_step == 0
+            replan_step = None
+            for s in range(15, 27):
+                if planner.should_replan(0, cg, step=s):
+                    replan_step = s
+                    break
+            assert replan_step is not None and 15 <= replan_step <= 25
+            intervals.append(replan_step)
+    assert len(intervals) >= 4
+
+    for seed in range(20):
+        planner.reset(rng_seed=seed)
+        p0 = planner.update(0, cg, (50.0, 50.0), step=0)
+        if p0.mode == "EXPLORE" and p0.target_sequence:
+            break
+    assert p0.mode == "EXPLORE"
+    target_cid = p0.target_sequence[0]
+    assert planner.should_replan(0, cg, step=1) is False
+
+    cg["nodes"][target_cid]["frontier_count"] = 0
+    assert planner.should_replan(0, cg, step=1) is True
+    p1 = planner.update(0, cg, (50.0, 50.0), step=1)
+    assert p1.created_step == 1
+    assert p1.target_sequence[0] != target_cid
+
+
+def test_mock_slow_planner_zero_llm_imports():
+    path = os.path.join(PROJECT_ROOT, "planner", "mock_slow_planner.py")
+    with open(path, "r") as f:
+        tree = ast.parse(f.read(), filename=path)
+
+    forbidden = {"openai", "vllm", "anthropic", "transformers", "requests", "httpx", "urllib", "aiohttp"}
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+
+    assert imported.isdisjoint(forbidden), f"Forbidden LLM/HTTP imports found: {imported & forbidden}"

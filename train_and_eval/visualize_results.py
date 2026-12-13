@@ -1,0 +1,624 @@
+"""Publication-grade Visualization Suite for Bandlimit_fast_slow (R4).
+
+Generates 4 figures at 300 DPI strictly from real experimental logs & outputs:
+  1. results/fig1_rl_convergence.png   (from results/rl_training_log.csv)
+  2. results/fig2_comm_degradation.png (from results/eval_summary.json)
+  3. results/fig3_ablation_metrics.png (from results/eval_summary.json)
+  4. results/fig4_trajectories.png     (from results/fig4_trajectory_showcase.json + .npz)
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import numpy as np
+
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+CONFIG_ORDER: Tuple[str, ...] = (
+    "IR2",
+    "Heuristic-FS",
+    "w/o ToM & Packet",
+    "w/o Slow-RDV",
+    "w/o Reconnect-Refl",
+    "Ours",
+)
+
+REGIME_ORDER: Tuple[str, ...] = (
+    "ideal",
+    "range_25m",
+    "range_12m_drop50",
+    "range_8m_blackout30",
+)
+
+REGIME_LABELS: Dict[str, str] = {
+    "ideal": "Ideal\n(Full)",
+    "range_25m": "R=25m\n(Narrowband)",
+    "range_12m_drop50": "R=12m\n(50% Drop)",
+    "range_8m_blackout30": "R=8m\n(30s Blackout)",
+}
+
+CONFIG_STYLES: Dict[str, Dict[str, Any]] = {
+    "IR2": {"color": "#6c757d", "marker": "s", "ls": "--", "lw": 2.0, "short": "IR2"},
+    "Heuristic-FS": {"color": "#17a2b8", "marker": "^", "ls": "-.", "lw": 2.0, "short": "Heuristic-FS"},
+    "w/o ToM & Packet": {"color": "#e67e22", "marker": "D", "ls": ":", "lw": 2.1, "short": "w/o ToM&Pkt"},
+    "w/o Slow-RDV": {"color": "#9b59b6", "marker": "v", "ls": "-.", "lw": 2.0, "short": "w/o Slow-RDV"},
+    "w/o Reconnect-Refl": {"color": "#d62728", "marker": "P", "ls": "--", "lw": 2.0, "short": "w/o Rec-Refl"},
+    "Ours": {"color": "#1f4e79", "marker": "o", "ls": "-", "lw": 2.8, "short": "Ours"},
+}
+
+ROBOT_COLORS: Tuple[str, ...] = (
+    "#e41a1c",
+    "#377eb8",
+    "#4daf4a",
+    "#984ea3",
+    "#ff7f00",
+    "#a65628",
+)
+
+
+def _apply_pub_rcparams() -> None:
+    plt.rcParams.update(
+        {
+            "font.family": "DejaVu Sans",
+            "font.size": 10,
+            "axes.titlesize": 11.5,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 10,
+            "axes.labelweight": "bold",
+            "xtick.labelsize": 9,
+            "ytick.labelsize": 9,
+            "legend.fontsize": 8.5,
+            "figure.titlesize": 13,
+            "figure.titleweight": "bold",
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.grid": True,
+            "grid.alpha": 0.25,
+            "grid.linestyle": "--",
+        }
+    )
+
+
+def _rolling_stats(values: np.ndarray, window: int = 15) -> Tuple[np.ndarray, np.ndarray]:
+    n = len(values)
+    means = np.zeros(n, dtype=np.float64)
+    stds = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        lo = max(0, i - window + 1)
+        seg = values[lo : i + 1]
+        means[i] = float(np.mean(seg))
+        stds[i] = float(np.std(seg)) if len(seg) > 1 else 0.0
+    return means, stds
+
+
+# ---------------------------------------------------------------------------
+# Fig 1: RL Convergence Curves
+# ---------------------------------------------------------------------------
+
+
+def plot_fig1_rl_convergence(rl_log_csv: str, out_path: str, window: int = 15) -> bool:
+    if not os.path.isfile(rl_log_csv):
+        print(f"[visualize] Skipping Fig 1: missing {rl_log_csv}")
+        return False
+
+    episodes: List[int] = []
+    stages: List[str] = []
+    rewards: List[float] = []
+    explored: List[float] = []
+    max_dists: List[float] = []
+    p_losses: List[float] = []
+    q_losses: List[float] = []
+    entropies: List[float] = []
+
+    with open(rl_log_csv, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            episodes.append(int(row["episode"]))
+            stages.append(str(row.get("stage", "stage_a")))
+            rewards.append(float(row["reward"]))
+            explored.append(float(row["explored_rate"]) * 100.0)
+            max_dists.append(float(row["max_travel_dist"]))
+            p_losses.append(float(row["policy_loss"]))
+            q_losses.append(float(row["q_loss"]))
+            entropies.append(float(row["entropy"]))
+
+    if not episodes:
+        print(f"[visualize] Skipping Fig 1: empty {rl_log_csv}")
+        return False
+
+    # Use chronological sequential episode index so resumed --append-log segments stay strictly monotonic
+    ep_arr = np.arange(1, len(episodes) + 1, dtype=np.int64)
+    rew_arr = np.asarray(rewards, dtype=np.float64)
+    exp_arr = np.asarray(explored, dtype=np.float64)
+    dist_arr = np.asarray(max_dists, dtype=np.float64)
+    pl_arr = np.asarray(p_losses, dtype=np.float64)
+    ql_arr = np.asarray(q_losses, dtype=np.float64)
+    ent_arr = np.asarray(entropies, dtype=np.float64)
+
+    # Detect Stage A -> Stage B boundary
+    stage_b_ep: Optional[int] = None
+    for idx_ep, st in enumerate(stages, start=1):
+        if st == "stage_b":
+            stage_b_ep = idx_ep
+            break
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.2), constrained_layout=True)
+
+    # (a) Episode Reward
+    ax = axes[0, 0]
+    m, s = _rolling_stats(rew_arr, window=window)
+    ax.plot(ep_arr, rew_arr, color="#a6cee3", alpha=0.35, lw=0.9, label="Raw Episode")
+    ax.plot(ep_arr, m, color="#1f78b4", lw=2.2, label=f"Rolling Mean (w={window})")
+    ax.fill_between(ep_arr, m - s, m + s, color="#1f78b4", alpha=0.18, label="±1 Std")
+    if stage_b_ep is not None:
+        ax.axvline(stage_b_ep, color="#d95f02", ls="--", lw=1.4, label="Stage B (Complex)")
+    ax.set_title("(a) Episode Total Reward")
+    ax.set_xlabel("Episode")
+    ax.set_ylabel("Reward")
+    ax.legend(loc="best", frameon=True, framealpha=0.9)
+
+    # (b) Team Explored Rate (%)
+    ax = axes[0, 1]
+    m, s = _rolling_stats(exp_arr, window=window)
+    ax.plot(ep_arr, exp_arr, color="#b2df8a", alpha=0.35, lw=0.9, label="Raw Episode")
+    ax.plot(ep_arr, m, color="#33a02c", lw=2.2, label=f"Rolling Mean (w={window})")
+    ax.fill_between(ep_arr, np.clip(m - s, 0, 100), np.clip(m + s, 0, 100), color="#33a02c", alpha=0.18)
+    ax.axhline(95.0, color="#666666", ls=":", lw=1.2, label="95% Target")
+    if stage_b_ep is not None:
+        ax.axvline(stage_b_ep, color="#d95f02", ls="--", lw=1.4)
+    ax.set_title("(b) Team Exploration Coverage (%)")
+    ax.set_xlabel("Episode")
+    ax.set_ylabel("Explored Rate (%)")
+    ax.set_ylim(0, 105)
+    ax.legend(loc="lower right", frameon=True, framealpha=0.9)
+
+    # (c) Max Travel Distance
+    ax = axes[1, 0]
+    m, s = _rolling_stats(dist_arr, window=window)
+    ax.plot(ep_arr, dist_arr, color="#cab2d6", alpha=0.35, lw=0.9, label="Raw Episode")
+    ax.plot(ep_arr, m, color="#6a3d9a", lw=2.2, label=f"Rolling Mean (w={window})")
+    ax.fill_between(ep_arr, np.maximum(0, m - s), m + s, color="#6a3d9a", alpha=0.18)
+    if stage_b_ep is not None:
+        ax.axvline(stage_b_ep, color="#d95f02", ls="--", lw=1.4)
+    ax.set_title("(c) Max Robot Travel Distance (px)")
+    ax.set_xlabel("Episode")
+    ax.set_ylabel("Max Travel Distance (px)")
+    ax.legend(loc="best", frameon=True, framealpha=0.9)
+
+    # (d) SAC Losses & Policy Entropy
+    ax = axes[1, 1]
+    ql_m, _ = _rolling_stats(ql_arr, window=window)
+    pl_m, _ = _rolling_stats(pl_arr, window=window)
+    ent_m, _ = _rolling_stats(ent_arr, window=window)
+    l1 = ax.plot(ep_arr, ql_m, color="#e31a1c", lw=2.0, label="Critic Q-Loss")
+    l2 = ax.plot(ep_arr, pl_m, color="#1f4e79", lw=2.0, label="Policy Loss")
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    l3 = ax2.plot(ep_arr, ent_m, color="#ff7f00", ls="--", lw=1.8, label="Policy Entropy")
+    ax2.set_ylabel("Entropy (nats)", color="#ff7f00")
+    ax2.tick_params(axis="y", colors="#ff7f00")
+    if stage_b_ep is not None:
+        ax.axvline(stage_b_ep, color="#d95f02", ls="--", lw=1.4)
+    ax.set_title("(d) SAC Actor-Critic Losses & Entropy")
+    ax.set_xlabel("Episode")
+    ax.set_ylabel("Loss")
+    lines = l1 + l2 + l3
+    labels = [l.get_label() for l in lines]
+    ax.legend(lines, labels, loc="best", frameon=True, framealpha=0.9)
+
+    fig.suptitle("Fast-System Attention MARL Convergence (Zero-LLM Training with MockSlowPlanner)", y=1.04)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[visualize] Saved {out_path}", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Fig 2: Communication Stress Degradation Curves
+# ---------------------------------------------------------------------------
+
+
+def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
+    if not os.path.isfile(summary_json_path):
+        print(f"[visualize] Skipping Fig 2: missing {summary_json_path}")
+        return False
+
+    with open(summary_json_path, "r", encoding="utf-8") as f:
+        summary = json.load(f)
+
+    cells = summary.get("cells", {})
+    configs = [c for c in CONFIG_ORDER if c in cells] + [c for c in summary.get("configs", []) if c not in CONFIG_ORDER and c in cells]
+    regimes = [r for r in REGIME_ORDER if any(r in cells.get(c, {}) for c in configs)]
+    if not configs or not regimes:
+        print("[visualize] Skipping Fig 2: no populated cells")
+        return False
+
+    x = np.arange(len(regimes), dtype=np.float64)
+    x_labels = [REGIME_LABELS.get(r, r) for r in regimes]
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.7), constrained_layout=True)
+    panel_specs = [
+        ("max_travel_dist", "(a) Max Robot Travel Distance (px)", "Max Travel Distance (px)"),
+        ("steps_to_95_coverage", "(b) Steps to 95% Map Coverage", "Steps to 95% Coverage"),
+        ("degradation_rate_max_dist_pct", "(c) Max Distance Degradation vs. Ideal (%)", "Degradation Rate (%)"),
+    ]
+
+    for ax, (metric_key, title, ylabel) in zip(axes, panel_specs):
+        for idx, cfg in enumerate(configs):
+            st = CONFIG_STYLES.get(cfg, {"color": f"C{idx}", "marker": "o", "ls": "-", "lw": 2.0, "short": cfg})
+            means = []
+            stds = []
+            valid_x = []
+            for xi, reg in enumerate(regimes):
+                cell = cells.get(cfg, {}).get(reg)
+                if cell and metric_key in cell:
+                    valid_x.append(xi + (idx - (len(configs) - 1) / 2.0) * 0.03)
+                    means.append(float(cell[metric_key]["mean"]))
+                    stds.append(float(cell[metric_key]["std"]))
+            if not valid_x:
+                continue
+            ax.errorbar(
+                valid_x,
+                means,
+                yerr=stds,
+                color=st["color"],
+                marker=st["marker"],
+                linestyle=st["ls"],
+                linewidth=st["lw"],
+                markersize=6.2,
+                capsize=3.2,
+                elinewidth=1.1,
+                alpha=0.95,
+                label=st["short"],
+                zorder=5 if cfg == "Ours" else 3,
+            )
+        if metric_key == "degradation_rate_max_dist_pct":
+            ax.axhline(0.0, color="#444444", lw=1.0, ls=":")
+        ax.set_title(title)
+        ax.set_xticks(x)
+        ax.set_xticklabels(x_labels)
+        ax.set_ylabel(ylabel)
+
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.07),
+        ncol=len(configs),
+        frameon=True,
+        framealpha=0.95,
+    )
+    fig.suptitle("Communication Stress Degradation Across Physical Link Regimes (Mean ± Std)", y=1.13)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[visualize] Saved {out_path}", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Fig 3: Ablation Metrics Comparison
+# ---------------------------------------------------------------------------
+
+
+def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
+    if not os.path.isfile(summary_json_path):
+        print(f"[visualize] Skipping Fig 3: missing {summary_json_path}")
+        return False
+
+    with open(summary_json_path, "r", encoding="utf-8") as f:
+        summary = json.load(f)
+
+    cells = summary.get("cells", {})
+    configs = [c for c in CONFIG_ORDER if c in cells]
+    regimes = [r for r in REGIME_ORDER if any(r in cells.get(c, {}) for c in configs)]
+    if not configs or not regimes:
+        print("[visualize] Skipping Fig 3: no populated cells")
+        return False
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 8.6), constrained_layout=True)
+
+    # Helper to plot grouped bars across regimes
+    def _grouped_bars(ax, metric_key: str, title: str, ylabel: str, log_y: bool = False) -> None:
+        x = np.arange(len(regimes), dtype=np.float64)
+        n_cfg = len(configs)
+        width = 0.78 / max(1, n_cfg)
+        for idx, cfg in enumerate(configs):
+            st = CONFIG_STYLES.get(cfg, {"color": f"C{idx}", "short": cfg})
+            means = []
+            stds = []
+            for reg in regimes:
+                cell = cells.get(cfg, {}).get(reg, {})
+                val = cell.get(metric_key, {"mean": 0.0, "std": 0.0})
+                m = float(val["mean"])
+                s = float(val["std"])
+                if log_y:
+                    m = max(m, 1.0)
+                    s = min(s, m * 0.85)
+                means.append(m)
+                stds.append(s)
+            offset = (idx - (n_cfg - 1) / 2.0) * width
+            edge_lw = 1.3 if cfg == "Ours" else 0.5
+            ax.bar(
+                x + offset,
+                means,
+                width=width * 0.92,
+                yerr=stds,
+                capsize=2.2,
+                color=st["color"],
+                edgecolor="black" if cfg == "Ours" else "#333333",
+                linewidth=edge_lw,
+                alpha=0.92,
+                label=st["short"],
+                error_kw={"elinewidth": 0.9},
+            )
+        if log_y:
+            ax.set_yscale("log")
+        ax.set_title(title)
+        ax.set_xticks(x)
+        ax.set_xticklabels([REGIME_LABELS.get(r, r) for r in regimes])
+        ax.set_ylabel(ylabel)
+
+    _grouped_bars(axes[0, 0], "overlap_ratio", "(a) Multi-Robot Redundant Overlap Ratio (Lower Better)", "Overlap Ratio")
+    _grouped_bars(axes[0, 1], "bits_per_step", "(b) Communication Bandwidth Overhead (Log Scale)", "Mean Bits / Step", log_y=True)
+    _grouped_bars(axes[1, 0], "steps_to_95_coverage", "(c) Steps to 95% Coverage (Lower Better)", "Steps")
+
+    # (d) LLM Overhead: LLM Calls + Async Compute vs Blocking Wait Ratio
+    ax = axes[1, 1]
+    llm_cfgs = [c for c in configs if c not in ("IR2", "Heuristic-FS")]
+    if not llm_cfgs:
+        llm_cfgs = configs
+    x_c = np.arange(len(llm_cfgs), dtype=np.float64)
+    calls_m, calls_s = [], []
+    async_pct_m, block_pct_m = [], []
+    for cfg in llm_cfgs:
+        reg_cells = [cells[cfg][r] for r in regimes if r in cells.get(cfg, {})]
+        cm = [float(c["llm_calls"]["mean"]) for c in reg_cells]
+        am = [float(c["async_llm_compute_ratio"]["mean"]) * 100.0 for c in reg_cells]
+        bm = [float(c["blocking_wait_ratio"]["mean"]) * 100.0 for c in reg_cells]
+        calls_m.append(float(np.mean(cm)) if cm else 0.0)
+        calls_s.append(float(np.std(cm)) if len(cm) > 1 else 0.0)
+        async_pct_m.append(float(np.mean(am)) if am else 0.0)
+        block_pct_m.append(float(np.mean(bm)) if bm else 0.0)
+
+    bar_colors = [CONFIG_STYLES.get(c, {}).get("color", "#555555") for c in llm_cfgs]
+    bars = ax.bar(
+        x_c - 0.16,
+        calls_m,
+        width=0.32,
+        yerr=calls_s,
+        capsize=3,
+        color=bar_colors,
+        edgecolor="#222222",
+        alpha=0.90,
+        label="Mean LLM Calls / Ep",
+    )
+    ax.set_ylabel("Mean LLM Calls / Episode")
+    ax.set_xticks(x_c)
+    ax.set_xticklabels([CONFIG_STYLES.get(c, {}).get("short", c) for c in llm_cfgs])
+    ax.set_title("(d) Async Slow-Planner Overhead & Non-Blocking Wait")
+
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    ax2.bar(
+        x_c + 0.16,
+        async_pct_m,
+        width=0.28,
+        color="#2ca02c",
+        alpha=0.72,
+        edgecolor="#1b5e20",
+        label="Async LLM Time (%)",
+    )
+    ax2.plot(
+        x_c + 0.16,
+        block_pct_m,
+        color="#d62728",
+        marker="X",
+        markersize=7,
+        lw=1.8,
+        label="Blocking Wait (%)",
+    )
+    ax2.set_ylabel("Compute / Wait Ratio (%)", color="#2ca02c")
+    ax2.set_ylim(0, max(5.0, max(async_pct_m + [1.0]) * 1.35))
+
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, framealpha=0.9)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.05),
+        ncol=len(configs),
+        frameon=True,
+        framealpha=0.95,
+    )
+    fig.suptitle("Ablation Analysis: Cooperative Overlap, Bandwidth, Speed & Async LLM Overhead", y=1.10)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[visualize] Saved {out_path}", flush=True)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Fig 4: Side-by-Side Multi-Robot Trajectories + Community Hubs + RDV Events
+# ---------------------------------------------------------------------------
+
+
+def _render_explored_bg(gt: np.ndarray, explored_union: np.ndarray) -> np.ndarray:
+    """Render clean RGB background: white=explored free, dark gray=wall, light slate=unexplored."""
+    h, w = gt.shape[:2]
+    rgb = np.full((h, w, 3), 215, dtype=np.uint8)  # unexplored tint
+    rgb[explored_union == 255] = [252, 252, 252]  # explored free space
+    rgb[explored_union == 1] = [45, 52, 64]       # discovered wall
+    # Lightly show undiscovered true walls as subtle shadow so corridor structure is readable
+    undisc_wall = (gt == 1) & (explored_union == 127)
+    rgb[undisc_wall] = [145, 152, 162]
+    return rgb
+
+
+def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str) -> bool:
+    if not (os.path.isfile(showcase_json) and os.path.isfile(showcase_npz)):
+        print(f"[visualize] Skipping Fig 4: missing {showcase_json} or {showcase_npz}")
+        return False
+
+    with open(showcase_json, "r", encoding="utf-8") as f:
+        sc = json.load(f)
+    npz = np.load(showcase_npz)
+
+    configs_data = sc.get("configs", {})
+    panels: List[Tuple[str, str, Dict[str, Any]]] = []
+    if "IR2" in configs_data and "ir2_ground_truth" in npz:
+        panels.append(("IR2", "ir2", configs_data["IR2"]))
+    if "Ours" in configs_data and "ours_ground_truth" in npz:
+        panels.append(("Ours", "ours", configs_data["Ours"]))
+
+    if not panels:
+        print("[visualize] Skipping Fig 4: no IR2/Ours showcase panels present")
+        return False
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(6.8 * len(panels), 6.6), constrained_layout=True)
+    if len(panels) == 1:
+        axes = [axes]
+
+    regime = sc.get("regime", "range_12m_drop50")
+
+    for ax, (cname, prefix, cdata) in zip(axes, panels):
+        gt = npz[f"{prefix}_ground_truth"]
+        exp_u = npz[f"{prefix}_explored_union"]
+        bg = _render_explored_bg(gt, exp_u)
+        ax.imshow(bg, origin="upper")
+
+        # Plot community graph edges and hubs for Ours
+        if cname == "Ours":
+            for seg in cdata.get("community_edges", []):
+                p0, p1 = seg[0], seg[1]
+                ax.plot([p0[0], p1[0]], [p0[1], p1[1]], color="#ffd92f", alpha=0.55, lw=1.2, zorder=2)
+            hubs = cdata.get("community_hubs", [])
+            if hubs:
+                hx = [h["x"] for h in hubs]
+                hy = [h["y"] for h in hubs]
+                ax.scatter(hx, hy, s=75, c="#ffed6f", edgecolors="#5c4600", linewidths=1.0, marker="h", alpha=0.92, zorder=4, label="Community Hub")
+
+        # Plot robot trajectories
+        trajs = cdata.get("trajectories", [])
+        for rid, tr in enumerate(trajs):
+            if not tr:
+                continue
+            arr = np.asarray(tr, dtype=np.float64)
+            col = ROBOT_COLORS[rid % len(ROBOT_COLORS)]
+            ax.plot(arr[:, 0], arr[:, 1], color=col, lw=1.9, alpha=0.88, zorder=5, label=f"Robot {rid + 1}")
+            ax.scatter([arr[0, 0]], [arr[0, 1]], color=col, marker="^", s=65, edgecolors="black", linewidths=0.8, zorder=6)
+            ax.scatter([arr[-1, 0]], [arr[-1, 1]], color=col, marker="o", s=70, edgecolors="black", linewidths=1.0, zorder=7)
+
+        # Plot rendezvous / reconnect markers for Ours
+        if cname == "Ours":
+            rdv_pts = [e for e in cdata.get("rendezvous_events", []) if e.get("event") == "switch_to_rdv_after_first_comm"]
+            rec_pts = [e for e in cdata.get("rendezvous_events", []) if e.get("event") == "reconnect"]
+            if rdv_pts:
+                ax.scatter(
+                    [e["x"] for e in rdv_pts],
+                    [e["y"] for e in rdv_pts],
+                    s=120,
+                    c="#00e5ff",
+                    edgecolors="black",
+                    linewidths=1.0,
+                    marker="*",
+                    zorder=8,
+                    label="RDV Switch",
+                )
+            if rec_pts:
+                ax.scatter(
+                    [e["x"] for e in rec_pts],
+                    [e["y"] for e in rec_pts],
+                    s=30,
+                    c="#76ff03",
+                    edgecolors="black",
+                    linewidths=0.5,
+                    marker="D",
+                    alpha=0.65,
+                    zorder=7,
+                    label="High-BW Sync",
+                )
+
+        m = cdata.get("metrics", {})
+        info_txt = (
+            f"Explored: {float(m.get('explored_rate', 0.0)) * 100:.1f}%\n"
+            f"Max Dist: {float(m.get('max_travel_dist', 0.0)):.0f} px\n"
+            f"Steps->95%: {int(m.get('steps_to_95_coverage', 0))}\n"
+            f"Overlap: {float(m.get('overlap_ratio', 0.0)):.2f}\n"
+            f"Bits/step: {float(m.get('bits_per_step', 0.0)):.0f}"
+        )
+        ax.text(
+            0.02,
+            0.02,
+            info_txt,
+            transform=ax.transAxes,
+            fontsize=8.5,
+            va="bottom",
+            ha="left",
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "white", "alpha": 0.88, "edgecolor": "#444444"},
+            zorder=10,
+        )
+        ax.set_title(f"{cname} ({cdata.get('map_pool', '')}/{cdata.get('map_name', '')})")
+        ax.set_xlabel("X (px)")
+        ax.set_ylabel("Y (px)")
+        ax.grid(False)
+        ax.legend(loc="upper right", fontsize=7.5, frameon=True, framealpha=0.88, ncol=2)
+
+    fig.suptitle(f"Multi-Robot Trajectories, Community Hubs & Rendezvous Events ({regime})", y=1.05)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[visualize] Saved {out_path}", flush=True)
+    return True
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate publication figures for Bandlimit_fast_slow.")
+    parser.add_argument("--results-dir", type=str, default=os.path.join(_PROJECT_ROOT, "results"))
+    parser.add_argument("--figs", nargs="+", type=int, default=[1, 2, 3, 4])
+    parser.add_argument("--rolling-window", type=int, default=15)
+    args = parser.parse_args()
+
+    _apply_pub_rcparams()
+    os.makedirs(args.results_dir, exist_ok=True)
+
+    if 1 in args.figs:
+        plot_fig1_rl_convergence(
+            os.path.join(args.results_dir, "rl_training_log.csv"),
+            os.path.join(args.results_dir, "fig1_rl_convergence.png"),
+            window=args.rolling_window,
+        )
+    if 2 in args.figs:
+        plot_fig2_comm_degradation(
+            os.path.join(args.results_dir, "eval_summary.json"),
+            os.path.join(args.results_dir, "fig2_comm_degradation.png"),
+        )
+    if 3 in args.figs:
+        plot_fig3_ablation_metrics(
+            os.path.join(args.results_dir, "eval_summary.json"),
+            os.path.join(args.results_dir, "fig3_ablation_metrics.png"),
+        )
+    if 4 in args.figs:
+        plot_fig4_trajectories(
+            os.path.join(args.results_dir, "fig4_trajectory_showcase.json"),
+            os.path.join(args.results_dir, "fig4_trajectory_maps.npz"),
+            os.path.join(args.results_dir, "fig4_trajectories.png"),
+        )
+
+
+if __name__ == "__main__":
+    main()

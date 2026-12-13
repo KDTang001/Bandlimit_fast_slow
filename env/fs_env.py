@@ -1,0 +1,1803 @@
+"""Decentralized Fast-Slow Multi-Robot Exploration Environment (R1/R2/R3/R4).
+
+Strictly enforces decentralized observability:
+- `ground_truth` is ONLY used for LiDAR physics (`sensor_work`), team metrics
+  (`explored_rate`, `overlap_ratio`, `steps_to_95_coverage`), and training-only
+  `RewardShaper`.
+- Robots, policies, community managers, graph generators, and slow planners
+  operate strictly on robot i's own `robot_belief`, high-BW `CommChannel`
+  merges, and narrowband 24-bit packets / DDCL F^co.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import torch
+from skimage import io
+from skimage.measure import block_reduce
+
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
+sys.modules.setdefault("TRAINING", False)
+
+from sensor import sensor_work  # noqa: E402
+
+from config.fs_config import (  # noqa: E402
+    CO_FEATURE_DIM,
+    DELTA_M_MIN_RATIO,
+    FSConfig,
+    K_SIZE,
+    MAX_TEAMMATES,
+    SENSOR_RANGE,
+    CommConfig,
+    get_comm_config,
+)
+from env.comm_channel import (  # noqa: E402
+    MODE_EXPLORE,
+    MODE_RENDEZVOUS,
+    CommChannel,
+    CommStepResult,
+    encode_packet,
+    dequantize_xy,
+    quantize_eta,
+    quantize_gain_lvl,
+    quantize_xy,
+)
+from env.graph_generator import FSGraphGenerator  # noqa: E402
+from env.topo_community import TopoCommunityManager, _extract_frontiers  # noqa: E402
+from planner.mock_slow_planner import MockSlowPlanner, SlowPlan, _astar_community_path  # noqa: E402
+
+
+_RAY_ANGLES = np.arange(0.0, 2.0 * np.pi, 0.5 / 180.0 * np.pi, dtype=np.float64)[:, None]
+_RAY_COS = np.cos(_RAY_ANGLES)
+_RAY_SIN = np.sin(_RAY_ANGLES)
+
+
+def _fast_sensor_scan(
+    robot_position: Sequence[float],
+    sensor_range: float,
+    ground_truth: np.ndarray,
+    *beliefs: np.ndarray,
+) -> None:
+    """Vectorized 720-ray LiDAR scan matching native sensor.py physics (~80x faster)."""
+    h, w = ground_truth.shape[:2]
+    x0 = float(round(float(robot_position[0])))
+    y0 = float(round(float(robot_position[1])))
+    r = np.arange(0.0, float(sensor_range), 1.0, dtype=np.float64)[None, :]
+
+    xs = np.rint(x0 + _RAY_COS * r).astype(np.int32)
+    ys = np.rint(y0 + _RAY_SIN * r).astype(np.int32)
+
+    in_bounds = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+    cum_oob = np.cumsum(~in_bounds, axis=1) > 0
+
+    xs_c = np.clip(xs, 0, w - 1)
+    ys_c = np.clip(ys, 0, h - 1)
+    vals = ground_truth[ys_c, xs_c]
+
+    is_wall = (vals == 1) & (~cum_oob)
+    wall_cumsum = np.cumsum(is_wall, axis=1)
+    stop_mask = cum_oob | (wall_cumsum >= 10) | ((wall_cumsum > 0) & (~is_wall))
+    valid = np.cumsum(stop_mask, axis=1) == 0
+
+    ys_v = ys_c[valid]
+    xs_v = xs_c[valid]
+    vals_v = vals[valid].astype(np.uint8)
+    for b in beliefs:
+        b[ys_v, xs_v] = vals_v
+
+
+def _find_frontiers_downsampled(robot_belief: np.ndarray, resolution: int = 4) -> np.ndarray:
+    """Fast downsampled frontier extraction matching native IR2 Env.find_frontier."""
+    down = block_reduce(robot_belief, block_size=(resolution, resolution), func=np.min)
+    fr = _extract_frontiers(down)
+    if len(fr) == 0:
+        return np.zeros((0, 2), dtype=np.int32)
+    return (fr * resolution).astype(np.int32)
+
+
+def _load_ir2_map(map_path: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Load IR2 grayscale PNG (127=wall, 195=free, 208=start patch) -> (gt, start_xy)."""
+    raw = io.imread(map_path, as_gray=True)
+    if raw.dtype.kind == "f" or float(np.max(raw)) <= 1.0:
+        raw_int = np.rint(raw * 255.0).astype(np.int32)
+    else:
+        raw_int = raw.astype(np.int32)
+
+    ys, xs = np.nonzero(raw_int == 208)
+    if len(xs) > 0:
+        idx = 127 if len(xs) > 127 else len(xs) // 2
+        start_xy = np.array([int(xs[idx]), int(ys[idx])], dtype=np.int64)
+    else:
+        free_ys, free_xs = np.nonzero(raw_int > 150)
+        if len(free_xs) == 0:
+            raise ValueError(f"Map {map_path} has no free space (>150)")
+        mid = len(free_xs) // 2
+        start_xy = np.array([int(free_xs[mid]), int(free_ys[mid])], dtype=np.int64)
+
+    ground_truth = ((raw_int > 150).astype(np.int32) * 254 + 1).astype(np.int32)
+    return ground_truth, start_xy
+
+
+class FastSlowEnv:
+    """Decentralized Communication-Aware Fast-Slow Multi-Robot Environment."""
+
+    def __init__(
+        self,
+        n_agent: int = 4,
+        map_dir: Optional[str] = None,
+        map_path: Optional[str] = None,
+        map_index: int = 0,
+        ground_truth_array: Optional[np.ndarray] = None,
+        start_position: Optional[Sequence[int]] = None,
+        regime: str = "ideal",
+        comm_config: Optional[CommConfig] = None,
+        fs_config: Optional[FSConfig] = None,
+        max_steps: int = 256,
+        seed: int = 0,
+        slow_planner: Optional[Any] = None,
+        reflection_manager: Optional[Any] = None,
+        reward_shaper: Optional[Any] = None,
+        enable_reward_shaping: bool = False,
+        enable_tom_packet: bool = True,
+        enable_slow_rdv: bool = True,
+        enable_reconnect_refl: bool = True,
+        enable_lipschitz_portal: bool = True,
+        done_explored_thresh: float = 0.98,
+        topo_update_interval: int = 4,
+        record_history: bool = False,
+    ) -> None:
+        self.n_agent = int(n_agent)
+        self.fs_config = fs_config if fs_config is not None else FSConfig()
+        self.max_steps = int(max_steps)
+        self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
+
+        self.regime = regime
+        self.enable_tom_packet = bool(enable_tom_packet)
+        self.enable_slow_rdv = bool(enable_slow_rdv)
+        self.enable_reconnect_refl = bool(enable_reconnect_refl)
+        self.enable_lipschitz_portal = bool(enable_lipschitz_portal)
+        self.enable_reward_shaping = bool(enable_reward_shaping)
+        self.done_explored_thresh = float(done_explored_thresh)
+        self.topo_update_interval = max(1, int(topo_update_interval))
+        self.record_history = bool(record_history)
+
+        self._base_comm_config = (
+            comm_config
+            if comm_config is not None
+            else get_comm_config(
+                regime=regime,
+                enable_narrowband=self.enable_tom_packet,
+                enable_ddcl=self.enable_tom_packet,
+            )
+        )
+
+        # Resolve map source
+        self.map_dir = map_dir
+        self.map_path = map_path
+        self.map_index = int(map_index)
+        self.map_name = "custom"
+        self.ground_truth, self.start_position = self._init_ground_truth(
+            map_dir=map_dir,
+            map_path=map_path,
+            map_index=map_index,
+            ground_truth_array=ground_truth_array,
+            start_position=start_position,
+        )
+        self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
+        self.map_area = float(self.map_h * self.map_w)
+        self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+
+        # Pluggable slow planner, reflection manager, reward shaper
+        self.slow_planner = (
+            slow_planner if slow_planner is not None else MockSlowPlanner(rng_seed=self.seed)
+        )
+        self.reflection_manager = reflection_manager
+        if reward_shaper is not None:
+            self.reward_shaper = reward_shaper
+        elif self.enable_reward_shaping or self.enable_lipschitz_portal:
+            from train_and_eval.reward_shaper import RewardShaper
+
+            self.reward_shaper = RewardShaper(config=self.fs_config.reward)
+        else:
+            self.reward_shaper = None
+
+        self.comm_channel = CommChannel(
+            regime=self._base_comm_config.regime,
+            n_agents=self.n_agent,
+            map_shape=(self.map_h, self.map_w),
+            config=self._base_comm_config,
+            seed=self.seed,
+            enable_narrowband=self.enable_tom_packet,
+            enable_ddcl=self.enable_tom_packet,
+        )
+
+        self._init_episode_state()
+
+    def _init_ground_truth(
+        self,
+        map_dir: Optional[str],
+        map_path: Optional[str],
+        map_index: int,
+        ground_truth_array: Optional[np.ndarray],
+        start_position: Optional[Sequence[int]],
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if ground_truth_array is not None:
+            gt = np.asarray(ground_truth_array, dtype=np.int32).copy()
+            # Accept raw (127, 195, 208) or binary (1, 255)
+            uniq = set(np.unique(gt).tolist())
+            if uniq.issubset({1, 255}):
+                if start_position is None:
+                    ys, xs = np.nonzero(gt == 255)
+                    start_xy = np.array([int(xs[0]), int(ys[0])], dtype=np.int64)
+                else:
+                    start_xy = np.array([int(start_position[0]), int(start_position[1])], dtype=np.int64)
+                return gt, start_xy
+            ys, xs = np.nonzero(gt == 208)
+            if start_position is not None:
+                start_xy = np.array([int(start_position[0]), int(start_position[1])], dtype=np.int64)
+            elif len(xs) > 0:
+                idx = 127 if len(xs) > 127 else len(xs) // 2
+                start_xy = np.array([int(xs[idx]), int(ys[idx])], dtype=np.int64)
+            else:
+                fys, fxs = np.nonzero(gt > 150)
+                start_xy = np.array([int(fxs[len(fxs) // 2]), int(fys[len(fys) // 2])], dtype=np.int64)
+            gt_bin = ((gt > 150).astype(np.int32) * 254 + 1).astype(np.int32)
+            return gt_bin, start_xy
+
+        if map_path is not None:
+            self.map_name = os.path.basename(map_path)
+            return _load_ir2_map(map_path)
+
+        if map_dir is None:
+            map_dir = os.path.join(_PROJECT_ROOT, "DungeonMaps", "train", "easy")
+        files = sorted(
+            f for f in os.listdir(map_dir) if f.lower().endswith((".png", ".jpg", ".bmp"))
+        )
+        if not files:
+            raise FileNotFoundError(f"No map images found in {map_dir}")
+        chosen = files[map_index % len(files)]
+        self.map_name = chosen
+        return _load_ir2_map(os.path.join(map_dir, chosen))
+
+    def _init_episode_state(self) -> None:
+        self.step_count: int = 0
+        self.done: bool = False
+        self.steps_to_95_coverage: Optional[int] = None
+
+        # Per-robot decentralized beliefs (never shared directly except via CommChannel)
+        self.robot_beliefs: List[np.ndarray] = [
+            np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.self_only_beliefs: List[np.ndarray] = [
+            np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.last_global_sync_beliefs: List[np.ndarray] = [
+            np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.prev_belief_before_merge: List[np.ndarray] = [
+            np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.unsynced_cells: List[int] = [0 for _ in range(self.n_agent)]
+
+        # Physical team union (for metrics & privileged training RewardShaper ONLY)
+        self._team_union_belief: np.ndarray = np.full((self.map_h, self.map_w), 127, dtype=np.uint8)
+
+        self.graph_generators: List[FSGraphGenerator] = [
+            FSGraphGenerator(
+                robot_id=i,
+                map_size=(self.map_h, self.map_w),
+                k_size=self.fs_config.k_size,
+                sensor_range=self.fs_config.sensor_range,
+                file_path=self.map_name,
+                node_padding_size=self.fs_config.node_padding_size,
+            )
+            for i in range(self.n_agent)
+        ]
+        self.topo_managers: List[TopoCommunityManager] = [
+            TopoCommunityManager(
+                robot_id=i,
+                map_shape=(self.map_h, self.map_w),
+                min_communities=self.fs_config.topo.min_communities,
+                max_communities=self.fs_config.topo.max_communities,
+                leiden_resolution=self.fs_config.topo.leiden_resolution,
+                global_graph_knn_rad=self.fs_config.topo.global_graph_knn_rad,
+                utility_calc_range=self.fs_config.topo.utility_calc_range,
+                leiden_seed=self.fs_config.topo.leiden_seed + i,
+            )
+            for i in range(self.n_agent)
+        ]
+
+        # Initialize robot positions around start_position (exact native pattern)
+        init_belief = np.full((self.map_h, self.map_w), 127, dtype=np.uint8)
+        _fast_sensor_scan(
+            self.start_position,
+            self.fs_config.sensor_range,
+            self.ground_truth,
+            init_belief,
+        )
+        init_frontiers = _find_frontiers_downsampled(init_belief)
+        tmp_gen = FSGraphGenerator(
+            robot_id=0,
+            map_size=(self.map_h, self.map_w),
+            k_size=self.fs_config.k_size,
+            sensor_range=self.fs_config.sensor_range,
+            node_padding_size=self.fs_config.node_padding_size,
+        )
+        init_coords, _, _, _ = tmp_gen.initialize_graph(self.start_position, init_belief, init_frontiers)
+
+        self.robot_positions: List[np.ndarray] = []
+        for i in range(self.n_agent):
+            idx = min(i, len(init_coords) - 1)
+            pos = init_coords[idx].astype(np.int64)
+            self.robot_positions.append(pos)
+
+            # Sense at robot i's own starting pose
+            _fast_sensor_scan(
+                pos,
+                self.fs_config.sensor_range,
+                self.ground_truth,
+                self.robot_beliefs[i],
+                self.self_only_beliefs[i],
+            )
+            b_i = self.robot_beliefs[i]
+            self.prev_belief_before_merge[i] = b_i.copy()
+            self._team_union_belief[b_i == 1] = 1
+            self._team_union_belief[b_i == 255] = 255
+
+            fr_i = _find_frontiers_downsampled(self.robot_beliefs[i])
+            self.graph_generators[i].initialize_graph(pos, self.robot_beliefs[i], fr_i)
+        self.frontiers: List[np.ndarray] = [
+            _find_frontiers_downsampled(self.robot_beliefs[i]) for i in range(self.n_agent)
+        ]
+
+        self.travel_dists: List[float] = [0.0 for _ in range(self.n_agent)]
+        self.current_plans: List[Optional[SlowPlan]] = [None for _ in range(self.n_agent)]
+        self.awaiting_first_comm_switch: List[bool] = [False for _ in range(self.n_agent)]
+        self.plan_adopted_step: List[int] = [0 for _ in range(self.n_agent)]
+        self.last_comm_rx_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self.last_replan_step: List[int] = [-999 for _ in range(self.n_agent)]
+        self.last_reconnected_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self.last_rdv_step: List[int] = [-100 for _ in range(self.n_agent)]
+        self.rdv_entered_step: List[int] = [-1 for _ in range(self.n_agent)]
+
+        self.teammate_intent_beliefs: List[Dict[int, Dict[str, Any]]] = [{} for _ in range(self.n_agent)]
+        self.teammate_known_positions: List[List[Optional[np.ndarray]]] = [
+            [None for _ in range(self.n_agent)] for _ in range(self.n_agent)
+        ]
+        self.synced_route_nodes: List[List[Tuple[int, int]]] = [[] for _ in range(self.n_agent)]
+        self.last_comm_result: Optional[CommStepResult] = None
+        self.last_delta_m_synced: List[int] = [0 for _ in range(self.n_agent)]
+        self.anchor_b_from_first: List[bool] = [False for _ in range(self.n_agent)]
+
+        # Metrics & logging
+        self.explored_rate: float = self.compute_team_explored_rate()
+        self.all_explored_rate: List[float] = [
+            float(np.count_nonzero(self.robot_beliefs[i] == 255)) / float(self.total_gt_free)
+            for i in range(self.n_agent)
+        ]
+        self.overlap_ratio: float = self.compute_overlap_ratio()
+        self.llm_calls: int = 0
+        self.blocking_wait_sec: float = 0.0
+        self.async_llm_latency_sec: float = 0.0
+        self.events_log: List[Dict[str, Any]] = []
+        self.trajectories: List[List[Tuple[float, float]]] = [
+            [(float(p[0]), float(p[1]))] for p in self.robot_positions
+        ]
+        self.community_snapshots: List[Dict[str, Any]] = []
+        self._last_prepared_obs: Optional[List[Dict[str, Any]]] = None
+        self._direct_submit_step: Dict[int, int] = {}
+        self._pending_direct_force: Dict[int, Dict[str, Any]] = {}
+        self._rm_prev_free_counts: Dict[int, int] = {
+            i: int(np.count_nonzero(self.robot_beliefs[i] == 255))
+            for i in range(self.n_agent)
+        }
+        self._rm_last_sync_step: Dict[Tuple[int, int], int] = {}
+
+        if hasattr(self.slow_planner, "reset"):
+            try:
+                self.slow_planner.reset()
+            except Exception:
+                pass
+        if self.reflection_manager is not None and hasattr(self.reflection_manager, "reset"):
+            try:
+                self.reflection_manager.reset()
+            except Exception:
+                pass
+
+    def reset(
+        self,
+        map_index: Optional[int] = None,
+        n_agent: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> None:
+        """Reset environment for a new episode."""
+        if seed is not None:
+            self.seed = int(seed)
+            self.rng = np.random.default_rng(self.seed)
+        if n_agent is not None:
+            self.n_agent = int(n_agent)
+        if map_index is not None:
+            self.map_index = int(map_index)
+            self.ground_truth, self.start_position = self._init_ground_truth(
+                map_dir=self.map_dir,
+                map_path=self.map_path,
+                map_index=self.map_index,
+                ground_truth_array=None,
+                start_position=None,
+            )
+            self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
+            self.map_area = float(self.map_h * self.map_w)
+            self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+
+        self.comm_channel.map_shape = (self.map_h, self.map_w)
+        self.comm_channel.reset(n_agents=self.n_agent, seed=self.seed)
+        self._init_episode_state()
+
+    # ------------------------------------------------------------------
+    # Metrics (Ground-truth metrics computed strictly for logging/reward)
+    # ------------------------------------------------------------------
+
+    def compute_team_explored_rate(self) -> float:
+        return float(np.count_nonzero(self._team_union_belief == 255)) / float(self.total_gt_free)
+
+    def compute_overlap_ratio(self) -> float:
+        sum_self = sum(int(np.count_nonzero(b == 255)) for b in self.self_only_beliefs)
+        union_mask = np.zeros((self.map_h, self.map_w), dtype=bool)
+        for b in self.self_only_beliefs:
+            union_mask |= (b == 255)
+        union_cnt = int(np.count_nonzero(union_mask))
+        if union_cnt == 0:
+            return 0.0
+        return float(max(0, sum_self - union_cnt)) / float(union_cnt)
+
+    # ------------------------------------------------------------------
+    # Slow-Loop Adoption & Deterministic switch_to_rdv_after_first_comm
+    # ------------------------------------------------------------------
+
+    def _is_ideal_comm(self) -> bool:
+        return bool(
+            self.regime == "ideal"
+            or self.comm_channel.regime == "ideal"
+            or math.isinf(self.comm_channel.high_bw_range_px)
+        )
+
+    def _rdv_cooldown_ok(self, robot_id: int) -> bool:
+        return (self.step_count - self.last_rdv_step[robot_id]) >= 25
+
+    def _has_rdv_surplus(self, robot_id: int) -> bool:
+        delta_m_min = self.map_area * DELTA_M_MIN_RATIO
+        if self.unsynced_cells[robot_id] >= delta_m_min:
+            return True
+        return any(
+            int(d.get("unsynced_gain_lvl", 0)) >= 4
+            for d in self.teammate_intent_beliefs[robot_id].values()
+        )
+
+    def _pick_explore_fallback(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+    ) -> Tuple[List[int], List[Tuple[float, float]]]:
+        """Select a valid frontier-bearing EXPLORE target sequence & macro path."""
+        if not getattr(cg, "nodes", None):
+            return [], [pos_xy]
+        curr_cid = min(
+            cg.nodes.keys(),
+            key=lambda c: math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]),
+        )
+        teammate_cids = {
+            int(tb["matched_cid"])
+            for tb in self.teammate_intent_beliefs[robot_id].values()
+            if tb.get("matched_cid") is not None
+        }
+        fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
+        if fr_cids:
+            best_cid = max(
+                fr_cids,
+                key=lambda c: (0.5 if c in teammate_cids else 1.0)
+                * (float(cg.nodes[c].frontier_count) + 1.0)
+                / (math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]) + 50.0),
+            )
+        else:
+            best_cid = curr_cid
+        comm_dict = {
+            cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+            for cid, cn in cg.nodes.items()
+        }
+        cid_seq = _astar_community_path(curr_cid, best_cid, comm_dict, cg.adj)
+        macro_path = [comm_dict[c]["centroid"] for c in cid_seq if c in comm_dict]
+        if not macro_path:
+            cxy = cg.nodes[best_cid].centroid
+            macro_path = [(float(cxy[0]), float(cxy[1]))]
+        return [int(best_cid)], macro_path
+
+    def adopt_plan(self, robot_id: int, plan: SlowPlan, step: Optional[int] = None) -> None:
+        """Adopt a SlowPlan for robot_id, honoring ablation flags, RDV gates, and switch_to_rdv."""
+        cur_step = self.step_count if step is None else int(step)
+        prev_plan = self.current_plans[robot_id]
+        prev_mode = prev_plan.mode if prev_plan is not None else "EXPLORE"
+        is_ideal = self._is_ideal_comm()
+
+        adopted = SlowPlan(
+            mode=plan.mode if self.enable_slow_rdv else "EXPLORE",
+            target_sequence=list(plan.target_sequence),
+            rendezvous_hub=plan.rendezvous_hub if self.enable_slow_rdv else None,
+            predicted_teammate_cleared=list(plan.predicted_teammate_cleared),
+            switch_to_rdv_after_first_comm=(
+                bool(plan.switch_to_rdv_after_first_comm)
+                if (self.enable_slow_rdv and not is_ideal)
+                else False
+            ),
+            reason_summary=plan.reason_summary,
+            macro_path=list(plan.macro_path),
+            created_step=cur_step,
+        )
+
+        # Gate direct RENDEZVOUS plans: block in ideal comm, cooldown, or zero surplus
+        if adopted.mode == "RENDEZVOUS":
+            rdv_allowed = (
+                self.enable_slow_rdv
+                and (not is_ideal)
+                and (prev_mode == "RENDEZVOUS" or (self._rdv_cooldown_ok(robot_id) and self._has_rdv_surplus(robot_id)))
+            )
+            if not rdv_allowed:
+                adopted.mode = "EXPLORE"
+                adopted.rendezvous_hub = None
+                adopted.switch_to_rdv_after_first_comm = False
+
+        # Ensure macro_path exists & points to frontier if EXPLORE fallback needed after downgrade
+        if adopted.mode == "EXPLORE" and (not self.enable_slow_rdv or plan.mode == "RENDEZVOUS"):
+            cg = self.topo_managers[robot_id].community_graph
+            has_valid_frontier = any(
+                (cid in cg.nodes and cg.nodes[cid].frontier_count > 0) for cid in adopted.target_sequence
+            )
+            if not has_valid_frontier and getattr(cg, "nodes", None):
+                pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
+                adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(
+                    robot_id, cg, pos_xy
+                )
+
+        if adopted.mode == "RENDEZVOUS":
+            if prev_mode != "RENDEZVOUS" or self.rdv_entered_step[robot_id] < 0:
+                self.rdv_entered_step[robot_id] = cur_step
+        else:
+            if prev_mode == "RENDEZVOUS":
+                self.last_rdv_step[robot_id] = cur_step
+            self.rdv_entered_step[robot_id] = -1
+
+        self.current_plans[robot_id] = adopted
+        if hasattr(self.slow_planner, "_robot_state") and isinstance(self.slow_planner._robot_state, dict):
+            prev_st = self.slow_planner._robot_state.get(robot_id, {})
+            next_step = prev_st.get("next_replan_step", cur_step + 20)
+            self.slow_planner._robot_state[robot_id] = {
+                "plan": adopted,
+                "next_replan_step": max(int(next_step), cur_step + 1),
+            }
+        self.plan_adopted_step[robot_id] = cur_step
+        self.last_replan_step[robot_id] = cur_step
+        self.awaiting_first_comm_switch[robot_id] = bool(
+            self.enable_slow_rdv
+            and (not is_ideal)
+            and adopted.mode == "EXPLORE"
+            and adopted.switch_to_rdv_after_first_comm
+        )
+        self.anchor_b_from_first[robot_id] = False
+        if self.reflection_manager is not None and self._is_direct_reflection_manager():
+            target_cid = (
+                int(adopted.target_sequence[0])
+                if (adopted.mode == "EXPLORE" and adopted.target_sequence)
+                else None
+            )
+            if hasattr(self.reflection_manager, "notify_plan_adopted"):
+                self.reflection_manager.notify_plan_adopted(
+                    step=cur_step,
+                    target_cid=target_cid,
+                    robot_id=robot_id,
+                )
+            nodes = getattr(self.topo_managers[robot_id].community_graph, "nodes", {})
+            if nodes and hasattr(self.reflection_manager, "snapshot_pre_merge"):
+                pred_cids = [int(c) for c in adopted.predicted_teammate_cleared]
+                for tid in range(self.n_agent):
+                    if tid != robot_id:
+                        self.reflection_manager.snapshot_pre_merge(
+                            robot_id=robot_id,
+                            teammate_id=tid,
+                            predicted_cleared_cids=pred_cids,
+                            communities=nodes,
+                            step=cur_step,
+                        )
+
+    def _trigger_switch_to_rdv(self, robot_id: int, reason: str) -> None:
+        """Deterministically transition robot_id from EXPLORE to RENDEZVOUS."""
+        plan = self.current_plans[robot_id]
+        if plan is None or not self.enable_slow_rdv:
+            return
+        cg = self.topo_managers[robot_id].community_graph
+        pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
+        curr_cid = -1
+        if cg.nodes:
+            curr_cid = min(
+                cg.nodes.keys(),
+                key=lambda c: math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]),
+            )
+
+        hub_cid = plan.rendezvous_hub
+        if hub_cid is None or hub_cid not in cg.nodes:
+            # Fallback: matched community of highest-gain teammate
+            tm_beliefs = self.teammate_intent_beliefs[robot_id]
+            if tm_beliefs:
+                best_tm = max(
+                    tm_beliefs.values(),
+                    key=lambda d: (int(d.get("unsynced_gain_lvl", 0)), int(d.get("last_comm_step", -1))),
+                )
+                mc = best_tm.get("matched_cid")
+                if mc is not None and int(mc) in cg.nodes:
+                    hub_cid = int(mc)
+                elif best_tm.get("target_coord") is not None and cg.nodes:
+                    tc = best_tm["target_coord"]
+                    hub_cid = min(
+                        cg.nodes.keys(),
+                        key=lambda c: math.hypot(cg.nodes[c].centroid[0] - tc[0], cg.nodes[c].centroid[1] - tc[1]),
+                    )
+        if hub_cid is None and cg.nodes:
+            hub_cid = curr_cid
+
+        # Recompute macro_path P_g via community A* toward hub_cid
+        macro_path: List[Tuple[float, float]] = []
+        if hub_cid is not None and hub_cid in cg.nodes and curr_cid in cg.nodes:
+            comm_dict = {
+                cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+                for cid, cn in cg.nodes.items()
+            }
+            cid_seq = _astar_community_path(curr_cid, hub_cid, comm_dict, cg.adj)
+            macro_path = [comm_dict[c]["centroid"] for c in cid_seq if c in comm_dict]
+        if not macro_path:
+            macro_path = [pos_xy]
+
+        plan.mode = "RENDEZVOUS"
+        plan.rendezvous_hub = hub_cid
+        if hub_cid is not None:
+            plan.target_sequence = [int(hub_cid)]
+        plan.macro_path = macro_path
+        self.rdv_entered_step[robot_id] = int(self.step_count)
+        self.awaiting_first_comm_switch[robot_id] = False
+        self.anchor_b_from_first[robot_id] = True
+        self.events_log.append(
+            {
+                "step": int(self.step_count),
+                "event": "switch_to_rdv_after_first_comm",
+                "robot_id": int(robot_id),
+                "hub_cid": hub_cid,
+                "reason": reason,
+            }
+        )
+
+    def _exit_rdv_to_explore(self, robot_id: int, reason: str) -> bool:
+        """Exit RENDEZVOUS back to EXPLORE upon sync completion or max duration."""
+        plan = self.current_plans[robot_id]
+        if plan is None or plan.mode != "RENDEZVOUS":
+            return False
+        cg = self.topo_managers[robot_id].community_graph
+        pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
+        t_seq, macro_path = self._pick_explore_fallback(robot_id, cg, pos_xy)
+
+        plan.mode = "EXPLORE"
+        plan.rendezvous_hub = None
+        plan.switch_to_rdv_after_first_comm = False
+        if t_seq:
+            plan.target_sequence = t_seq
+        plan.macro_path = macro_path
+        plan.reason_summary = f"exit_rdv:{reason}"
+
+        self.last_rdv_step[robot_id] = int(self.step_count)
+        self.rdv_entered_step[robot_id] = -1
+        self.awaiting_first_comm_switch[robot_id] = False
+        self.anchor_b_from_first[robot_id] = False
+        self.last_replan_step[robot_id] = int(self.step_count) - int(self.fs_config.llm.plan_interval_max)
+        if hasattr(self.slow_planner, "_robot_state") and isinstance(self.slow_planner._robot_state, dict):
+            self.slow_planner._robot_state[robot_id] = {
+                "plan": plan,
+                "next_replan_step": int(self.step_count),
+            }
+        self.events_log.append(
+            {
+                "step": int(self.step_count),
+                "event": "exit_rdv_to_explore",
+                "robot_id": int(robot_id),
+                "reason": reason,
+            }
+        )
+        return True
+
+    def _check_switch_to_rdv(
+        self,
+        robot_id: int,
+        comm_rx_this_step: bool,
+        just_highbw_synced: bool = False,
+    ) -> bool:
+        """Check deterministic switch_to_rdv_after_first_comm conditions (a) and (b)."""
+        if (
+            not self.enable_slow_rdv
+            or self._is_ideal_comm()
+            or just_highbw_synced
+            or not self.awaiting_first_comm_switch[robot_id]
+        ):
+            return False
+        plan = self.current_plans[robot_id]
+        if plan is None or plan.mode != "EXPLORE":
+            self.awaiting_first_comm_switch[robot_id] = False
+            return False
+        if not self._rdv_cooldown_ok(robot_id):
+            return False
+        if not self._has_rdv_surplus(robot_id):
+            return False
+
+        # Condition (a): first valid narrowband packet or sync after plan adoption (with surplus)
+        if comm_rx_this_step and self.step_count > self.plan_adopted_step[robot_id]:
+            self._trigger_switch_to_rdv(robot_id, reason="first_comm_after_adoption")
+            return True
+
+        # Condition (b): target_sequence[0] cleared while surplus >= delta_M_min (or peer gain_lvl >= 4)
+        if plan.target_sequence:
+            t0 = plan.target_sequence[0]
+            cg = self.topo_managers[robot_id].community_graph
+            target_cleared = (t0 in cg.nodes and cg.nodes[t0].frontier_count == 0)
+            if target_cleared:
+                self._trigger_switch_to_rdv(robot_id, reason="target_cleared_with_surplus")
+                return True
+        return False
+
+    def _is_direct_llm_planner(self) -> bool:
+        return hasattr(self.slow_planner, "is_request_pending") and not hasattr(
+            self.slow_planner, "is_in_flight"
+        )
+
+    def _is_direct_reflection_manager(self) -> bool:
+        return (
+            self.reflection_manager is not None
+            and hasattr(self.reflection_manager, "update_step")
+            and not hasattr(self.reflection_manager, "on_reconnect")
+        )
+
+    def _get_reflection_memories(self, robot_id: int) -> List[str]:
+        if (
+            self.reflection_manager is None
+            or not self.enable_reconnect_refl
+            or not hasattr(self.reflection_manager, "get_memories")
+        ):
+            return []
+        return list(self.reflection_manager.get_memories(robot_id))
+
+    def _planner_is_in_flight(self, robot_id: int) -> bool:
+        if self._is_direct_llm_planner():
+            return bool(self.slow_planner.is_request_pending(robot_id=int(robot_id)))
+        return bool(getattr(self.slow_planner, "is_in_flight", lambda rid: False)(int(robot_id)))
+
+    def _build_direct_llm_inputs(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        nodes = getattr(cg, "nodes", {})
+        curr_cid: Optional[int] = None
+        if nodes:
+            curr_cid = int(
+                min(
+                    nodes.keys(),
+                    key=lambda c: math.hypot(
+                        float(nodes[c].centroid[0]) - float(pos_xy[0]),
+                        float(nodes[c].centroid[1]) - float(pos_xy[1]),
+                    ),
+                )
+            )
+        cur_p = self.current_plans[robot_id]
+        curr_mode = str(cur_p.mode) if (cur_p is not None and self.enable_slow_rdv) else "EXPLORE"
+        self_state = {
+            "robot_id": int(robot_id),
+            "curr_cid": curr_cid,
+            "own_pos": (float(pos_xy[0]), float(pos_xy[1])),
+            "mode": curr_mode,
+            "unsynced_gain": int(self.unsynced_cells[robot_id]),
+            "last_sync_step": int(max(0, self.last_reconnected_step[robot_id])),
+            "step": int(self.step_count),
+        }
+        mates_list: List[Dict[str, Any]] = []
+        for tid, tb in sorted(self.teammate_intent_beliefs[robot_id].items()):
+            last_c = int(tb.get("last_comm_step", self.step_count))
+            mates_list.append(
+                {
+                    "rid": int(tb.get("robot_id", tid)),
+                    "mode": str(tb.get("mode", "EXPLORE")),
+                    "matched_cid": tb.get("matched_cid"),
+                    "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
+                    "eta_bucket": int(tb.get("eta_bucket", 0)),
+                    "age_steps": max(0, int(self.step_count) - last_c),
+                }
+            )
+        return self_state, mates_list
+
+    def _submit_async_plan_request(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+        memories: Sequence[str],
+        force: bool = False,
+    ) -> int:
+        rid = int(robot_id)
+        if self._is_direct_llm_planner():
+            if self.slow_planner.is_request_pending(robot_id=rid):
+                if force:
+                    self._pending_direct_force[rid] = {"step": int(self.step_count)}
+                return -1
+            self_state, mates_list = self._build_direct_llm_inputs(rid, cg, pos_xy)
+            self._direct_submit_step[rid] = int(self.step_count)
+            req_id = self.slow_planner.submit_plan_request(
+                self_state=self_state,
+                community_graph=cg,
+                teammate_beliefs=mates_list,
+                reflection_memories=list(memories or []),
+                global_graph=self.graph_generators[rid].global_graph,
+            )
+        else:
+            req_id = self.slow_planner.submit_plan_request(
+                robot_id=rid,
+                community_graph=cg,
+                own_pos=pos_xy,
+                step=self.step_count,
+                teammate_beliefs=self.teammate_intent_beliefs[rid],
+                unsynced_cells=self.unsynced_cells[rid],
+                reflection_memories=memories,
+                force=force,
+            )
+        if req_id is not None and int(req_id) >= 0:
+            self.llm_calls += 1
+            self.last_replan_step[rid] = self.step_count
+            return int(req_id)
+        return -1
+
+    def _poll_async_plan(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+    ) -> None:
+        rid = int(robot_id)
+        if self._is_direct_llm_planner():
+            res = self.slow_planner.poll_completed_plan(
+                robot_id=rid,
+                current_community_graph=cg,
+                current_global_graph=self.graph_generators[rid].global_graph,
+                current_own_pos=pos_xy,
+            )
+            if res is not None:
+                raw = res.plan
+                mode = str(raw.mode) if self.enable_slow_rdv else "EXPLORE"
+                rdv_hub = raw.rendezvous_hub if self.enable_slow_rdv else None
+                switch_rdv = bool(raw.switch_to_rdv_after_first_comm) if self.enable_slow_rdv else False
+                sp = SlowPlan(
+                    mode=mode,
+                    target_sequence=list(res.ordered_target_cids or raw.target_sequence),
+                    rendezvous_hub=rdv_hub,
+                    predicted_teammate_cleared=list(raw.predicted_teammate_cleared),
+                    switch_to_rdv_after_first_comm=switch_rdv,
+                    reason_summary=str(raw.reason_summary),
+                    macro_path=list(res.macro_path),
+                    created_step=int(self._direct_submit_step.get(rid, self.step_count)),
+                )
+                self.async_llm_latency_sec += float(getattr(res, "async_llm_latency_sec", 0.0))
+                self.adopt_plan(rid, sp, step=self.step_count)
+            if (
+                rid in self._pending_direct_force
+                and not self.slow_planner.is_request_pending(robot_id=rid)
+            ):
+                self._pending_direct_force.pop(rid, None)
+                self._submit_async_plan_request(
+                    robot_id=rid,
+                    cg=cg,
+                    pos_xy=pos_xy,
+                    memories=self._get_reflection_memories(rid),
+                    force=False,
+                )
+            return
+
+        done_res = self.slow_planner.poll_completed_plan(rid)
+        if done_res is not None:
+            new_plan, lat_s = done_res if isinstance(done_res, tuple) else (done_res, 0.0)
+            if new_plan is not None:
+                self.async_llm_latency_sec += float(lat_s)
+                self.adopt_plan(rid, new_plan, step=self.step_count)
+        if hasattr(self.slow_planner, "pop_deferred_submit_count"):
+            deferred_cnt = int(self.slow_planner.pop_deferred_submit_count(rid))
+            if deferred_cnt > 0:
+                self.llm_calls += deferred_cnt
+                self.last_replan_step[rid] = self.step_count
+
+    def _check_event_a_trigger(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+    ) -> bool:
+        if self.reflection_manager is None:
+            return False
+        rid = int(robot_id)
+        plan = self.current_plans[rid]
+        if self._is_direct_reflection_manager():
+            free_now = int(np.count_nonzero(self.robot_beliefs[rid] == 255))
+            prev_free = self._rm_prev_free_counts.get(rid, free_now)
+            delta_free = max(0.0, float(free_now - prev_free))
+            self._rm_prev_free_counts[rid] = free_now
+
+            nodes = getattr(cg, "nodes", {})
+            adj = getattr(cg, "adj", {})
+            target_cid: Optional[int] = None
+            target_frontiers: Optional[int] = None
+            geo_dist: Optional[float] = None
+            pred_cleared: List[int] = []
+            if plan is not None:
+                pred_cleared = [int(c) for c in plan.predicted_teammate_cleared]
+                if plan.target_sequence and int(plan.target_sequence[0]) in nodes:
+                    tcid = int(plan.target_sequence[0])
+                    target_cid = tcid
+                    cn = nodes[tcid]
+                    # Only treat frontier_count==0 as cleared_trigger during EXPLORE (never RENDEZVOUS)
+                    if plan.mode == "EXPLORE":
+                        target_frontiers = int(cn.frontier_count)
+                    geo_dist = float(
+                        math.hypot(float(cn.centroid[0]) - pos_xy[0], float(cn.centroid[1]) - pos_xy[1])
+                    )
+                    if nodes:
+                        curr_cid = min(
+                            nodes.keys(),
+                            key=lambda c: math.hypot(
+                                float(nodes[c].centroid[0]) - pos_xy[0],
+                                float(nodes[c].centroid[1]) - pos_xy[1],
+                            ),
+                        )
+                        if curr_cid != tcid:
+                            comm_dict = {
+                                cid: {"centroid": (float(cnode.centroid[0]), float(cnode.centroid[1]))}
+                                for cid, cnode in nodes.items()
+                            }
+                            cid_path = _astar_community_path(curr_cid, tcid, comm_dict, adj)
+                            if len(cid_path) >= 2:
+                                d_sum = math.hypot(
+                                    comm_dict[cid_path[0]]["centroid"][0] - pos_xy[0],
+                                    comm_dict[cid_path[0]]["centroid"][1] - pos_xy[1],
+                                )
+                                for a, b in zip(cid_path[:-1], cid_path[1:]):
+                                    d_sum += math.hypot(
+                                        comm_dict[b]["centroid"][0] - comm_dict[a]["centroid"][0],
+                                        comm_dict[b]["centroid"][1] - comm_dict[a]["centroid"][1],
+                                    )
+                                geo_dist = float(d_sum)
+
+            if nodes and hasattr(self.reflection_manager, "snapshot_pre_merge"):
+                for tid in range(self.n_agent):
+                    if tid != rid:
+                        self.reflection_manager.snapshot_pre_merge(
+                            robot_id=rid,
+                            teammate_id=tid,
+                            predicted_cleared_cids=pred_cleared,
+                            communities=nodes,
+                            step=self.step_count,
+                        )
+            res = self.reflection_manager.update_step(
+                step=self.step_count,
+                delta_free=delta_free,
+                target_community_id=target_cid,
+                target_frontier_count=target_frontiers,
+                geo_dist_to_target=geo_dist,
+                robot_id=rid,
+            )
+            return bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
+
+        if hasattr(self.reflection_manager, "check_event_a"):
+            res = self.reflection_manager.check_event_a(
+                robot_id=rid,
+                step=self.step_count,
+                community_graph=cg,
+                current_plan=plan,
+                own_pos=pos_xy,
+                robot_belief=self.robot_beliefs[rid],
+            )
+            return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
+        return False
+
+    def _check_event_b_trigger(
+        self,
+        robot_id: int,
+        reconnected_peers: Sequence[int],
+    ) -> bool:
+        if self.reflection_manager is None or not self.enable_reconnect_refl:
+            return False
+        rid = int(robot_id)
+        if self._is_direct_reflection_manager():
+            any_force = False
+            tm = self.topo_managers[rid]
+            for peer in reconnected_peers:
+                tid = int(peer)
+                last_s = self._rm_last_sync_step.get((rid, tid), 0)
+                disc_steps = max(1, int(self.step_count) - last_s)
+                self._rm_last_sync_step[(rid, tid)] = int(self.step_count)
+                ev_b = self.reflection_manager.evaluate_event_b(
+                    robot_id=rid,
+                    teammate_id=tid,
+                    prev_belief=self.prev_belief_before_merge[rid],
+                    merged_belief=self.robot_beliefs[rid],
+                    post_merge_communities=tm.communities,
+                    disconnected_steps=disc_steps,
+                    topo_manager=tm,
+                    step=self.step_count,
+                )
+                if bool(getattr(ev_b, "force_replan", getattr(ev_b, "triggered", False))):
+                    any_force = True
+            return any_force
+
+        if hasattr(self.reflection_manager, "on_reconnect"):
+            res = self.reflection_manager.on_reconnect(
+                robot_id=rid,
+                reconnected_peers=reconnected_peers,
+                prev_belief=self.prev_belief_before_merge[rid],
+                merged_belief=self.robot_beliefs[rid],
+                topo_manager=self.topo_managers[rid],
+                teammate_beliefs=self.teammate_intent_beliefs[rid],
+                step=self.step_count,
+            )
+            return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
+        return False
+
+    def _update_communities_and_slow_plans(self) -> None:
+        """Update per-robot TopoCommunityManager & poll/invoke slow planners."""
+        for i in range(self.n_agent):
+            gg = self.graph_generators[i]
+            tm = self.topo_managers[i]
+            plan = self.current_plans[i]
+            target_cleared = False
+            if (
+                plan is not None
+                and plan.mode == "EXPLORE"
+                and plan.target_sequence
+                and plan.target_sequence[0] in tm.communities
+            ):
+                target_cleared = tm.communities[plan.target_sequence[0]].frontier_count == 0
+
+            need_topo = (
+                self.step_count == 0
+                or (self.step_count % self.topo_update_interval == 0)
+                or len(tm.communities) == 0
+                or self.last_reconnected_step[i] == self.step_count - 1
+                or target_cleared
+            )
+            if need_topo:
+                tm.update(
+                    global_graph=gg.global_graph,
+                    node_coords=gg.node_coords,
+                    node_utility=gg.node_utility,
+                    robot_belief=self.robot_beliefs[i],
+                    own_pos=self.robot_positions[i],
+                    step=self.step_count,
+                    guidepost=gg.guidepost,
+                    frontiers=self.frontiers[i],
+                    visited_coords=gg.visited_nodes_set,
+                )
+
+            cg = tm.community_graph
+            pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
+
+            # Enforce max 15-step RENDEZVOUS duration or ideal-comm RDV exit before replan check
+            if plan is not None and plan.mode == "RENDEZVOUS":
+                entered = self.rdv_entered_step[i] if self.rdv_entered_step[i] >= 0 else plan.created_step
+                if self._is_ideal_comm() or (self.step_count - entered) >= 15:
+                    self._exit_rdv_to_explore(
+                        i,
+                        reason="ideal_comm" if self._is_ideal_comm() else "max_rdv_steps",
+                    )
+                    plan = self.current_plans[i]
+
+            # Async LLM slow planner path (R3/R4) vs synchronous MockSlowPlanner (R2)
+            if hasattr(self.slow_planner, "poll_completed_plan") and hasattr(
+                self.slow_planner, "submit_plan_request"
+            ):
+                self._poll_async_plan(i, cg, pos_xy)
+
+                # Event A check via ReflectionManager (adapter or direct)
+                event_a_trigger = self._check_event_a_trigger(i, cg, pos_xy)
+
+                periodic_due = (
+                    self.current_plans[i] is None
+                    or (self.step_count - self.last_replan_step[i]) >= self.fs_config.llm.plan_interval_max
+                )
+                if (self.step_count == 0 or event_a_trigger or periodic_due or target_cleared) and not self._planner_is_in_flight(i):
+                    memories = self._get_reflection_memories(i)
+                    self._submit_async_plan_request(
+                        robot_id=i,
+                        cg=cg,
+                        pos_xy=pos_xy,
+                        memories=memories,
+                        force=False,
+                    )
+
+                # Bootstrap local plan if initial LLM request is still in flight at step 0
+                if self.current_plans[i] is None:
+                    bootstrap = MockSlowPlanner(rng_seed=self.seed + i)
+                    b_plan = bootstrap.plan(
+                        robot_id=i,
+                        community_graph=cg,
+                        own_pos=pos_xy,
+                        step=self.step_count,
+                        teammate_beliefs=self.teammate_intent_beliefs[i],
+                    )
+                    self.adopt_plan(i, b_plan, step=self.step_count)
+            else:
+                new_plan = self.slow_planner.update(
+                    robot_id=i,
+                    community_graph=cg,
+                    own_pos=pos_xy,
+                    step=self.step_count,
+                    teammate_beliefs=self.teammate_intent_beliefs[i],
+                )
+                if self.current_plans[i] is None or (
+                    new_plan.created_step == self.step_count
+                    and new_plan is not self.current_plans[i]
+                ):
+                    self.adopt_plan(i, new_plan, step=self.step_count)
+
+            # Lipschitz Geodesic Portal Check (rho > 1.8)
+            plan = self.current_plans[i]
+            if self.enable_lipschitz_portal and self.reward_shaper is not None and plan is not None and plan.macro_path:
+                triggered, rho, portal_pt, new_pg = self.reward_shaper.check_and_insert_lipschitz_portal(
+                    robot_pos=pos_xy,
+                    macro_path=plan.macro_path,
+                    robot_belief=self.robot_beliefs[i],
+                    local_graph=gg.graph,
+                    node_coords=gg.node_coords,
+                    ground_truth=None,  # strictly decentralized belief-only portal check!
+                )
+                if triggered and portal_pt is not None:
+                    plan.macro_path = new_pg
+                    self.anchor_b_from_first[i] = True
+                    self.events_log.append(
+                        {
+                            "step": int(self.step_count),
+                            "event": "lipschitz_portal",
+                            "robot_id": int(i),
+                            "rho": round(float(rho), 3),
+                            "portal": portal_pt,
+                        }
+                    )
+
+    # ------------------------------------------------------------------
+    # Observation Building & Two-Stage CommChannel Interaction
+    # ------------------------------------------------------------------
+
+    def _build_surplus_targets(self, robot_id: int) -> Tuple[List[Dict[str, Any]], Optional[Tuple[float, float]]]:
+        """Build decentralized surplus utility targets & rendezvous target for robot_id."""
+        surplus_targets: List[Dict[str, Any]] = []
+        plan = self.current_plans[robot_id]
+        tm_comm = self.topo_managers[robot_id].communities
+
+        rdv_pos: Optional[Tuple[float, float]] = None
+        if plan is not None and plan.mode == "RENDEZVOUS" and plan.rendezvous_hub is not None:
+            if plan.rendezvous_hub in tm_comm:
+                c = tm_comm[plan.rendezvous_hub].centroid
+                rdv_pos = (float(c[0]), float(c[1]))
+
+        delta_m_min = self.map_area * DELTA_M_MIN_RATIO
+        for k in range(self.n_agent):
+            if k == robot_id:
+                continue
+            known_pos = self.teammate_known_positions[robot_id][k]
+            tb = self.teammate_intent_beliefs[robot_id].get(k, {})
+            t_pos = None
+            if known_pos is not None:
+                t_pos = (float(known_pos[0]), float(known_pos[1]))
+            elif tb.get("target_coord") is not None:
+                tc = tb["target_coord"]
+                t_pos = (float(tc[0]), float(tc[1]))
+
+            gain_lvl = int(tb.get("unsynced_gain_lvl", 0))
+            dm = float(self.unsynced_cells[robot_id]) if self.unsynced_cells[robot_id] >= delta_m_min else 0.0
+            if t_pos is not None and (dm >= delta_m_min or gain_lvl >= 1):
+                surplus_targets.append(
+                    {"robot_id": k, "target_pos": t_pos, "delta_m": dm, "unsynced_gain_lvl": gain_lvl}
+                )
+                if rdv_pos is None:
+                    rdv_pos = t_pos
+
+        return surplus_targets, rdv_pos
+
+    def _assemble_single_obs(self, robot_id: int) -> Dict[str, Any]:
+        """Build local 8-dim graph features & observation tensors for robot_id."""
+        gg = self.graph_generators[robot_id]
+        plan = self.current_plans[robot_id]
+        mode = plan.mode if (plan is not None and self.enable_slow_rdv) else "EXPLORE"
+        macro_path = plan.macro_path if plan is not None else None
+
+        narrowband_anchors = [
+            tb["target_coord"]
+            for tb in self.teammate_intent_beliefs[robot_id].values()
+            if tb.get("target_coord") is not None
+        ]
+        surplus_targets, rdv_pos = self._build_surplus_targets(robot_id)
+
+        node_feats = gg.build_node_features(
+            own_pos=self.robot_positions[robot_id],
+            robot_belief=self.robot_beliefs[robot_id],
+            macro_path=macro_path,
+            known_teammate_positions=self.teammate_known_positions[robot_id],
+            narrowband_anchors=narrowband_anchors,
+            surplus_targets=surplus_targets,
+            mode=mode,
+            rendezvous_target=rdv_pos,
+            anchor_b_from_first=self.anchor_b_from_first[robot_id],
+        )
+        self.anchor_b_from_first[robot_id] = False
+        obs = gg.build_graph_observation_tensors(self.robot_positions[robot_id], node_feats)
+        obs["node_features_raw"] = node_feats
+        obs["mode"] = mode
+        return obs
+
+    def prepare_step_observations(
+        self,
+        policy_net: Optional[Any] = None,
+        device: Union[str, torch.device] = "cpu",
+    ) -> List[Dict[str, Any]]:
+        """Execute slow-loop updates, graph encoding, CommChannel sync, & RDV transitions."""
+        self._update_communities_and_slow_plans()
+
+        base_obs = [self._assemble_single_obs(i) for i in range(self.n_agent)]
+
+        # Stage 1: Encode F^co_i for each robot independently (sliced to n_nodes for fast CPU inference)
+        f_co_vectors: List[np.ndarray] = []
+        cached_enc: List[Optional[Tuple[torch.Tensor, torch.Tensor]]] = []
+
+        for i in range(self.n_agent):
+            if policy_net is not None:
+                ob = base_obs[i]
+                n_loc = int(ob["n_nodes"])
+                node_in = torch.from_numpy(ob["node_inputs"][:n_loc]).unsqueeze(0).to(device)
+                cur_idx = torch.from_numpy(ob["current_index"]).unsqueeze(0).to(device)
+                node_pad = torch.from_numpy(ob["node_padding_mask"][:, :n_loc]).unsqueeze(0).to(device)
+                e_mask = torch.from_numpy(ob["edge_mask"][:n_loc, :n_loc]).unsqueeze(0).to(device)
+                with torch.no_grad():
+                    enh, state_feat = policy_net.encode_graph_and_state(
+                        node_inputs=node_in,
+                        current_index=cur_idx,
+                        node_padding_mask=node_pad,
+                        edge_mask=e_mask,
+                    )
+                    f_co = policy_net.encode_coop_feature(state_feat).squeeze(0).cpu().numpy()
+                f_co_vectors.append(f_co.astype(np.float32))
+                cached_enc.append((enh, state_feat))
+            else:
+                f_co_vectors.append(np.zeros(CO_FEATURE_DIM, dtype=np.float32))
+                cached_enc.append(None)
+
+        # Stage 2: Build 24-bit strategic intent packets & run CommChannel
+        pkts: List[bytes] = []
+        gg_nodes_list: List[List[Tuple[int, int]]] = []
+        for i in range(self.n_agent):
+            plan = self.current_plans[i]
+            tm = self.topo_managers[i]
+            tx, ty = float(self.robot_positions[i][0]), float(self.robot_positions[i][1])
+            if plan is not None and plan.target_sequence:
+                tcid = plan.target_sequence[0]
+                if tcid in tm.communities:
+                    cxy = tm.communities[tcid].centroid
+                    tx, ty = float(cxy[0]), float(cxy[1])
+            elif plan is not None and plan.macro_path:
+                tx, ty = float(plan.macro_path[0][0]), float(plan.macro_path[0][1])
+
+            qx, qy = quantize_xy(tx, ty, self.map_w, self.map_h)
+            delta_m_min = self.map_area * DELTA_M_MIN_RATIO
+            max_unsynced_gain = max(4.0 * delta_m_min, 0.02 * self.map_area)
+            gain_lvl = quantize_gain_lvl(self.unsynced_cells[i], 4.0 * max_unsynced_gain)
+            path_len = (
+                sum(
+                    math.hypot(plan.macro_path[m + 1][0] - plan.macro_path[m][0], plan.macro_path[m + 1][1] - plan.macro_path[m][1])
+                    for m in range(len(plan.macro_path) - 1)
+                )
+                if (plan is not None and len(plan.macro_path) >= 2)
+                else math.hypot(tx - self.robot_positions[i][0], ty - self.robot_positions[i][1])
+            )
+            eta_b = quantize_eta(path_len / 16.0)
+            mode_bit = MODE_RENDEZVOUS if (plan is not None and plan.mode == "RENDEZVOUS") else MODE_EXPLORE
+            pkts.append(encode_packet(i, mode_bit, qx, qy, gain_lvl, eta_b))
+            gg_nodes_list.append(
+                [(int(p[0]), int(p[1])) for p in self.graph_generators[i].global_graph_nodes]
+            )
+
+        comm_res = self.comm_channel.step_communicate(
+            step=self.step_count,
+            positions=self.robot_positions,
+            beliefs=self.robot_beliefs,
+            global_graph_nodes=gg_nodes_list,
+            intent_packets=pkts,
+            f_co_vectors=f_co_vectors,
+            multi_hop_merge=True,
+        )
+        self.last_comm_result = comm_res
+
+        # Stage 3: Process merges, Event B, 24-bit reverse matching, & switch_to_rdv
+        for i in range(self.n_agent):
+            self.prev_belief_before_merge[i] = self.robot_beliefs[i].copy()
+            merged_b = comm_res.merged_beliefs[i]
+            delta_sum = int(comm_res.delta_m_matrix[i].sum())
+            self.last_delta_m_synced[i] = delta_sum
+
+            # Update known teammate positions for HIGH_BW links
+            for k in range(self.n_agent):
+                if k == i:
+                    continue
+                if comm_res.link_states[i][k] == "HIGH_BW":
+                    self.teammate_known_positions[i][k] = self.robot_positions[k].copy()
+                    # Share route nodes on high-BW link
+                    for rn in self.graph_generators[k].route_node[-8:]:
+                        self.synced_route_nodes[i].append((int(rn[0]), int(rn[1])))
+                else:
+                    self.teammate_known_positions[i][k] = None
+
+            if delta_sum > 0:
+                self.robot_beliefs[i] = merged_b.copy()
+                self.frontiers[i] = _find_frontiers_downsampled(self.robot_beliefs[i])
+                self.last_global_sync_beliefs[i] = merged_b.copy()
+                self.unsynced_cells[i] = 0
+
+            # Decode received 24-bit packets
+            comm_rx_any = False
+            for k, pkt_dict in comm_res.received_packets[i].items():
+                comm_rx_any = True
+                self.last_comm_rx_step[i] = self.step_count
+                wx, wy = dequantize_xy(pkt_dict["qx"], pkt_dict["qy"], self.map_w, self.map_h)
+                matched_cid, target_coord, in_unk = self.topo_managers[i].match_coord_to_community(
+                    wx, wy, self.robot_beliefs[i]
+                )
+                self.teammate_intent_beliefs[i][k] = {
+                    "robot_id": int(k),
+                    "mode": "RENDEZVOUS" if pkt_dict["mode"] == MODE_RENDEZVOUS else "EXPLORE",
+                    "wx": float(wx),
+                    "wy": float(wy),
+                    "matched_cid": int(matched_cid),
+                    "target_coord": target_coord,
+                    "in_unknown": bool(in_unk),
+                    "unsynced_gain_lvl": int(pkt_dict["unsynced_gain_lvl"]),
+                    "eta_bucket": int(pkt_dict["eta_bucket"]),
+                    "last_comm_step": int(self.step_count),
+                }
+
+            # Update graph & post-merge communities before Event B evaluates/submits forced replan
+            reconnected_with = [k for (ri, k) in comm_res.reconnected_pairs if ri == i]
+            graph_updated_stage3 = False
+            if reconnected_with:
+                if delta_sum > 0:
+                    self.graph_generators[i].update_decentralized_graph(
+                        own_pos=self.robot_positions[i],
+                        robot_belief=self.robot_beliefs[i],
+                        frontiers=self.frontiers[i],
+                        known_teammate_positions=self.teammate_known_positions[i],
+                        synced_route_nodes=self.synced_route_nodes[i][-16:],
+                        step=self.step_count,
+                    )
+                    self.synced_route_nodes[i].clear()
+                    graph_updated_stage3 = True
+                gg_i = self.graph_generators[i]
+                self.topo_managers[i].update(
+                    global_graph=gg_i.global_graph,
+                    node_coords=gg_i.node_coords,
+                    node_utility=gg_i.node_utility,
+                    robot_belief=self.robot_beliefs[i],
+                    own_pos=self.robot_positions[i],
+                    step=self.step_count,
+                    guidepost=gg_i.guidepost,
+                    frontiers=self.frontiers[i],
+                    visited_coords=gg_i.visited_nodes_set,
+                )
+
+            # Reconnection & Event B reflection check
+            if reconnected_with:
+                comm_rx_any = True
+                self.last_reconnected_step[i] = self.step_count
+                self.last_global_sync_beliefs[i] = merged_b.copy()
+                self.unsynced_cells[i] = 0
+                self.events_log.append(
+                    {
+                        "step": int(self.step_count),
+                        "event": "reconnect",
+                        "robot_id": int(i),
+                        "peers": reconnected_with,
+                        "delta_m": delta_sum,
+                    }
+                )
+                if self.reflection_manager is not None and self.enable_reconnect_refl:
+                    force_replan = self._check_event_b_trigger(i, reconnected_with)
+                    if force_replan and hasattr(self.slow_planner, "submit_plan_request"):
+                        memories = self._get_reflection_memories(i)
+                        pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
+                        self._submit_async_plan_request(
+                            robot_id=i,
+                            cg=self.topo_managers[i].community_graph,
+                            pos_xy=pos_xy,
+                            memories=memories,
+                            force=True,
+                        )
+
+            # Exit RENDEZVOUS -> EXPLORE if high-BW sync completed or max 15 RDV steps reached
+            exited_rdv = False
+            cur_plan_i = self.current_plans[i]
+            if cur_plan_i is not None and cur_plan_i.mode == "RENDEZVOUS":
+                entered = (
+                    self.rdv_entered_step[i]
+                    if self.rdv_entered_step[i] >= 0
+                    else cur_plan_i.created_step
+                )
+                any_highbw = any(
+                    comm_res.link_states[i][k] == "HIGH_BW"
+                    for k in range(self.n_agent)
+                    if k != i
+                )
+                highbw_synced = (
+                    len(reconnected_with) > 0
+                    or (delta_sum > 0 and self.unsynced_cells[i] == 0)
+                    or (any_highbw and self.unsynced_cells[i] == 0 and self.step_count > entered)
+                )
+                timed_out = (self.step_count - entered) >= 15
+                if highbw_synced or timed_out:
+                    exited_rdv = self._exit_rdv_to_explore(
+                        i,
+                        reason="highbw_sync_complete" if highbw_synced else "max_rdv_steps",
+                    )
+
+            # Check deterministic switch_to_rdv_after_first_comm (skip if just high-BW synced)
+            just_highbw_synced = bool(len(reconnected_with) > 0 or (delta_sum > 0 and self.unsynced_cells[i] == 0))
+            switched = self._check_switch_to_rdv(
+                i,
+                comm_rx_this_step=comm_rx_any,
+                just_highbw_synced=just_highbw_synced,
+            )
+
+            # Update graph & observation tensors if belief merged, RDV exited, or RDV switched
+            if delta_sum > 0 or switched or exited_rdv:
+                if delta_sum > 0 and not graph_updated_stage3:
+                    self.graph_generators[i].update_decentralized_graph(
+                        own_pos=self.robot_positions[i],
+                        robot_belief=self.robot_beliefs[i],
+                        frontiers=self.frontiers[i],
+                        known_teammate_positions=self.teammate_known_positions[i],
+                        synced_route_nodes=self.synced_route_nodes[i][-16:],
+                        step=self.step_count,
+                    )
+                    self.synced_route_nodes[i].clear()
+                base_obs[i] = self._assemble_single_obs(i)
+                if policy_net is not None:
+                    ob = base_obs[i]
+                    n_loc = int(ob["n_nodes"])
+                    node_in = torch.from_numpy(ob["node_inputs"][:n_loc]).unsqueeze(0).to(device)
+                    cur_idx = torch.from_numpy(ob["current_index"]).unsqueeze(0).to(device)
+                    node_pad = torch.from_numpy(ob["node_padding_mask"][:, :n_loc]).unsqueeze(0).to(device)
+                    e_mask = torch.from_numpy(ob["edge_mask"][:n_loc, :n_loc]).unsqueeze(0).to(device)
+                    with torch.no_grad():
+                        enh, state_feat = policy_net.encode_graph_and_state(
+                            node_inputs=node_in,
+                            current_index=cur_idx,
+                            node_padding_mask=node_pad,
+                            edge_mask=e_mask,
+                        )
+                    cached_enc[i] = (enh, state_feat)
+
+            # Assemble fixed MAX_TEAMMATES padded F^co_neighbors & coop_padding_mask
+            f_co_nbrs = np.zeros((MAX_TEAMMATES, CO_FEATURE_DIM), dtype=np.float32)
+            coop_mask = np.ones((1, MAX_TEAMMATES), dtype=np.float32)
+            teammates = [k for k in range(self.n_agent) if k != i]
+            for slot, k in enumerate(teammates[:MAX_TEAMMATES]):
+                if k in comm_res.received_f_co[i]:
+                    f_co_nbrs[slot, :] = comm_res.received_f_co[i][k]
+                    coop_mask[0, slot] = 0.0
+
+            base_obs[i]["f_co_neighbors"] = f_co_nbrs
+            base_obs[i]["coop_padding_mask"] = coop_mask
+            base_obs[i]["cached_encoded"] = cached_enc[i]
+
+        self._last_prepared_obs = base_obs
+        return base_obs
+
+    def step(
+        self,
+        action_indices: Sequence[int],
+    ) -> Tuple[List[float], bool, Dict[str, Any]]:
+        """Advance environment by 1 synchronous step using chosen neighbor edge indices."""
+        if len(action_indices) != self.n_agent:
+            raise ValueError(f"Expected {self.n_agent} actions, got {len(action_indices)}")
+
+        prev_positions = [p.copy() for p in self.robot_positions]
+        step_dists: List[float] = []
+        newly_revealed_team_per_robot: List[int] = []
+        newly_observed_frontiers_per_robot: List[int] = []
+        next_node_utils: List[float] = []
+
+        # Move each robot & run decentralized LiDAR sensing
+        for i in range(self.n_agent):
+            gg = self.graph_generators[i]
+            obs_i = self._last_prepared_obs[i] if self._last_prepared_obs is not None else None
+            if obs_i is not None:
+                a_idx = int(np.clip(int(action_indices[i]), 0, self.fs_config.k_size - 1))
+                target_node_idx = int(obs_i["edge_inputs"][0, a_idx])
+                target_node_idx = int(np.clip(target_node_idx, 0, len(gg.node_coords) - 1))
+                next_pos = gg.node_coords[target_node_idx].astype(np.int64)
+            else:
+                cur_idx = gg.find_closest_index_from_coords(gg.node_coords.astype(float), prev_positions[i].astype(float))
+                next_pos = gg.node_coords[cur_idx].astype(np.int64)
+                target_node_idx = cur_idx
+
+            d_step = float(np.linalg.norm(next_pos.astype(float) - prev_positions[i].astype(float)))
+            step_dists.append(d_step)
+            self.travel_dists[i] += d_step
+            self.robot_positions[i] = next_pos
+            if self.record_history:
+                self.trajectories[i].append((float(next_pos[0]), float(next_pos[1])))
+
+            next_u = float(gg.node_utility[target_node_idx]) if gg.node_utility is not None else 0.0
+            next_node_utils.append(next_u)
+
+            # Own LiDAR scan against ground_truth (single vectorized pass updates both beliefs)
+            _fast_sensor_scan(
+                next_pos,
+                self.fs_config.sensor_range,
+                self.ground_truth,
+                self.self_only_beliefs[i],
+                self.robot_beliefs[i],
+            )
+
+            # Update unsynced cells relative to last global sync
+            self.unsynced_cells[i] = int(
+                np.count_nonzero((self.robot_beliefs[i] != 127) & (self.last_global_sync_beliefs[i] == 127))
+            )
+
+            # Update team union (strictly for metrics & training RewardShaper)
+            prev_team_free = int(np.count_nonzero(self._team_union_belief == 255))
+            self._team_union_belief[self.self_only_beliefs[i] == 1] = 1
+            self._team_union_belief[self.self_only_beliefs[i] == 255] = 255
+            new_team_free = int(np.count_nonzero(self._team_union_belief == 255))
+            newly_revealed_team_per_robot.append(max(0, new_team_free - prev_team_free))
+
+            # Update decentralized frontiers & graph
+            old_fr = self.frontiers[i]
+            new_fr = _find_frontiers_downsampled(self.robot_beliefs[i])
+            self.frontiers[i] = new_fr
+            if len(old_fr) > 0 and len(new_fr) > 0:
+                old_c = old_fr[:, 0] + old_fr[:, 1] * 1j
+                new_c = new_fr[:, 0] + new_fr[:, 1] * 1j
+                obs_fr_cnt = int(len(old_fr) - np.count_nonzero(np.isin(old_c, new_c)))
+            else:
+                obs_fr_cnt = len(old_fr)
+            newly_observed_frontiers_per_robot.append(max(0, obs_fr_cnt))
+
+            # Save pre-step graph for reward_shaper if needed BEFORE updating?
+            # Actually compute reward BEFORE rebuilding graph if RewardShaper needs prev_pos's graph,
+            # OR update graph after computing reward! Let's compute reward right here before updating gg!
+
+        self.step_count += 1
+        self.explored_rate = self.compute_team_explored_rate()
+        self.all_explored_rate = [
+            float(np.count_nonzero(self.robot_beliefs[i] == 255)) / float(self.total_gt_free)
+            for i in range(self.n_agent)
+        ]
+        self.overlap_ratio = self.compute_overlap_ratio()
+
+        if self.steps_to_95_coverage is None and self.explored_rate >= 0.95:
+            self.steps_to_95_coverage = int(self.step_count)
+
+        self.done = bool(
+            self.explored_rate >= self.done_explored_thresh or self.step_count >= self.max_steps
+        )
+        team_completed = bool(self.explored_rate >= self.done_explored_thresh)
+
+        # Compute step rewards (before updating graphs so local_graph reflects prev_pos!)
+        rewards: List[float] = []
+        for i in range(self.n_agent):
+            if self.enable_reward_shaping and self.reward_shaper is not None:
+                plan = self.current_plans[i]
+                mode = plan.mode if plan is not None else "EXPLORE"
+                tm_nodes = self.topo_managers[i].communities
+                t_comm = None
+                rdv_pos = None
+                if plan is not None and plan.target_sequence and plan.target_sequence[0] in tm_nodes:
+                    t_comm = tm_nodes[plan.target_sequence[0]]
+                if mode == "RENDEZVOUS" and plan is not None and plan.rendezvous_hub in tm_nodes:
+                    cxy = tm_nodes[plan.rendezvous_hub].centroid
+                    rdv_pos = (float(cxy[0]), float(cxy[1]))
+
+                r_i, _ = self.reward_shaper.compute_step_reward(
+                    robot_pos_prev=prev_positions[i],
+                    robot_pos_next=self.robot_positions[i],
+                    step_dist=step_dists[i],
+                    newly_revealed_team_cells=newly_revealed_team_per_robot[i],
+                    newly_observed_frontiers=newly_observed_frontiers_per_robot[i],
+                    local_graph=self.graph_generators[i].graph,
+                    node_coords=self.graph_generators[i].node_coords,
+                    mode=mode,
+                    target_community=t_comm,
+                    rendezvous_pos=rdv_pos,
+                    frontiers=self.frontiers[i],
+                    ground_truth=self.ground_truth,
+                    delta_m_synced_cells=self.last_delta_m_synced[i],
+                    map_area=self.map_area,
+                    done=team_completed,
+                    next_node_explore_util=next_node_utils[i],
+                )
+                rewards.append(r_i)
+            else:
+                r_i = (
+                    float(newly_revealed_team_per_robot[i]) / 500.0
+                    + float(newly_observed_frontiers_per_robot[i]) / 25.0
+                    - float(step_dists[i]) / 512.0
+                    + (40.0 if team_completed else 0.0)
+                )
+                rewards.append(r_i)
+
+        # Now update decentralized graphs for all robots at their new positions
+        for i in range(self.n_agent):
+            self.graph_generators[i].update_decentralized_graph(
+                own_pos=self.robot_positions[i],
+                robot_belief=self.robot_beliefs[i],
+                frontiers=self.frontiers[i],
+                known_teammate_positions=self.teammate_known_positions[i],
+                step=self.step_count,
+            )
+
+        if self.record_history and (self.step_count % 20 == 0 or self.done):
+            self.community_snapshots.append(
+                {
+                    "step": int(self.step_count),
+                    "positions": [(float(p[0]), float(p[1])) for p in self.robot_positions],
+                    "explored_rate": float(self.explored_rate),
+                    "overlap_ratio": float(self.overlap_ratio),
+                }
+            )
+
+        info = self.get_episode_metrics()
+        return rewards, self.done, info
+
+    def get_episode_metrics(self) -> Dict[str, Any]:
+        """Return full episode metrics dictionary."""
+        return {
+            "steps": int(self.step_count),
+            "n_agent": int(self.n_agent),
+            "map_name": self.map_name,
+            "regime": self.regime,
+            "explored_rate": float(self.explored_rate),
+            "mean_ind_explored_rate": float(np.mean(self.all_explored_rate)),
+            "max_travel_dist": float(max(self.travel_dists)) if self.travel_dists else 0.0,
+            "mean_travel_dist": float(np.mean(self.travel_dists)) if self.travel_dists else 0.0,
+            "overlap_ratio": float(self.overlap_ratio),
+            "steps_to_95_coverage": (
+                int(self.steps_to_95_coverage)
+                if self.steps_to_95_coverage is not None
+                else int(self.max_steps)
+            ),
+            "bits_per_step": float(self.comm_channel.get_mean_bits_per_step()),
+            "total_bits": int(self.comm_channel.get_total_bits()),
+            "llm_calls": int(self.llm_calls),
+            "blocking_wait_sec": float(self.blocking_wait_sec),
+            "async_llm_latency_sec": float(self.async_llm_latency_sec),
+            "success": bool(self.explored_rate >= 0.95),
+        }
+
+    def run_episode(
+        self,
+        policy_net: Any,
+        greedy: bool = False,
+        device: str = "cpu",
+        collect_experience: bool = False,
+    ) -> Dict[str, Any]:
+        """Run a full decentralized episode and optionally collect SAC replay tuples."""
+        t_start = time.perf_counter()
+        policy_net.eval()
+
+        # 19-slot replay buffer matching AttentionPolicyNet / AttentionQNet
+        # [0..5]: s_graph, [6..7]: f_co_nbrs & coop_mask, [8]: action, [9]: reward, [10]: done,
+        # [11..16]: s'_graph, [17..18]: next_f_co_nbrs & next_coop_mask
+        buffer: Optional[List[List[torch.Tensor]]] = (
+            [[] for _ in range(19)] if collect_experience else None
+        )
+
+        total_reward = 0.0
+        obs_list = self.prepare_step_observations(policy_net=policy_net, device=device)
+
+        while not self.done:
+            actions: List[int] = []
+            for i in range(self.n_agent):
+                ob = obs_list[i]
+                enh, state_feat = ob["cached_encoded"]
+                edge_in = torch.from_numpy(ob["edge_inputs"]).unsqueeze(0).to(device)
+                edge_pad = torch.from_numpy(ob["edge_padding_mask"]).unsqueeze(0).to(device)
+                cur_idx = torch.from_numpy(ob["current_index"]).unsqueeze(0).to(device)
+                f_co_n = torch.from_numpy(ob["f_co_neighbors"]).unsqueeze(0).to(device)
+                coop_m = torch.from_numpy(ob["coop_padding_mask"]).unsqueeze(0).to(device)
+
+                with torch.no_grad():
+                    logp = policy_net.decode_with_coop(
+                        enhanced_node_feature=enh,
+                        current_state_feature=state_feat,
+                        edge_inputs=edge_in,
+                        edge_padding_mask=edge_pad,
+                        f_co_neighbors=f_co_n,
+                        coop_padding_mask=coop_m,
+                        current_index=cur_idx,
+                    )
+                if greedy:
+                    act = int(torch.argmax(logp, dim=-1).item())
+                else:
+                    probs = logp.exp().clamp(min=0.0)
+                    if float(probs.sum().item()) <= 0.0 or not torch.isfinite(probs).all():
+                        act = 0
+                    else:
+                        act = int(torch.multinomial(probs, 1).item())
+                actions.append(act)
+
+            rewards, done, _ = self.step(actions)
+            total_reward += float(np.mean(rewards))
+
+            next_obs_list: Optional[List[Dict[str, Any]]] = None
+            if not self.done:
+                next_obs_list = self.prepare_step_observations(policy_net=policy_net, device=device)
+            elif collect_experience and buffer is not None:
+                next_obs_list = [self._assemble_single_obs(i) for i in range(self.n_agent)]
+
+            if collect_experience and buffer is not None and next_obs_list is not None:
+                # Use terminal done only when episode actually completed exploration,
+                # or use done flag directly (team_completed vs timeout).
+                term_done = 1 if (self.explored_rate >= self.done_explored_thresh) else 0
+                for i in range(self.n_agent):
+                    ob = obs_list[i]
+                    nob = next_obs_list[i]
+                    buffer[0].append(torch.from_numpy(ob["node_inputs"].copy()))
+                    buffer[1].append(torch.from_numpy(ob["edge_inputs"].copy()))
+                    buffer[2].append(torch.from_numpy(ob["current_index"].copy()))
+                    buffer[3].append(torch.from_numpy(ob["node_padding_mask"].copy()))
+                    buffer[4].append(torch.from_numpy(ob["edge_padding_mask"].copy()))
+                    buffer[5].append(torch.from_numpy(ob["edge_mask"].copy()))
+                    buffer[6].append(torch.from_numpy(ob["f_co_neighbors"].copy()))
+                    buffer[7].append(torch.from_numpy(ob["coop_padding_mask"].copy()))
+                    buffer[8].append(torch.tensor([[actions[i]]], dtype=torch.long))
+                    buffer[9].append(torch.tensor([[float(rewards[i])]], dtype=torch.float32))
+                    buffer[10].append(torch.tensor([[term_done]], dtype=torch.float32))
+                    buffer[11].append(torch.from_numpy(nob["node_inputs"].copy()))
+                    buffer[12].append(torch.from_numpy(nob["edge_inputs"].copy()))
+                    buffer[13].append(torch.from_numpy(nob["current_index"].copy()))
+                    buffer[14].append(torch.from_numpy(nob["node_padding_mask"].copy()))
+                    buffer[15].append(torch.from_numpy(nob["edge_padding_mask"].copy()))
+                    buffer[16].append(torch.from_numpy(nob["edge_mask"].copy()))
+                    buffer[17].append(torch.from_numpy(nob["f_co_neighbors"].copy()))
+                    buffer[18].append(torch.from_numpy(nob["coop_padding_mask"].copy()))
+
+            obs_list = next_obs_list
+
+        wall_s = time.perf_counter() - t_start
+        metrics = self.get_episode_metrics()
+        metrics["reward"] = float(total_reward)
+        metrics["episode_wall_sec"] = float(wall_s)
+        metrics["blocking_wait_ratio"] = float(self.blocking_wait_sec / max(wall_s, 1e-6))
+        metrics["async_llm_compute_ratio"] = float(self.async_llm_latency_sec / max(wall_s, 1e-6))
+
+        out: Dict[str, Any] = {"metrics": metrics}
+        if collect_experience:
+            out["buffer"] = buffer
+        if self.record_history:
+            out["trajectories"] = self.trajectories
+            out["events_log"] = self.events_log
+            out["community_snapshots"] = self.community_snapshots
+        return out

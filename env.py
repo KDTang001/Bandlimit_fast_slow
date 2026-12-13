@@ -639,7 +639,7 @@ class Env():
         belief = downsampled_belief.copy()
         # 0-1 unknown area map
         mapping = (mapping == 127) * 1
-        mapping = np.lib.pad(mapping, ((1, 1), (1, 1)), 'constant', constant_values=0)
+        mapping = np.pad(mapping, ((1, 1), (1, 1)), 'constant', constant_values=0)
         fro_map = mapping[2:][:, 1:x_len + 1] + mapping[:y_len][:, 1:x_len + 1] + mapping[1:y_len + 1][:, 2:] + \
                   mapping[1:y_len + 1][:, :x_len] + mapping[:y_len][:, 2:] + mapping[2:][:, :x_len] + mapping[2:][:,
                                                                                                       2:] + \
