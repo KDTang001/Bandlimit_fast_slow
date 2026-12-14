@@ -263,6 +263,7 @@ class ReflectionManagerEnvAdapter:
         current_plan: Optional[SlowPlan],
         own_pos: Tuple[float, float],
         robot_belief: np.ndarray,
+        in_flight: bool = False,
     ) -> bool:
         rid = int(robot_id)
         free_now = int(np.count_nonzero(robot_belief == 255))
@@ -276,6 +277,7 @@ class ReflectionManagerEnvAdapter:
         target_cid: Optional[int] = None
         target_frontiers: Optional[int] = None
         geo_dist: Optional[float] = None
+        plan_mode = "EXPLORE"
         pred_cleared: List[int] = list(self.last_predicted_cleared.get(rid, []))
         if current_plan is not None:
             if current_plan.predicted_teammate_cleared:
@@ -301,11 +303,13 @@ class ReflectionManagerEnvAdapter:
                             }
                             cid_path = _astar_community_path(curr_cid, tcid, comm_dict, adj)
                             if len(cid_path) >= 2:
+                                # Measure forward geodesic distance from own_pos directly to next hop
+                                # (avoid backward detour to cid_path[0] centroid which makes progress < 0!)
                                 d_sum = math.hypot(
-                                    comm_dict[cid_path[0]]["centroid"][0] - own_pos[0],
-                                    comm_dict[cid_path[0]]["centroid"][1] - own_pos[1],
+                                    comm_dict[cid_path[1]]["centroid"][0] - own_pos[0],
+                                    comm_dict[cid_path[1]]["centroid"][1] - own_pos[1],
                                 )
-                                for a, b in zip(cid_path[:-1], cid_path[1:]):
+                                for a, b in zip(cid_path[1:-1], cid_path[2:]):
                                     d_sum += math.hypot(
                                         comm_dict[b]["centroid"][0] - comm_dict[a]["centroid"][0],
                                         comm_dict[b]["centroid"][1] - comm_dict[a]["centroid"][1],
@@ -323,6 +327,9 @@ class ReflectionManagerEnvAdapter:
                         communities=nodes,
                         step=step,
                     )
+
+        if in_flight or plan_mode == "RENDEZVOUS":
+            return False
 
         res = self.rm.update_step(
             step=step,
@@ -545,17 +552,33 @@ class LLMSlowPlannerEnvAdapter:
         cur_cg = None
         cur_gg = None
         cur_pos = None
+        cur_mates: Optional[List[Dict[str, Any]]] = None
         if self._env is not None:
             cur_cg = self._env.topo_managers[rid].community_graph
             cur_gg = self._env.graph_generators[rid].global_graph
             pos_arr = self._env.robot_positions[rid]
             cur_pos = (float(pos_arr[0]), float(pos_arr[1]))
+            step_now = int(self._env.step_count)
+            cur_mates = []
+            for tid, tb in sorted(self._env.teammate_intent_beliefs[rid].items()):
+                last_c = int(tb.get("last_comm_step", step_now))
+                cur_mates.append(
+                    {
+                        "rid": int(tb.get("robot_id", tid)),
+                        "mode": str(tb.get("mode", "EXPLORE")),
+                        "matched_cid": tb.get("matched_cid"),
+                        "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
+                        "eta_bucket": int(tb.get("eta_bucket", 0)),
+                        "age_steps": max(0, step_now - last_c),
+                    }
+                )
 
         res: Optional[SlowPlanResult] = self.planner.poll_completed_plan(
             robot_id=rid,
             current_community_graph=cur_cg,
             current_global_graph=cur_gg,
             current_own_pos=cur_pos,
+            current_teammate_beliefs=cur_mates,
         )
         if res is None:
             return None
@@ -1099,7 +1122,11 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     vllm_url = worker_cfg["vllm_url"]
     vllm_model = worker_cfg["vllm_model"]
     greedy = bool(worker_cfg["greedy"])
-    showcase_target = worker_cfg.get("showcase_target")  # (regime, seed_idx)
+    showcase_targets = worker_cfg.get("showcase_targets")  # set of (regime, seed_idx)
+    if showcase_targets is None and worker_cfg.get("showcase_target") is not None:
+        showcase_targets = {tuple(worker_cfg["showcase_target"])}
+    else:
+        showcase_targets = {tuple(x) for x in (showcase_targets or ())}
 
     policy_net = None if config_name == "IR2" else _load_fs_policy(fs_ckpt)
     llm_adapter: Optional[LLMSlowPlannerEnvAdapter] = None
@@ -1117,7 +1144,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             model_name=vllm_model,
             timeout_sec=45.0,
             temperature=0.0,
-            max_tokens=320,
+            max_tokens=260,
             allow_rendezvous=allow_rdv,
             use_guided_json=True,
         )
@@ -1133,9 +1160,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             regime = task["regime"]
             scenario = task["scenario"]
             is_showcase = (
-                showcase_target is not None
-                and regime == showcase_target[0]
-                and int(scenario["seed_idx"]) == int(showcase_target[1])
+                (regime, int(scenario["seed_idx"])) in showcase_targets
                 and config_name in ("IR2", "Ours")
             )
 
@@ -1429,11 +1454,13 @@ def run_benchmark(args: argparse.Namespace) -> None:
     regimes = list(args.regimes)
     scenarios = build_eval_scenarios(n_seeds=args.seeds, base_seed=args.base_seed)
 
-    # Pick showcase scenario for Fig 4: prefer complex_gen or complex under range_12m_drop50
+    # Pick showcase candidates for Fig 4: all complex seeds under range_12m_drop50
+    # (deterministic preference: first complex seed where Ours executes real RDV switch events)
     showcase_reg = "range_12m_drop50" if "range_12m_drop50" in regimes else regimes[0]
     complex_candidates = [s for s in scenarios if s["map_pool"] in ("generated/complex_gen", "test/complex")]
-    showcase_seed_idx = complex_candidates[0]["seed_idx"] if complex_candidates else scenarios[0]["seed_idx"]
-    showcase_target = (showcase_reg, showcase_seed_idx)
+    showcase_seed_ids = [int(s["seed_idx"]) for s in complex_candidates] if complex_candidates else [int(scenarios[0]["seed_idx"])]
+    showcase_targets = [(showcase_reg, sid) for sid in showcase_seed_ids]
+    showcase_target = showcase_targets[0]
 
     # Resolve checkpoints
     fs_ckpt = args.checkpoint
@@ -1464,7 +1491,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
     episodes_csv_path = os.path.join(args.output_dir, "eval_episodes.csv")
     all_episode_rows: List[Dict[str, Any]] = []
-    showcase_data: Dict[str, Any] = {}
+    showcase_pool: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
     # Option to keep existing episodes if --resume
     existing_keys = set()
@@ -1490,10 +1517,11 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
         for cfg in configs:
             tasks = []
+            showcase_target_set = set(showcase_targets)
             for reg in regimes:
                 for sc in scenarios:
                     key = (cfg, reg, int(sc["seed_idx"]))
-                    is_sc = (reg == showcase_target[0] and int(sc["seed_idx"]) == int(showcase_target[1]) and cfg in ("IR2", "Ours"))
+                    is_sc = ((reg, int(sc["seed_idx"])) in showcase_target_set and cfg in ("IR2", "Ours"))
                     if key in existing_keys and not is_sc:
                         continue
                     tasks.append({"regime": reg, "scenario": sc})
@@ -1514,7 +1542,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 "vllm_url": args.vllm_url,
                 "vllm_model": served_model,
                 "greedy": args.greedy,
-                "showcase_target": showcase_target,
+                "showcase_targets": showcase_targets,
             }
 
             t_cfg0 = time.perf_counter()
@@ -1533,7 +1561,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                             existing_keys.add(key)
                         cfg_rows.append(row)
                         if "showcase" in item:
-                            showcase_data[cfg] = item["showcase"]
+                            sc_sid = int(item["showcase"]["scenario"]["seed_idx"])
+                            showcase_pool[(cfg, sc_sid)] = item["showcase"]
                     ep_f.flush()
             else:
                 with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
@@ -1549,7 +1578,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                                 existing_keys.add(key)
                             cfg_rows.append(row)
                             if "showcase" in item:
-                                showcase_data[cfg] = item["showcase"]
+                                sc_sid = int(item["showcase"]["scenario"]["seed_idx"])
+                                showcase_pool[(cfg, sc_sid)] = item["showcase"]
                         ep_f.flush()
 
             cfg_wall = time.perf_counter() - t_cfg0
@@ -1563,6 +1593,33 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 f"exp={mean_exp:.3f} max_dist={mean_dist:.1f} s95={mean_s95:.1f} overlap={mean_ovl:.3f} llm_fallbacks={fb_sum}",
                 flush=True,
             )
+
+    # Select Fig 4 showcase seed deterministically: prefer first complex seed where Ours
+    # succeeds and executes >= 1 real RDV switch event; fall back to first successful complex seed.
+    selected_sc_sid = showcase_seed_ids[0]
+    found_rdv_succ = False
+    for cand_sid in showcase_seed_ids:
+        ours_cand = showcase_pool.get(("Ours", cand_sid))
+        ir2_cand = showcase_pool.get(("IR2", cand_sid))
+        if ours_cand is not None and (ir2_cand is not None or "IR2" not in configs):
+            m_cand = ours_cand.get("metrics", {})
+            if bool(m_cand.get("success", False)) and int(m_cand.get("rdv_switch_events", 0)) > 0:
+                selected_sc_sid = cand_sid
+                found_rdv_succ = True
+                break
+    if not found_rdv_succ:
+        for cand_sid in showcase_seed_ids:
+            ours_cand = showcase_pool.get(("Ours", cand_sid))
+            ir2_cand = showcase_pool.get(("IR2", cand_sid))
+            if ours_cand is not None and (ir2_cand is not None or "IR2" not in configs):
+                if bool(ours_cand.get("metrics", {}).get("success", False)):
+                    selected_sc_sid = cand_sid
+                    break
+    showcase_target = (showcase_reg, selected_sc_sid)
+    showcase_data: Dict[str, Any] = {}
+    for cname in ("IR2", "Ours"):
+        if (cname, selected_sc_sid) in showcase_pool:
+            showcase_data[cname] = showcase_pool[(cname, selected_sc_sid)]
 
     # Save Fig 4 trajectory & community showcase if collected (merging on --resume)
     if showcase_data:

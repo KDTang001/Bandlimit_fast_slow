@@ -384,53 +384,59 @@ def _sac_update_step(
 
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     alpha = log_alpha.exp().detach()
 
     with torch.no_grad():
-        next_logp = policy_net(
-            next_node_inputs,
-            next_edge_inputs,
-            next_current_index,
-            next_node_padding_mask,
-            next_edge_padding_mask,
-            next_edge_mask,
-            next_f_co_nbrs,
-            next_coop_mask,
-        )
-        nq1 = target_q_net1(
-            next_node_inputs,
-            next_edge_inputs,
-            next_current_index,
-            next_node_padding_mask,
-            next_edge_padding_mask,
-            next_edge_mask,
-            next_f_co_nbrs,
-            next_coop_mask,
-        )
-        nq2 = target_q_net2(
-            next_node_inputs,
-            next_edge_inputs,
-            next_current_index,
-            next_node_padding_mask,
-            next_edge_padding_mask,
-            next_edge_mask,
-            next_f_co_nbrs,
-            next_coop_mask,
-        )
-        next_q = torch.min(nq1, nq2)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            next_logp = policy_net(
+                next_node_inputs,
+                next_edge_inputs,
+                next_current_index,
+                next_node_padding_mask,
+                next_edge_padding_mask,
+                next_edge_mask,
+                next_f_co_nbrs,
+                next_coop_mask,
+            )
+            nq1 = target_q_net1(
+                next_node_inputs,
+                next_edge_inputs,
+                next_current_index,
+                next_node_padding_mask,
+                next_edge_padding_mask,
+                next_edge_mask,
+                next_f_co_nbrs,
+                next_coop_mask,
+            )
+            nq2 = target_q_net2(
+                next_node_inputs,
+                next_edge_inputs,
+                next_current_index,
+                next_node_padding_mask,
+                next_edge_padding_mask,
+                next_edge_mask,
+                next_f_co_nbrs,
+                next_coop_mask,
+            )
+        next_logp = next_logp.float()
+        next_q = torch.min(nq1.float(), nq2.float())
         value_prime = torch.sum(
             next_logp.exp().unsqueeze(2) * (next_q - alpha * next_logp.unsqueeze(2)), dim=1
         ).unsqueeze(1)
         target_q = reward + gamma * (1.0 - done) * value_prime
 
     # Single forward pass through q_net1 / q_net2 reused for both critic loss and policy loss
-    q1_pred = q_net1(
-        node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
-    )
-    q2_pred = q_net2(
-        node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
-    )
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        q1_pred = q_net1(
+            node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
+        )
+        q2_pred = q_net2(
+            node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
+        )
+    q1_pred = q1_pred.float()
+    q2_pred = q2_pred.float()
     min_q_detached = torch.min(q1_pred, q2_pred).detach()
 
     q1_act = torch.gather(q1_pred, 1, action)
@@ -472,15 +478,19 @@ def _sac_update_step(
 
     if not update_policy:
         with torch.no_grad():
-            cur_logp = policy_net(
-                node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
-            )
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                cur_logp = policy_net(
+                    node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
+                )
+            cur_logp = cur_logp.float()
             neg_ent = (cur_logp * cur_logp.exp()).sum(dim=-1)
         return 0.0, q_loss_mean, float((-neg_ent).mean().item())
 
-    logp = policy_net(
-        node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
-    )
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        logp = policy_net(
+            node_inputs, edge_inputs, current_index, node_padding_mask, edge_padding_mask, edge_mask, f_co_nbrs, coop_mask
+        )
+    logp = logp.float()
     policy_loss = torch.sum(
         logp.exp().unsqueeze(2) * (alpha * logp.unsqueeze(2) - min_q_detached), dim=1
     ).mean()
@@ -492,6 +502,7 @@ def _sac_update_step(
         bsz_cur = node_inputs.size(0)
         e_idx = edge_inputs.reshape(bsz_cur, -1).long().clamp(0, node_inputs.size(1) - 1)
         valid_e = edge_padding_mask.reshape(bsz_cur, -1) == 0
+        nbr_vis = torch.gather(node_inputs[:, :, 2], 1, e_idx)
         nbr_b = torch.gather(node_inputs[:, :, 4], 1, e_idx)
         nbr_u = torch.gather(node_inputs[:, :, 3], 1, e_idx)
         nbr_dx = torch.gather(node_inputs[:, :, 0], 1, e_idx)
@@ -499,19 +510,19 @@ def _sac_update_step(
         nbr_d = torch.hypot(nbr_dx, nbr_dy)
         on_path = valid_e & (nbr_b >= 0.25)
         off_path = valid_e & (nbr_b < 0.10)
-        # Prefer forward-striding on-path hops (>= 65% of max on-path reach) ONLY during
-        # long-range corridor transits where:
-        #   (1) macro guidance extends far ahead (node with b_j >= 0.25 at dist >= 140 px),
-        #   (2) immediate on-path neighbors have zero local frontier utility (max_on_u == 0),
-        #   (3) off-path branch contains no rich room (max_off_u < 0.18, empty or minor decoy).
-        # During normal frontier sweeping, target-room finishing, or rich side rooms,
-        # pure SAC optimizes exploration efficiency and travel distance with zero interference.
+        # Prefer unvisited mid-range forward strides (20..75 px, vis=0) along the macro
+        # path so the policy neither oscillates back to visited nodes nor chases 100px
+        # backward express edges; clamp on_prob >= 0.05 to prevent outlier gradient spikes.
         node_valid = node_padding_mask.reshape(bsz_cur, -1) == 0
         node_d = torch.hypot(node_inputs[:, :, 0], node_inputs[:, :, 1])
         has_long_tail = (node_valid & (node_inputs[:, :, 4] >= 0.25) & (node_d >= 0.14)).any(dim=-1)
-        max_on_d = (nbr_d * on_path.float()).max(dim=-1, keepdim=True).values
-        far_on_path = on_path & (nbr_d >= 0.65 * max_on_d)
-        target_mask = torch.where(far_on_path.any(dim=-1, keepdim=True), far_on_path, on_path)
+        stride_on_path = on_path & (nbr_d >= 0.020) & (nbr_d <= 0.075)
+        unvis_stride = stride_on_path & (nbr_vis < 0.5) & (nbr_b >= 0.60)
+        target_mask = torch.where(
+            unvis_stride.any(dim=-1, keepdim=True),
+            unvis_stride,
+            torch.where(stride_on_path.any(dim=-1, keepdim=True), stride_on_path, on_path),
+        )
         max_on_u = (nbr_u * on_path.float()).max(dim=-1).values
         max_off_u = (nbr_u * off_path.float()).max(dim=-1).values
         has_guidance = (
@@ -522,8 +533,11 @@ def _sac_update_step(
             & (max_off_u < 0.18)
         )
         if has_guidance.any():
-            on_prob = (logp.exp() * target_mask.float()).sum(dim=-1).clamp(min=1e-6, max=1.0)
+            on_prob = (logp.exp() * target_mask.float()).sum(dim=-1).clamp(min=0.05, max=1.0)
             guide_loss = (-torch.log(on_prob[has_guidance])).mean()
+            small_decoy = has_guidance & (max_off_u > 1e-4)
+            if small_decoy.any():
+                guide_loss = guide_loss + 0.5 * (-torch.log(on_prob[small_decoy])).mean()
             policy_loss = policy_loss + float(guide_reg_weight) * guide_loss
 
     if damp_old:
@@ -711,7 +725,6 @@ def train_fast_rl(
         max_teammates=MAX_TEAMMATES,
     ).to(device)
 
-    use_diff_lr = False
     start_ep_offset = 0
     wall_offset_s = 0.0
     log_alpha = torch.tensor([-2.0], dtype=torch.float32, device=device, requires_grad=True)
@@ -737,7 +750,6 @@ def train_fast_rl(
             map_location=device,
             map_surplus_col=False,
         )
-        use_diff_lr = True
         init_alpha = -3.0 if reset_alpha is None else float(reset_alpha)
         with torch.no_grad():
             log_alpha.fill_(init_alpha)
@@ -843,7 +855,11 @@ def train_fast_rl(
     all_rows: List[Dict[str, Any]] = []
     weight_sync_interval = 4 if n_workers >= 16 else 1
     stage_a_end_ep = int(round(episodes * stage_a_frac))
-    min_best_ep = max(40, critic_warmup_eps + 60, stage_a_end_ep + 50) if episodes >= 300 else max(1, episodes // 2)
+    min_best_ep = (
+        max(40, critic_warmup_eps + 60, stage_a_end_ep + 50, int(round(episodes * 0.65)))
+        if episodes >= 300
+        else max(1, episodes // 2)
+    )
     best_path = checkpoint_path.replace(".pth", "_best.pth")
 
     csv_mode = "a" if (append_log and os.path.exists(log_csv_path)) else "w"
@@ -854,7 +870,7 @@ def train_fast_rl(
             csv_f.flush()
 
         try:
-            while pending:
+            while pending and completed < episodes:
                 done_refs, _ = ray.wait(list(pending.keys()), num_returns=1)
                 done_ref = done_refs[0]
                 wid = pending.pop(done_ref)
@@ -879,7 +895,7 @@ def train_fast_rl(
                 if buf_len >= min_buffer_size:
                     p_losses, q_losses, ents = [], [], []
                     b_sz = min(batch_size, buf_len)
-                    n_upd = updates_per_episode if do_policy_update else max(6, updates_per_episode)
+                    n_upd = updates_per_episode
                     for _ in range(n_upd):
                         sample_idx = random.sample(range(buf_len), b_sz)
                         batch = _collate_variable_graph_batch(replay_buffer, sample_idx)
@@ -924,10 +940,16 @@ def train_fast_rl(
                     if do_policy_update and (completed % weight_sync_interval == 0 or completed == critic_warmup_eps + 1):
                         weights_ref = ray.put(_cpu_policy_weights())
 
-                # Launch next episode on freed worker
-                if next_ep_to_launch <= episodes:
+                # Keep worker pool continuously saturated until `completed == episodes`
+                # so the final window is never biased by slow-episode drain-tail censoring.
+                if completed < episodes:
                     spec = _select_curriculum_spec(
-                        next_ep_to_launch, episodes, stage_a_frac, rng_sched, stage_a_pools, stage_b_pools
+                        min(next_ep_to_launch, episodes),
+                        episodes,
+                        stage_a_frac,
+                        rng_sched,
+                        stage_a_pools,
+                        stage_b_pools,
                     )
                     fut = rollout_workers[wid].rollout.remote(
                         weights_ref, spec, next_ep_to_launch, _ep_explore_eps(next_ep_to_launch)

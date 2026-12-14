@@ -391,49 +391,33 @@ class RewardShaper:
 
         # Exploration reward (non-overlapping newly revealed team cells + frontier signal)
         raw_explore = (
-            float(newly_revealed_team_cells) / 400.0
-            + float(max(0, newly_observed_frontiers)) / 20.0
-            + float(max(0.0, next_node_explore_util)) / 80.0
+            float(newly_revealed_team_cells) / 500.0
+            + float(max(0, newly_observed_frontiers)) / 25.0
+            + float(max(0.0, next_node_explore_util)) / 100.0
         )
-        raw_explore = min(raw_explore, 5.5)
+        raw_explore = min(raw_explore, 5.0)
 
-        # Directional-cone alignment & progress-based shaping toward w_t* / g_head:
-        # Rewards genuine distance reduction toward g_head (preventing short baby-step
-        # reward farming and encouraging fast 80-160px express corridor hops), while
-        # strictly gating 90-deg off-path decoy detours (explore_gate = 0.25).
+        # Directional-cone alignment toward geodesic A* 1-hop expert waypoint w_t*
+        # (works cleanly around dungeon walls without Euclidean corner distortion, while
+        # strictly gating 90-deg off-path decoy detours to explore_gate = 0.20).
         vx = float(w_star[0]) - float(robot_pos_prev[0])
         vy = float(w_star[1]) - float(robot_pos_prev[1])
-        gx = float(g_head[0]) - float(robot_pos_prev[0])
-        gy = float(g_head[1]) - float(robot_pos_prev[1])
         sx = float(robot_pos_next[0]) - float(robot_pos_prev[0])
         sy = float(robot_pos_next[1]) - float(robot_pos_prev[1])
         prev_d_to_w = math.hypot(vx, vy)
-        prev_d_to_g = math.hypot(gx, gy)
-        next_d_to_g = math.hypot(float(g_head[0]) - float(robot_pos_next[0]), float(g_head[1]) - float(robot_pos_next[1]))
         step_norm = math.hypot(sx, sy)
         cos_align = ((vx * sx + vy * sy) / (prev_d_to_w * step_norm)) if (prev_d_to_w > 1e-6 and step_norm > 1e-6) else 1.0
-        cos_goal = ((gx * sx + gy * sy) / (prev_d_to_g * step_norm)) if (prev_d_to_g > 1e-6 and step_norm > 1e-6) else 1.0
-        progress_g = prev_d_to_g - next_d_to_g
-
-        # Allow fast long-range hops in the same forward direction (cos_align >= 0.65)
-        # even if they overshoot the nearest 1-hop w_star toward g_head.
-        is_aligned = (
-            (d_t <= 15.0)
-            or (cos_align >= 0.65 and (d_t <= max(prev_d_to_w, 45.0) or progress_g > 15.0))
-            or (cos_goal >= 0.75 and progress_g > 25.0)
-        )
+        is_aligned = (d_t <= 15.0) or (cos_align >= 0.65 and d_t <= max(prev_d_to_w, 45.0))
 
         if is_aligned:
             explore_gate = 1.0
-            # Pure progress-proportional alignment (no flat per-step base) so fast corridor
-            # hops strictly dominate short baby steps while staying aligned with P_g.
-            r_align = float(np.clip(progress_g / 60.0, 0.0, 1.8))
+            denom = max(prev_d_to_w, 40.0)
+            r_align = 1.0 * max(0.0, 1.0 - d_t / denom)
         else:
-            explore_gate = 0.15
+            explore_gate = 0.20
             r_align = 0.0
 
-        # Per-step time cost penalizes multi-hop crawling & accelerates steps_to_95
-        r_explore = raw_explore * explore_gate + r_align - 0.08
+        r_explore = raw_explore * explore_gate + r_align
 
         # Rendezvous surplus capture reward on high-BW sync
         r_rdv = 0.0

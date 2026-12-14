@@ -1,27 +1,21 @@
 [eval_comm_stress] Live vLLM healthy at http://127.0.0.1:8000/v1 (model=Qwen/Qwen2.5-7B-Instruct)
-[eval_comm_stress] Running 5 configs x 4 regimes x 6 seeds = 120 real episodes
+[eval_comm_stress] Running 6 configs x 4 regimes x 6 seeds = 144 real episodes
   Seed 0: test/hybrid/101.png (n_agent=4, max_steps=196)
   Seed 1: test/complex/101.png (n_agent=5, max_steps=280)
   Seed 2: generated/complex_gen/003.png (n_agent=5, max_steps=280)
   Seed 3: test/hybrid/192.png (n_agent=4, max_steps=196)
   Seed 4: test/complex/214.png (n_agent=5, max_steps=280)
   Seed 5: generated/complex_gen/013.png (n_agent=5, max_steps=280)
-[eval_comm_stress] Resuming with 24 existing episodes.
+[eval_comm_stress] Resuming with 96 existing episodes.
 
-[Config: Heuristic-FS] Launching 24 episodes across 24 workers...
-[Config: Heuristic-FS] Done in 110.7s | exp=0.975 max_dist=6007.3 s95=105.2 overlap=1.700 llm_fallbacks=0
+[Config: IR2] Launching 4 episodes across 4 workers...
+[Config: IR2] Done in 816.2s | exp=0.848 max_dist=13545.1 s95=205.2 overlap=1.819 llm_fallbacks=0
 
-[Config: w/o ToM & Packet] Launching 24 episodes across 3 workers...
-[Config: w/o ToM & Packet] Done in 762.8s | exp=0.971 max_dist=7694.3 s95=126.3 overlap=1.703 llm_fallbacks=0
+[Config: w/o Reconnect-Refl] Launching 24 episodes across 2 workers...
+[Config: w/o Reconnect-Refl] Done in 702.5s | exp=0.973 max_dist=5671.8 s95=109.5 overlap=1.484 llm_fallbacks=0
 
-[Config: w/o Slow-RDV] Launching 24 episodes across 3 workers...
-[Config: w/o Slow-RDV] Done in 733.4s | exp=0.976 max_dist=6811.9 s95=109.5 overlap=1.710 llm_fallbacks=0
-
-[Config: w/o Reconnect-Refl] Launching 24 episodes across 3 workers...
-[Config: w/o Reconnect-Refl] Done in 746.5s | exp=0.973 max_dist=7092.3 s95=124.9 overlap=1.801 llm_fallbacks=0
-
-[Config: Ours] Launching 24 episodes across 3 workers...
-[Config: Ours] Done in 665.7s | exp=0.975 max_dist=6409.4 s95=108.8 overlap=1.673 llm_fallbacks=0
+[Config: Ours] Launching 24 episodes across 2 workers...
+[Config: Ours] Done in 723.4s | exp=0.975 max_dist=5854.1 s95=109.0 overlap=1.636 llm_fallbacks=2
 [eval_comm_stress] Saved Fig 4 showcase -> results/fig4_trajectory_showcase.json & results/fig4_trajectory_maps.npz
 
-[eval_comm_stress] COMPLETE in 3019.2s -> results/eval_summary.csv & results/eval_summary.json
+[eval_comm_stress] COMPLETE in 2242.2s -> results/eval_summary.csv & results/eval_summary.json

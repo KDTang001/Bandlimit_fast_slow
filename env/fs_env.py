@@ -899,11 +899,13 @@ class FastSlowEnv:
     ) -> None:
         rid = int(robot_id)
         if self._is_direct_llm_planner():
+            _, mates_now = self._build_direct_llm_inputs(rid, cg, pos_xy)
             res = self.slow_planner.poll_completed_plan(
                 robot_id=rid,
                 current_community_graph=cg,
                 current_global_graph=self.graph_generators[rid].global_graph,
                 current_own_pos=pos_xy,
+                current_teammate_beliefs=mates_now,
             )
             if res is not None:
                 raw = res.plan
@@ -953,6 +955,7 @@ class FastSlowEnv:
         robot_id: int,
         cg: Any,
         pos_xy: Tuple[float, float],
+        in_flight: bool = False,
     ) -> bool:
         if self.reflection_manager is None:
             return False
@@ -970,6 +973,7 @@ class FastSlowEnv:
             target_frontiers: Optional[int] = None
             geo_dist: Optional[float] = None
             pred_cleared: List[int] = []
+            plan_mode = str(plan.mode) if plan is not None else "EXPLORE"
             if plan is not None:
                 pred_cleared = [int(c) for c in plan.predicted_teammate_cleared]
                 if plan.target_sequence and int(plan.target_sequence[0]) in nodes:
@@ -977,7 +981,7 @@ class FastSlowEnv:
                     target_cid = tcid
                     cn = nodes[tcid]
                     # Only treat frontier_count==0 as cleared_trigger during EXPLORE (never RENDEZVOUS)
-                    if plan.mode == "EXPLORE":
+                    if plan_mode == "EXPLORE":
                         target_frontiers = int(cn.frontier_count)
                     geo_dist = float(
                         math.hypot(float(cn.centroid[0]) - pos_xy[0], float(cn.centroid[1]) - pos_xy[1])
@@ -997,11 +1001,13 @@ class FastSlowEnv:
                             }
                             cid_path = _astar_community_path(curr_cid, tcid, comm_dict, adj)
                             if len(cid_path) >= 2:
+                                # Measure forward geodesic distance from own_pos directly to next hop
+                                # (avoid backward detour to cid_path[0] centroid which makes progress < 0!)
                                 d_sum = math.hypot(
-                                    comm_dict[cid_path[0]]["centroid"][0] - pos_xy[0],
-                                    comm_dict[cid_path[0]]["centroid"][1] - pos_xy[1],
+                                    comm_dict[cid_path[1]]["centroid"][0] - pos_xy[0],
+                                    comm_dict[cid_path[1]]["centroid"][1] - pos_xy[1],
                                 )
-                                for a, b in zip(cid_path[:-1], cid_path[1:]):
+                                for a, b in zip(cid_path[1:-1], cid_path[2:]):
                                     d_sum += math.hypot(
                                         comm_dict[b]["centroid"][0] - comm_dict[a]["centroid"][0],
                                         comm_dict[b]["centroid"][1] - comm_dict[a]["centroid"][1],
@@ -1018,6 +1024,8 @@ class FastSlowEnv:
                             communities=nodes,
                             step=self.step_count,
                         )
+            if in_flight or plan_mode == "RENDEZVOUS":
+                return False
             res = self.reflection_manager.update_step(
                 step=self.step_count,
                 delta_free=delta_free,
@@ -1029,14 +1037,25 @@ class FastSlowEnv:
             return bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
 
         if hasattr(self.reflection_manager, "check_event_a"):
-            res = self.reflection_manager.check_event_a(
-                robot_id=rid,
-                step=self.step_count,
-                community_graph=cg,
-                current_plan=plan,
-                own_pos=pos_xy,
-                robot_belief=self.robot_beliefs[rid],
-            )
+            try:
+                res = self.reflection_manager.check_event_a(
+                    robot_id=rid,
+                    step=self.step_count,
+                    community_graph=cg,
+                    current_plan=plan,
+                    own_pos=pos_xy,
+                    robot_belief=self.robot_beliefs[rid],
+                    in_flight=in_flight,
+                )
+            except TypeError:
+                res = self.reflection_manager.check_event_a(
+                    robot_id=rid,
+                    step=self.step_count,
+                    community_graph=cg,
+                    current_plan=plan,
+                    own_pos=pos_xy,
+                    robot_belief=self.robot_beliefs[rid],
+                )
             return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
         return False
 
@@ -1095,8 +1114,69 @@ class FastSlowEnv:
                 and plan.mode == "EXPLORE"
                 and plan.target_sequence
                 and plan.target_sequence[0] in tm.communities
+                and tm.communities[plan.target_sequence[0]].frontier_count == 0
             ):
-                target_cleared = tm.communities[plan.target_sequence[0]].frontier_count == 0
+                # For async LLM planners, advance seamlessly along the multi-stop TSP tour
+                # when the next stop still has frontiers, is unclaimed by a lower-ID teammate,
+                # and is not substantially farther than a newly revealed nearby frontier.
+                # Synchronous planners (MockSlowPlanner) always replan immediately at 0 latency.
+                is_async_planner = hasattr(self.slow_planner, "submit_plan_request")
+                remaining_stops = [
+                    cid for cid in plan.target_sequence[1:]
+                    if cid in tm.communities and tm.communities[cid].frontier_count > 0
+                ]
+                should_replan = True
+                if is_async_planner and remaining_stops:
+                    pos_cur = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
+                    next_c = int(remaining_stops[0])
+                    claimed_lower = {
+                        int(tb["matched_cid"])
+                        for tid, tb in self.teammate_intent_beliefs[i].items()
+                        if self.enable_tom_packet
+                        and int(tid) < i
+                        and tb.get("matched_cid") is not None
+                        and (self.step_count - int(tb.get("last_comm_step", -999))) <= 15
+                    }
+                    next_claimed = next_c in claimed_lower
+                    c_next_xy = tm.communities[next_c].centroid
+                    d_next = math.hypot(float(c_next_xy[0]) - pos_cur[0], float(c_next_xy[1]) - pos_cur[1])
+                    unclaimed_dists = [
+                        math.hypot(float(cn.centroid[0]) - pos_cur[0], float(cn.centroid[1]) - pos_cur[1])
+                        for cid, cn in tm.communities.items()
+                        if cn.frontier_count > 0 and int(cid) not in claimed_lower
+                    ]
+                    d_min_unclaimed = min(unclaimed_dists) if unclaimed_dists else d_next
+                    if (not next_claimed) and d_next <= max(200.0, 1.5 * d_min_unclaimed):
+                        should_replan = False
+
+                    # Advance plan/macro_path immediately (either continuing tour or bridging async flight)
+                    plan.target_sequence = remaining_stops
+                    cg_cur = tm.community_graph
+                    if getattr(cg_cur, "nodes", None):
+                        c_now = min(
+                            cg_cur.nodes.keys(),
+                            key=lambda c: math.hypot(
+                                cg_cur.nodes[c].centroid[0] - pos_cur[0],
+                                cg_cur.nodes[c].centroid[1] - pos_cur[1],
+                            ),
+                        )
+                        comm_d = {
+                            cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+                            for cid, cn in cg_cur.nodes.items()
+                        }
+                        new_mp: List[Tuple[float, float]] = []
+                        prev_c = c_now
+                        for dst_c in remaining_stops:
+                            if dst_c in comm_d:
+                                for hc in _astar_community_path(prev_c, dst_c, comm_d, cg_cur.adj):
+                                    pt = comm_d[hc]["centroid"]
+                                    if not new_mp or math.hypot(pt[0] - new_mp[-1][0], pt[1] - new_mp[-1][1]) > 1e-3:
+                                        new_mp.append(pt)
+                                prev_c = dst_c
+                        if new_mp:
+                            plan.macro_path = new_mp
+                if should_replan:
+                    target_cleared = True
 
             need_topo = (
                 self.step_count == 0
@@ -1136,9 +1216,10 @@ class FastSlowEnv:
                 self.slow_planner, "submit_plan_request"
             ):
                 self._poll_async_plan(i, cg, pos_xy)
+                in_flight_i = self._planner_is_in_flight(i)
 
                 # Event A check via ReflectionManager (adapter or direct)
-                event_a_trigger = self._check_event_a_trigger(i, cg, pos_xy)
+                event_a_trigger = self._check_event_a_trigger(i, cg, pos_xy, in_flight=in_flight_i)
 
                 # Packet-driven target deconfliction (strictly decentralized via 24-bit packets):
                 # If a lower-ID teammate's fresh intent packet claims our exact target community
@@ -1146,11 +1227,12 @@ class FastSlowEnv:
                 conflict_replan = False
                 cur_p = self.current_plans[i]
                 if (
-                    self.enable_tom_packet
+                    not in_flight_i
+                    and self.enable_tom_packet
                     and cur_p is not None
                     and cur_p.mode == "EXPLORE"
                     and cur_p.target_sequence
-                    and (self.step_count - self.last_conflict_replan_step[i]) >= 6
+                    and (self.step_count - self.last_conflict_replan_step[i]) >= 10
                     and getattr(cg, "nodes", None)
                 ):
                     my_t0 = int(cur_p.target_sequence[0])
@@ -1515,8 +1597,8 @@ class FastSlowEnv:
                     if (
                         force_replan
                         and hasattr(self.slow_planner, "submit_plan_request")
-                        and (target_invalidated or delta_sum >= 2000)
-                        and (self.step_count - self.last_event_b_force_step[i]) >= 10
+                        and (target_invalidated or delta_sum >= 8000)
+                        and (self.step_count - self.last_event_b_force_step[i]) >= 20
                     ):
                         self.last_event_b_force_step[i] = int(self.step_count)
                         memories = self._get_reflection_memories(i)

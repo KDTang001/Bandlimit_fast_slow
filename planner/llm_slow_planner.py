@@ -82,14 +82,14 @@ _SYSTEM_PROMPT = (
     "teammate_beliefs{rid,mode,cid,gain_lvl,eta,age}; reflection_memories(<=5).\n"
     "Rules:\n"
     "1. ToM: Infer predicted_teammate_cleared from teammate_beliefs and reflection_memories.\n"
-    "2. EXPLORE: Pick 1..3 cids from free_frontier_cids (unclaimed reachable frontiers with SMALL dist "
-    "and high frontiers), chaining nearby adj regions to minimize travel distance and overlap. "
+    "2. EXPLORE: Pick 2..3 cids (1 if only 1 exists) from free_frontier_cids (unclaimed reachable frontiers "
+    "with SMALL dist and high frontiers), chaining nearby adj regions to minimize travel distance and overlap. "
     "Break ties using robot_id so teammates spread across different branches.\n"
     "3. RENDEZVOUS: Follow rdv_signal: 'IMMEDIATE_RDV'->mode='RENDEZVOUS', rendezvous_hub=rdv_hub_hint; "
     "'SWITCH_ON_COMM'->mode='EXPLORE', switch_to_rdv_after_first_comm=true, rendezvous_hub=rdv_hub_hint; "
     "'EXPLORE_ONLY'->mode='EXPLORE', switch_to_rdv_after_first_comm=false, rendezvous_hub=null.\n"
     "4. All cids in target_sequence (1..3) and rendezvous_hub MUST exist in communities. "
-    "reason_summary<=160 chars. Output SlowPlanSchema JSON only."
+    "Keep reason_summary brief (<=60 chars). Output SlowPlanSchema JSON only."
 )
 
 _STEP0_PROTOCOL_HINT = (
@@ -581,24 +581,30 @@ class LLMSlowPlanner:
         curr_mode = str(self_state.get("mode", "EXPLORE")).upper()
         is_ideal_comm = bool(self_state.get("is_ideal_comm", False))
 
-        # Compute opportunistic midpoint rendezvous hub toward nearest high-gain teammate
+        # Compute opportunistic midpoint rendezvous hub toward nearest fresh high-gain teammate
         reachable = _bfs_reachable(curr_cid, comms, adj)
         best_mate_cid: Optional[int] = None
         best_mate_dist = float("inf")
+        best_mate_gain = 0
+        best_mate_age = 999
         best_mate_rdv = False
         best_mate_score = -1.0
         for m in mates_clean:
             mc = m["cid"]
-            if mc is None or mc not in reachable or mc not in comms:
+            age_m = int(m["age"])
+            if mc is None or mc not in reachable or mc not in comms or age_m > 25:
                 continue
             d_m = _comm_dist(mc)
             g_m = float(m["gain_lvl"])
             is_m_rdv = str(m["mode"]).upper() == "RENDEZVOUS"
-            score = (2.0 if is_m_rdv else 1.0) * (g_m + 1.0) / (d_m + 120.0)
+            fresh_w = 1.0 / (1.0 + 0.04 * float(age_m))
+            score = fresh_w * (2.0 if is_m_rdv else 1.0) * (g_m + 1.0) / (d_m + 120.0)
             if score > best_mate_score:
                 best_mate_score = score
                 best_mate_cid = mc
                 best_mate_dist = d_m
+                best_mate_gain = int(m["gain_lvl"])
+                best_mate_age = age_m
                 best_mate_rdv = is_m_rdv
 
         rdv_hub_hint: Optional[int] = None
@@ -621,6 +627,7 @@ class LLMSlowPlanner:
             rdv_hub_hint = None
         elif (
             best_mate_cid is not None
+            and best_mate_age <= 15
             and (
                 (best_mate_rdv and steps_since_sync >= 18 and gain_ratio >= 2.0 and best_mate_dist <= 220.0)
                 or (
@@ -634,8 +641,10 @@ class LLMSlowPlanner:
             rdv_signal = "IMMEDIATE_RDV"
         elif (
             best_mate_cid is not None
+            and best_mate_age <= 20
             and steps_since_sync >= 24
-            and (gain_ratio >= 2.2 or max_mate_gain >= 5)
+            and gain_ratio >= 1.5
+            and (gain_ratio >= 2.2 or best_mate_gain >= 5)
             and (
                 best_mate_dist <= 210.0
                 or (best_mate_dist <= 280.0 and min_unclaimed_fr_dist >= 200.0)
@@ -713,6 +722,8 @@ class LLMSlowPlanner:
             }
             if not self.allow_rendezvous:
                 state_obj["constraint"] = "EXPLORE_ONLY_NO_RDV"
+            elif rdv_signal == "EXPLORE_ONLY":
+                state_obj["constraint"] = "EXPLORE_ONLY"
             state_json = json.dumps(state_obj, separators=(",", ":"), ensure_ascii=False)
             directive = ""
             if rdv_signal == "SWITCH_ON_COMM":
@@ -729,7 +740,7 @@ class LLMSlowPlanner:
                 directive = (
                     "\nDirective: rdv_signal=EXPLORE_ONLY; set mode='EXPLORE', "
                     "switch_to_rdv_after_first_comm=false, rendezvous_hub=null. "
-                    "Choose 1..3 cids from free_frontier_cids."
+                    "Chain 2..3 cids from free_frontier_cids (or 1 if only 1)."
                 )
             if include_hint:
                 return f"{_STEP0_PROTOCOL_HINT}\nSTATE_JSON:{state_json}{directive}"
@@ -795,10 +806,12 @@ class LLMSlowPlanner:
         own_pos: Tuple[float, float],
         community_graph: Any,
         teammate_beliefs: Optional[Sequence[Dict[str, Any]]] = None,
+        is_ideal_comm: bool = False,
     ) -> Tuple[SlowPlanSchema, bool]:
         comms, adj = _extract_graph_structures(community_graph)
+        disallow_rdv = (not self.allow_rendezvous) or bool(is_ideal_comm)
         if not comms:
-            if not self.allow_rendezvous and (
+            if disallow_rdv and (
                 raw_plan.mode != "EXPLORE"
                 or raw_plan.switch_to_rdv_after_first_comm
                 or raw_plan.rendezvous_hub is not None
@@ -831,11 +844,11 @@ class LLMSlowPlanner:
                     best_mate_gain = g
                     best_mate_cid = mc_i
 
-        # Enforce w/o Slow-RDV ablation constraint
+        # Enforce w/o Slow-RDV ablation constraint or continuous high-BW ideal comm
         mode: Literal["EXPLORE", "RENDEZVOUS"] = raw_plan.mode
         switch_rdv = bool(raw_plan.switch_to_rdv_after_first_comm)
         rdv_hub = raw_plan.rendezvous_hub
-        if not self.allow_rendezvous:
+        if disallow_rdv:
             mode = "EXPLORE"
             switch_rdv = False
             rdv_hub = None
@@ -850,6 +863,18 @@ class LLMSlowPlanner:
                 seen.add(c_int)
 
         if mode == "EXPLORE":
+            geo_dists_rep = _dijkstra_community_dists(curr_cid, comms, adj)
+
+            def _rep_dist(c: int) -> float:
+                if c in geo_dists_rep:
+                    return float(geo_dists_rep[c])
+                cx, cy = comms[c]["centroid"]
+                return float(math.hypot(cx - own_pos[0], cy - own_pos[1]))
+
+            def _score_rep(c: int) -> float:
+                pen = 0.45 if c in teammate_targets else 1.0
+                return pen * (comms[c]["frontier_count"] + 1.0) / (_rep_dist(c) + 80.0)
+
             # Prefer frontier-bearing reachable targets
             frontier_reachable = [
                 c for c in reachable if comms[c]["frontier_count"] > 0
@@ -859,23 +884,18 @@ class LLMSlowPlanner:
                 if seq_with_frontiers:
                     valid_seq = seq_with_frontiers[:3]
                 else:
-                    # Score reachable frontier communities
-                    def _score(c: int) -> float:
-                        cx, cy = comms[c]["centroid"]
-                        d = math.hypot(cx - own_pos[0], cy - own_pos[1])
-                        pen = 0.5 if c in teammate_targets else 1.0
-                        return pen * (comms[c]["frontier_count"] + 1.0) / (d + 50.0)
-
-                    best_c = max(frontier_reachable, key=_score)
+                    best_c = max(frontier_reachable, key=_score_rep)
                     valid_seq = [best_c]
+                # Avoid degenerate single-node [curr_cid] plan with zero forward lookahead
+                if len(valid_seq) == 1 and curr_cid is not None and valid_seq[0] == curr_cid:
+                    other_fr = [c for c in frontier_reachable if c != curr_cid]
+                    if other_fr:
+                        unclaimed_other = [c for c in other_fr if c not in teammate_targets]
+                        pool_next = unclaimed_other if unclaimed_other else other_fr
+                        next_c = max(pool_next, key=_score_rep)
+                        valid_seq.append(next_c)
             elif not valid_seq:
-                nearest_c = min(
-                    reachable,
-                    key=lambda c: math.hypot(
-                        comms[c]["centroid"][0] - own_pos[0],
-                        comms[c]["centroid"][1] - own_pos[1],
-                    ),
-                )
+                nearest_c = min(reachable, key=_rep_dist)
                 valid_seq = [nearest_c]
 
             if switch_rdv and (rdv_hub is None or int(rdv_hub) not in reachable):
@@ -1207,6 +1227,7 @@ class LLMSlowPlanner:
         current_community_graph: Any = None,
         current_global_graph: Any = None,
         current_own_pos: Optional[Tuple[float, float]] = None,
+        current_teammate_beliefs: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Optional[SlowPlanResult]:
         """Non-blocking poll; returns SlowPlanResult once async future resolves, else None."""
         rid = int(robot_id)
@@ -1237,13 +1258,31 @@ class LLMSlowPlanner:
         own_pos = (float(own_pos_raw[0]), float(own_pos_raw[1]))
         curr_cid = self_state.get("curr_cid")
         curr_cid = None if curr_cid is None else int(curr_cid)
+        if current_community_graph is not None and current_own_pos is not None:
+            comms_cur, _ = _extract_graph_structures(cgraph)
+            if comms_cur:
+                curr_cid = int(
+                    min(
+                        comms_cur.keys(),
+                        key=lambda c: math.hypot(
+                            comms_cur[c]["centroid"][0] - own_pos[0],
+                            comms_cur[c]["centroid"][1] - own_pos[1],
+                        ),
+                    )
+                )
+        mates_eval = (
+            list(current_teammate_beliefs)
+            if current_teammate_beliefs is not None
+            else entry["teammate_beliefs"]
+        )
 
         validated_plan, repaired = self.validate_and_repair_plan(
             raw_plan=raw_plan,
             curr_cid=curr_cid,
             own_pos=own_pos,
             community_graph=cgraph,
-            teammate_beliefs=entry["teammate_beliefs"],
+            teammate_beliefs=mates_eval,
+            is_ideal_comm=bool(self_state.get("is_ideal_comm", False)),
         )
         ordered_cids, macro_path = self.solve_tsp_macro_path(
             own_pos=own_pos,

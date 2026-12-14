@@ -407,6 +407,8 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
     ax.set_ylabel("Mean LLM Calls / Episode")
     ax.set_xticks(x_c)
     ax.set_xticklabels([CONFIG_STYLES.get(c, {}).get("short", c) for c in llm_cfgs])
+    max_calls_top = max((m + s for m, s in zip(calls_m, calls_s)), default=1.0)
+    ax.set_ylim(0, max(10.0, max_calls_top * 1.42))
     ax.set_title("(d) Async Slow-Planner Overhead & Non-Blocking Wait")
 
     ax2 = ax.twinx()
@@ -430,11 +432,11 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
         label="Blocking Wait (%)",
     )
     ax2.set_ylabel("Compute / Wait Ratio (%)", color="#2ca02c")
-    ax2.set_ylim(0, max(5.0, max(async_pct_m + [1.0]) * 1.35))
+    ax2.set_ylim(0, max(5.0, max(async_pct_m + [1.0]) * 1.45))
 
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, framealpha=0.9)
+    ax.legend(h1 + h2, l1 + l2, loc="upper center", ncol=2, frameon=True, framealpha=0.92, fontsize=8.0)
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(

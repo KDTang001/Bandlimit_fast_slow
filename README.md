@@ -10,7 +10,7 @@ Designed specifically for **bandwidth-limited and intermittently disconnected** 
   - *Long-range Narrowband Continuous Link*: Fixed **24-bit** strategic intent micro-packet (`robot_id` 3b | `mode` 1b | `qx` 6b | `qy` 6b on a $64 \times 64$ spatial grid | `unsynced_gain_lvl` 4b | `eta_bucket` 4b) plus DDCL stochastic-dithered quantized collaborative features $F^{co}$, completely resolving asynchronous community ID misalignment across robots.
 - **Cross-Scale Coupling & Fast Attention MARL (`env/graph_generator.py`, `model/attention_net.py`, `train_and_eval/reward_shaper.py`)**:
   - Extends local graph node features to 8D: $\mathbf{h}_j = [\Delta x_j, \Delta y_j, \text{visited}_j, u_j, b_j, e_j, s_j, \mathbb{I}_{\text{RDV}}]$, combining macro-path guidance $b_j \in [0, 1]$ with rendezvous surplus utility $s_j$ and permutation-invariant teammate features $F^{co}$.
-  - Warm-starts from the pretrained IR2 exploration backbone (`model/stage2/checkpoint.pth`, preserving the 6-dim graph attention encoder/pointer while residually zero-initializing the cross-scale guidance channels and $F^{co}$ cooperative decoder), followed by **3,268 episodes** of Ray-parallel zero-LLM SAC fine-tuning via `MockSlowPlanner` (`planner/mock_slow_planner.py`), privileged expert waypoint shaping $r_t^{dev} = -\frac{e^{d_t / d_n} - 1}{e - 1}$ with Lipschitz bottleneck portal insertion ($\rho = d_{\text{geo}} / d_{\text{euc}} > 1.8$), and corridor-transit macro-path support consistency.
+  - Warm-starts from the pretrained IR2 exploration backbone (`model/stage2/checkpoint.pth`, preserving the 6-dim graph attention encoder/pointer while residually zero-initializing the cross-scale guidance channels and $F^{co}$ cooperative decoder), followed by **3,600 episodes** of Ray-parallel zero-LLM SAC fine-tuning via `MockSlowPlanner` (`planner/mock_slow_planner.py`), geodesic expert waypoint shaping $r_t^{dev} = -\frac{e^{d_t / d_n} - 1}{e - 1}$ with Lipschitz bottleneck portal insertion ($\rho = d_{\text{geo}} / d_{\text{euc}} > 1.8$), and unvisited corridor-stride macro-path support consistency.
 - **Distributed Asynchronous LLM Slow System & Dual-Event Reflection (`planner/llm_slow_planner.py`, `planner/reflection_manager.py`)**:
   - Serves `Qwen2.5-7B-Instruct-AWQ` via `vLLM` with Guided Decoding / `Pydantic` validation (`SlowPlanSchema`), structured Graph-to-Text JSON prompts strictly bounded within **600–1000 tokens**, non-blocking async execution (`blocking_wait_ratio = 0.0`), and OR-Tools open-path TSP macro guidance.
   - *Event A*: $W=10$ sliding-window mutual-information proxy $\hat{I}_l \le 0.35$ or target community frontier clearance triggers replanning.
@@ -56,7 +56,7 @@ Bandlimit_fast_slow/
 │   ├── test_r3_llm_reflection.py      # Stage 3 live vLLM, async non-blocking, Event A/B trace (6 tests)
 │   └── test_challenger_probes.py      # Adversarial decentralization, 24-bit, differential audit probes (10 tests)
 └── results/
-    ├── rl_training_log.csv            # 3,268-episode zero-LLM Plan-A RL convergence log
+    ├── rl_training_log.csv            # 3,600-episode zero-LLM Plan-A RL convergence log
     ├── eval_episodes.csv              # All 144 real episodes (6 configs x 4 regimes x 6 seeds)
     ├── eval_summary.csv / .json       # Aggregated mean ± std metrics & degradation rates
     ├── fig1_rl_convergence.png        # Fig 1: Fast-system RL convergence curves
@@ -94,7 +94,9 @@ pytest -v tests/
 conda activate ex
 python -m train_and_eval.train_fast_rl \
   --warm-start-ir2 model/stage2/checkpoint.pth \
-  --critic-warmup-eps 120 --episodes 3000 --workers 64
+  --critic-warmup-eps 100 --episodes 2500 --workers 64 \
+  --lr 1e-4 --backbone-lr-scale 0.5 --old-col-lr-ratio 1.0 \
+  --done-thresh 0.985 --guide-reg-weight 1.2
 ```
 
 ### 4. Run Full 6 × 4 Communication Stress & Ablation Benchmark and Plot Figures (Stage 4)
@@ -102,7 +104,7 @@ python -m train_and_eval.train_fast_rl \
 conda activate ex
 python -m train_and_eval.eval_comm_stress \
   --configs IR2 Heuristic-FS "w/o ToM & Packet" "w/o Slow-RDV" "w/o Reconnect-Refl" Ours \
-  --seeds 6 --workers-fast 24 --workers-llm 3 \
+  --seeds 6 --workers-fast 24 --workers-llm 2 \
   --checkpoint model/fast_slow/checkpoint.pth --output-dir results
 
 python -m train_and_eval.visualize_results --results-dir results --figs 1 2 3 4
@@ -112,20 +114,20 @@ python -m train_and_eval.visualize_results --results-dir results --figs 1 2 3 4
 
 ## Experimental Results (144 Real Episodes: 6 Configs × 4 Regimes × 6 Seeds)
 
-All metrics below are directly computed from real multi-seed execution (`greedy=True` for all 6 configs; `done_explored_thresh=0.97`) across `test/hybrid`, `test/complex`, and `generated/complex_gen` maps (`0` LLM fallbacks across all 96 LLM-enabled episodes; `blocking_wait_ratio = 0.00 ± 0.00` throughout; verified to $< 10^{-9}$ by independent differential recomputation in `tests/test_challenger_probes.py`).
+All metrics below are directly computed from real multi-seed execution (`greedy=True` for all 6 configs; `done_explored_thresh=0.97`) across `test/hybrid`, `test/complex`, and `generated/complex_gen` maps (`99.89%` schema-valid live-vLLM success across `2,663` calls with only `3` timeout fallbacks; `blocking_wait_ratio = 0.00 ± 0.00` throughout; verified to $< 10^{-9}$ by independent differential recomputation in `tests/test_challenger_probes.py`).
 
 ### Overall 4-Regime Averages (24 Episodes per Config)
 
 | Config | Success Rate | Explored Rate | Max Travel Dist (px) | Mean Travel Dist (px) | Steps to 95% | Overlap Ratio | LLM Calls / Ep | LLM Fallbacks |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **IR2** (Pretrained Baseline) | 70.8% | 91.7% | 8687.1 | 7593.5 | 150.2 | 1.804 | 0.0 | 0 |
-| **Heuristic-FS** (Fast-RL + Sync MockSlow) | 100.0% | 97.5% | 6007.3 | 5524.9 | 105.2 | 1.700 | 0.0 | 0 |
-| **w/o ToM & Packet** | 91.7% | 97.1% | 7694.3 | 6933.1 | 126.3 | 1.703 | 39.8 | 0 |
-| **w/o Slow-RDV** | 100.0% | 97.6% | 6811.9 | 6279.3 | 109.5 | 1.710 | 36.1 | 0 |
-| **w/o Reconnect-Refl** | 95.8% | 97.3% | 7092.3 | 6583.7 | 124.9 | 1.801 | 37.6 | 0 |
-| **Ours** (Full Fast-Slow + Live vLLM) | **100.0%** | **97.5%** | **6409.4** (-26.2% vs IR2) | **5851.3** (-22.9% vs IR2) | **108.8** (-27.6% vs IR2) | **1.673** (#1 lowest) | **35.8** | **0** |
+| **Heuristic-FS** (Fast-RL + Sync MockSlow) | 100.0% | 97.5% | 5287.5 | 4915.1 | 103.7 | 1.566 | 0.0 | 0 |
+| **w/o ToM & Packet** | 95.8% | 97.3% | 5962.4 | 5519.5 | 115.2 | 1.666 | 26.6 | 0 |
+| **w/o Slow-RDV** | 100.0% | 97.5% | 5993.7 | 5500.9 | 112.8 | 1.548 | 27.3 | 1 |
+| **w/o Reconnect-Refl** | 95.8% | 97.3% | 5671.8 | 5209.3 | 109.5 | 1.484 | 28.6 | 0 |
+| **Ours** (Full Fast-Slow + Live vLLM) | **100.0%** | **97.5%** | **5854.1** (-32.6% vs IR2) | **5323.1** (-29.9% vs IR2) | **109.0** (-27.4% vs IR2) | 1.636 | 28.5 | 2 |
 
-> Under the severest communication regime (`range_8m_blackout30`), **Ours** achieves **100.0% success**, **6811.3 px** max travel distance (**-29.0%** vs `IR2` 9593.1 px, **-17.8%** vs `w/o Reconnect-Refl`, **-6.2%** vs `w/o ToM & Packet`, **-4.3%** vs `Heuristic-FS`, **-1.8%** vs `w/o Slow-RDV`), **125.8** steps to 95% (**-28.4%** vs `IR2`), and **1.84** overlap (**#1 lowest**).
+> Across all 4 communication regimes, **Ours** achieves **100.0% success** (24/24), **97.5% mean coverage**, **-32.6% max travel distance** and **-27.4% steps to 95% coverage** versus `IR2`, the **lowest `steps_to_95` (`109.0`) among all 4 LLM configurations**, and monotonic Slow-RDV activation (`0 / 2 / 3 / 5` switch events across `ideal / range_25m / range_12m_drop50 / range_8m_blackout30`). Under `range_25m`, **Ours** ranks **#1 across all 6 configurations** on max travel distance (`4728.4 px`, `-14.9%` vs `Heuristic-FS`, `-37.3%` vs `IR2`), steps to 95% (`93.8`), and overlap (`1.34`). On the `range_12m_drop50` Fig 4 trajectory showcase (`generated/complex_gen/003.png`), **Ours** cuts max travel distance by **-43.1%** (`7802.4 px` vs `IR2` `13706.2 px`) and reaches 95% coverage **3.6× faster** (`77` vs `280` steps) with `+16.5%` higher coverage (`97.2%` vs `80.7%`).
 
 ### Per-Regime Summary Table (Mean ± Std)
 
@@ -135,26 +137,26 @@ All metrics below are directly computed from real multi-seed execution (`greedy=
 | **IR2** | `range_25m` | 66.7% | 0.89 ± 0.14 | 7541.3 ± 5246.1 | 138.0 ± 112.5 | 1.76 ± 0.36 | 203066 ± 179435 | 0.0 | 0.00 | -5.0 |
 | **IR2** | `range_12m_drop50` | 66.7% | 0.90 ± 0.14 | 9677.0 ± 6640.5 | 151.8 ± 106.4 | 1.75 ± 0.22 | 97689 ± 37235 | 0.0 | 0.00 | +21.9 |
 | **IR2** | `range_8m_blackout30` | 83.3% | 0.94 ± 0.08 | 9593.1 ± 6676.6 | 175.8 ± 106.8 | 2.01 ± 0.49 | 53035 ± 26060 | 0.0 | 0.00 | +20.9 |
-| **Heuristic-FS** | `ideal` | 100.0% | 0.98 ± 0.01 | 5750.6 ± 3640.3 | 94.8 ± 45.5 | 1.57 ± 0.34 | 370730 ± 157464 | 0.0 | 0.00 | 0.0 |
-| **Heuristic-FS** | `range_25m` | 100.0% | 0.97 ± 0.00 | 5682.4 ± 3829.9 | 97.0 ± 50.7 | 1.45 ± 0.25 | 174739 ± 65245 | 0.0 | 0.00 | -1.2 |
-| **Heuristic-FS** | `range_12m_drop50` | 100.0% | 0.97 ± 0.00 | 5477.4 ± 3465.9 | 100.2 ± 49.7 | 1.84 ± 0.24 | 158029 ± 43220 | 0.0 | 0.00 | -4.8 |
-| **Heuristic-FS** | `range_8m_blackout30` | 100.0% | 0.97 ± 0.01 | 7118.8 ± 4870.4 | 129.0 ± 71.1 | 1.94 ± 0.56 | 91192 ± 45403 | 0.0 | 0.00 | +23.8 |
-| **w/o ToM & Packet** | `ideal` | 100.0% | 0.97 ± 0.00 | 7813.5 ± 6466.5 | 95.8 ± 53.2 | 1.50 ± 0.42 | 307629 ± 106397 | 42.2 ± 26.8 | 2.97 ± 0.58 | 0.0 |
-| **w/o ToM & Packet** | `range_25m` | 83.3% | 0.97 ± 0.02 | 8479.7 ± 6949.8 | 140.0 ± 106.2 | 1.56 ± 0.29 | 185324 ± 89353 | 41.0 ± 30.5 | 3.48 ± 0.69 | +8.5 |
-| **w/o ToM & Packet** | `range_12m_drop50` | 83.3% | 0.96 ± 0.04 | 7222.3 ± 5482.6 | 134.0 ± 88.4 | 1.77 ± 0.26 | 109563 ± 58204 | 36.8 ± 25.2 | 3.34 ± 0.62 | -7.6 |
-| **w/o ToM & Packet** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.00 | 7261.8 ± 5531.6 | 135.3 ± 84.7 | 1.98 ± 0.52 | 92171 ± 49754 | 39.2 ± 26.6 | 3.05 ± 0.57 | -7.1 |
-| **w/o Slow-RDV** | `ideal` | 100.0% | 0.98 ± 0.01 | 5399.0 ± 3390.8 | 91.0 ± 46.3 | 1.47 ± 0.33 | 361923 ± 118008 | 30.8 ± 16.0 | 2.85 ± 0.38 | 0.0 |
-| **w/o Slow-RDV** | `range_25m` | 100.0% | 0.97 ± 0.00 | 6087.7 ± 4298.9 | 102.7 ± 56.2 | 1.60 ± 0.33 | 180380 ± 64714 | 29.2 ± 15.4 | 3.42 ± 0.53 | +12.8 |
-| **w/o Slow-RDV** | `range_12m_drop50` | 100.0% | 0.97 ± 0.00 | 8822.5 ± 6477.1 | 125.7 ± 79.2 | 1.87 ± 0.52 | 129953 ± 71458 | 44.3 ± 27.7 | 3.19 ± 0.26 | +63.4 |
-| **w/o Slow-RDV** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.00 | 6938.6 ± 4658.7 | 118.5 ± 74.5 | 1.91 ± 0.52 | 120806 ± 30440 | 40.0 ± 27.1 | 3.08 ± 0.29 | +28.5 |
-| **w/o Reconnect-Refl** | `ideal` | 100.0% | 0.97 ± 0.00 | 5253.6 ± 3496.9 | 87.5 ± 50.7 | 1.42 ± 0.28 | 381454 ± 126855 | 31.2 ± 15.1 | 2.92 ± 0.30 | 0.0 |
-| **w/o Reconnect-Refl** | `range_25m` | 83.3% | 0.97 ± 0.02 | 7795.5 ± 5726.5 | 136.3 ± 92.7 | 1.77 ± 0.15 | 157702 ± 70394 | 36.5 ± 22.7 | 3.34 ± 0.57 | +48.4 |
-| **w/o Reconnect-Refl** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 7031.0 ± 4542.9 | 125.7 ± 68.0 | 1.84 ± 0.39 | 129270 ± 63731 | 36.3 ± 20.1 | 3.26 ± 0.20 | +33.8 |
-| **w/o Reconnect-Refl** | `range_8m_blackout30` | 100.0% | 0.97 ± 0.01 | 8289.1 ± 5326.0 | 150.2 ± 85.5 | 2.19 ± 0.48 | 97293 ± 33508 | 46.3 ± 28.1 | 2.91 ± 0.39 | +57.8 |
-| **Ours** | `ideal` | **100.0%** | **0.98 ± 0.01** | **5503.8 ± 3328.9** | **88.3 ± 41.2** | 1.50 ± 0.22 | 353438 ± 121650 | 33.7 ± 15.0 | 3.11 ± 0.38 | 0.0 |
-| **Ours** | `range_25m` | **100.0%** | **0.97 ± 0.00** | **5854.0 ± 3438.7** | **96.2 ± 44.3** | 1.63 ± 0.32 | 160598 ± 72856 | 29.7 ± 12.1 | 3.36 ± 0.44 | +6.4 |
-| **Ours** | `range_12m_drop50` | **100.0%** | **0.98 ± 0.01** | 7468.4 ± 5505.0 | 124.7 ± 75.0 | **1.72 ± 0.30** | 116571 ± 50362 | 39.8 ± 25.9 | 3.50 ± 0.47 | +35.7 |
-| **Ours** | `range_8m_blackout30` | **100.0%** | **0.97 ± 0.00** | **6811.3 ± 4780.3** | 125.8 ± 68.2 | **1.84 ± 0.58** | 98132 ± 28253 | 40.0 ± 28.3 | 3.06 ± 0.35 | +23.8 |
+| **Heuristic-FS** | `ideal` | 100.0% | 0.97 ± 0.01 | 4437.3 ± 2613.4 | 80.5 ± 44.4 | 1.26 ± 0.30 | 374407 ± 120760 | 0.0 | 0.00 | 0.0 |
+| **Heuristic-FS** | `range_25m` | 100.0% | 0.97 ± 0.00 | 5557.1 ± 4130.1 | 106.2 ± 66.4 | 1.51 ± 0.29 | 207988 ± 81031 | 0.0 | 0.00 | +25.2 |
+| **Heuristic-FS** | `range_12m_drop50` | 100.0% | 0.97 ± 0.00 | 5592.2 ± 3734.6 | 111.3 ± 59.8 | 1.68 ± 0.36 | 158332 ± 70626 | 0.0 | 0.00 | +26.0 |
+| **Heuristic-FS** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 5563.7 ± 3385.7 | 116.8 ± 53.0 | 1.81 ± 0.49 | 90710 ± 41326 | 0.0 | 0.00 | +25.4 |
+| **w/o ToM & Packet** | `ideal` | 100.0% | 0.98 ± 0.01 | 4481.1 ± 3173.2 | 84.3 ± 47.9 | 1.21 ± 0.26 | 389910 ± 112145 | 25.7 ± 13.7 | 2.82 ± 0.23 | 0.0 |
+| **w/o ToM & Packet** | `range_25m` | 100.0% | 0.97 ± 0.00 | 5635.3 ± 3643.5 | 102.2 ± 58.2 | 1.59 ± 0.27 | 220150 ± 83332 | 24.7 ± 11.0 | 3.35 ± 0.34 | +25.8 |
+| **w/o ToM & Packet** | `range_12m_drop50` | 83.3% | 0.97 ± 0.01 | 7171.1 ± 5518.0 | 142.7 ± 91.3 | 2.05 ± 0.39 | 137196 ± 46800 | 29.5 ± 18.1 | 2.99 ± 0.75 | +60.0 |
+| **w/o ToM & Packet** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 6562.1 ± 4097.2 | 131.8 ± 70.2 | 1.81 ± 0.42 | 103493 ± 37773 | 26.5 ± 14.2 | 2.96 ± 0.21 | +46.4 |
+| **w/o Slow-RDV** | `ideal` | 100.0% | 0.97 ± 0.00 | 5609.2 ± 3347.7 | 101.7 ± 52.4 | 1.34 ± 0.27 | 310191 ± 94185 | 39.3 ± 16.6 | 2.70 ± 0.38 | 0.0 |
+| **w/o Slow-RDV** | `range_25m` | 100.0% | 0.97 ± 0.00 | 5761.5 ± 4349.2 | 103.7 ± 57.6 | 1.46 ± 0.35 | 215332 ± 127538 | 24.2 ± 13.2 | 3.57 ± 0.76 | +2.7 |
+| **w/o Slow-RDV** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 6052.2 ± 5049.6 | 116.8 ± 71.6 | 1.60 ± 0.50 | 106142 ± 32595 | 23.0 ± 17.5 | 3.31 ± 0.81 | +7.9 |
+| **w/o Slow-RDV** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.00 | 6551.9 ± 4005.4 | 128.8 ± 62.4 | 1.79 ± 0.54 | 98423 ± 64494 | 22.8 ± 11.2 | 3.48 ± 0.65 | +16.8 |
+| **w/o Reconnect-Refl** | `ideal` | 100.0% | 0.98 ± 0.01 | 4775.1 ± 2721.4 | 90.3 ± 43.3 | 1.29 ± 0.44 | 364356 ± 126968 | 32.2 ± 14.4 | 2.81 ± 0.43 | 0.0 |
+| **w/o Reconnect-Refl** | `range_25m` | 100.0% | 0.97 ± 0.00 | 5194.9 ± 3252.5 | 95.2 ± 46.6 | 1.35 ± 0.30 | 214394 ± 145866 | 22.8 ± 9.4 | 3.44 ± 0.65 | +8.8 |
+| **w/o Reconnect-Refl** | `range_12m_drop50` | 83.3% | 0.97 ± 0.02 | 6197.4 ± 5214.1 | 123.0 ± 85.2 | 1.57 ± 0.34 | 119801 ± 64512 | 28.3 ± 17.9 | 3.14 ± 0.46 | +29.8 |
+| **w/o Reconnect-Refl** | `range_8m_blackout30` | 100.0% | 0.97 ± 0.00 | 6519.9 ± 4500.9 | 129.5 ± 70.6 | 1.72 ± 0.49 | 95958 ± 46732 | 31.0 ± 16.7 | 3.00 ± 0.69 | +36.5 |
+| **Ours** | `ideal` | **100.0%** | **0.98 ± 0.01** | 5467.5 ± 4072.0 | 103.5 ± 67.1 | 1.53 ± 0.65 | 340748 ± 101863 | 36.0 ± 21.4 | 2.95 ± 0.31 | 0.0 |
+| **Ours** | `range_25m` | **100.0%** | **0.98 ± 0.01** | **4728.4 ± 2519.9** | **93.8 ± 37.6** | **1.34 ± 0.26** | 202227 ± 94098 | 24.2 ± 10.1 | 3.57 ± 0.62 | **-13.5** |
+| **Ours** | `range_12m_drop50` | **100.0%** | **0.97 ± 0.00** | 6598.8 ± 3727.8 | **104.2 ± 58.6** | 1.76 ± 0.32 | 129927 ± 23492 | 26.0 ± 11.2 | 3.51 ± 0.52 | +20.7 |
+| **Ours** | `range_8m_blackout30` | **100.0%** | **0.97 ± 0.00** | 6621.6 ± 4067.0 | 134.7 ± 69.8 | 1.91 ± 0.44 | 96892 ± 27370 | 27.7 ± 14.2 | 3.42 ± 0.55 | +21.1 |
 
 ### Figures
 

@@ -501,9 +501,10 @@ class CommChannel:
                     narrowband_bits += link_bits
                 elif state == "HIGH_BW":
                     # On high-BW links, agents also have exact (unquantized or clean) intent/F^co
-                    if intent_packets is not None and intent_packets[k] is not None:
+                    # strictly when the corresponding cooperative channel is enabled.
+                    if self.enable_narrowband and intent_packets is not None and intent_packets[k] is not None:
                         received_packets[i][k] = decode_packet(intent_packets[k])
-                    if f_co_vectors is not None and f_co_vectors[k] is not None:
+                    if self.enable_ddcl and f_co_vectors is not None and f_co_vectors[k] is not None:
                         received_f_co[i][k] = np.clip(
                             np.asarray(f_co_vectors[k], dtype=np.float32), -1.0, 1.0
                         )
