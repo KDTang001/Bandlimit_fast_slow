@@ -75,28 +75,21 @@ class RobotPlanRuntimeState:
 
 
 _SYSTEM_PROMPT = (
-    "You are the Strategic Slow Planner for one decentralized robot in a "
-    "bandwidth-limited multi-robot exploration team.\n"
-    "You ONLY observe this robot's decentralized topological community graph G_g "
-    "(up to 25 regions), decoded 24-bit narrowband teammate intent packets, and "
-    "FIFO calibration memories.\n\n"
-    "Input JSON fields:\n"
-    "- self_state: {robot_id, curr_cid, mode, unsynced_gain, delta_m_min, gain_ratio, steps_since_sync, rdv_signal, step}\n"
-    "- communities_schema: [cid, x, y, frontiers, vis, adj]\n"
-    "- communities: regions (vis=visited ratio 0..1, adj=neighbor cids)\n"
-    "- teammate_beliefs: {rid, mode, cid, gain_lvl, eta, age}\n"
-    "- reflection_memories: up to 5 <=30-char calibration/stall notes\n\n"
+    "Strategic Slow Planner for one decentralized robot in a bandwidth-limited exploration team. "
+    "Observe only local community graph G_g (<=25 regions), 24-bit teammate packets, and FIFO memories.\n"
+    "Fields: self_state{robot_id,curr_cid,mode,unsynced_gain,delta_m_min,gain_ratio,steps_since_sync,rdv_signal,rdv_hub_hint,step}; "
+    "communities:[cid,dist,frontiers,vis,clm,adj] (dist=geodesic px, vis=0..1, clm=teammates targeting cid); "
+    "teammate_beliefs{rid,mode,cid,gain_lvl,eta,age}; reflection_memories(<=5).\n"
     "Rules:\n"
-    "1. ToM: Infer cleared cids (predicted_teammate_cleared) from teammate cid, mode, "
-    "gain_lvl, eta, age, corrected by reflection_memories.\n"
-    "2. EXPLORE: Pick 1..3 reachable frontier cids (frontiers>0) forming an efficient "
-    "forward tour avoiding teammate targets to minimize overlap.\n"
-    "3. RENDEZVOUS: Respect self_state.rdv_signal: if 'IMMEDIATE_RDV', set mode='RENDEZVOUS' "
-    "targeting a reachable rendezvous_hub; if 'SWITCH_ON_COMM', set mode='EXPLORE', "
-    "switch_to_rdv_after_first_comm=true, and rendezvous_hub to a valid hub cid near "
-    "the highest-gain teammate; if 'EXPLORE_ONLY', set mode='EXPLORE', switch_to_rdv_after_first_comm=false, and rendezvous_hub=null.\n"
-    "4. All cids in target_sequence (1..3) and non-null rendezvous_hub MUST exist in "
-    "communities. Keep reason_summary <=160 chars. Output valid SlowPlanSchema JSON only."
+    "1. ToM: Infer predicted_teammate_cleared from teammate_beliefs and reflection_memories.\n"
+    "2. EXPLORE: Pick 1..3 cids from free_frontier_cids (unclaimed reachable frontiers with SMALL dist "
+    "and high frontiers), chaining nearby adj regions to minimize travel distance and overlap. "
+    "Break ties using robot_id so teammates spread across different branches.\n"
+    "3. RENDEZVOUS: Follow rdv_signal: 'IMMEDIATE_RDV'->mode='RENDEZVOUS', rendezvous_hub=rdv_hub_hint; "
+    "'SWITCH_ON_COMM'->mode='EXPLORE', switch_to_rdv_after_first_comm=true, rendezvous_hub=rdv_hub_hint; "
+    "'EXPLORE_ONLY'->mode='EXPLORE', switch_to_rdv_after_first_comm=false, rendezvous_hub=null.\n"
+    "4. All cids in target_sequence (1..3) and rendezvous_hub MUST exist in communities. "
+    "reason_summary<=160 chars. Output SlowPlanSchema JSON only."
 )
 
 _STEP0_PROTOCOL_HINT = (
@@ -331,6 +324,33 @@ def _astar_on_global_graph(
     return None
 
 
+def _dijkstra_community_dists(
+    start_cid: Optional[int],
+    comms: Dict[int, Dict[str, Any]],
+    adj: Dict[int, List[int]],
+) -> Dict[int, float]:
+    """Compute exact shortest geodesic distances on G_{g,i} from start_cid."""
+    if start_cid is None or start_cid not in comms:
+        return {}
+    pq: List[Tuple[float, int]] = [(0.0, start_cid)]
+    dist: Dict[int, float] = {start_cid: 0.0}
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist.get(u, float("inf")):
+            continue
+        ux, uy = comms[u]["centroid"]
+        for v in adj.get(u, []):
+            if v not in comms:
+                continue
+            vx, vy = comms[v]["centroid"]
+            w = math.hypot(vx - ux, vy - uy)
+            nd = d + max(w, 1e-3)
+            if nd < dist.get(v, float("inf")):
+                dist[v] = nd
+                heapq.heappush(pq, (nd, v))
+    return dist
+
+
 def _shortest_community_path(
     start_cid: int,
     goal_cid: int,
@@ -521,10 +541,15 @@ class LLMSlowPlanner:
         )
         mates_clean: List[Dict[str, Any]] = []
         teammate_cids: Set[int] = set()
+        claim_counts: Dict[int, int] = {}
         for m in list(mates_iter)[:5]:
             mcid = m.get("matched_cid", m.get("cid"))
+            age_val = int(m.get("age", m.get("age_steps", 0)))
             if mcid is not None:
-                teammate_cids.add(int(mcid))
+                mc_i = int(mcid)
+                teammate_cids.add(mc_i)
+                if age_val <= 25:
+                    claim_counts[mc_i] = claim_counts.get(mc_i, 0) + 1
             mates_clean.append(
                 {
                     "rid": int(m.get("rid", m.get("robot_id", 0))),
@@ -532,9 +557,18 @@ class LLMSlowPlanner:
                     "cid": None if mcid is None else int(mcid),
                     "gain_lvl": int(m.get("gain_lvl", m.get("unsynced_gain_lvl", 0))),
                     "eta": int(m.get("eta", m.get("eta_bucket", 0))),
-                    "age": int(m.get("age", m.get("age_steps", 0))),
+                    "age": age_val,
                 }
             )
+
+        # Decentralized geodesic distances on G_{g,i} from curr_cid
+        geo_dists = _dijkstra_community_dists(curr_cid, comms, adj)
+
+        def _comm_dist(cid: int) -> float:
+            if cid in geo_dists:
+                return float(geo_dists[cid])
+            cx, cy = comms[cid]["centroid"]
+            return float(math.hypot(cx - own_pos[0], cy - own_pos[1]))
 
         mems_clean = [str(x)[:30] for x in (reflection_memories or [])][-5:]
         step_val = int(self_state.get("step", 0))
@@ -545,14 +579,72 @@ class LLMSlowPlanner:
         gain_ratio = round(float(unsynced_val) / float(delta_m_min_val), 2)
         max_mate_gain = max((int(m["gain_lvl"]) for m in mates_clean), default=0)
         curr_mode = str(self_state.get("mode", "EXPLORE")).upper()
-        if not self.allow_rendezvous or curr_mode == "RENDEZVOUS":
+        is_ideal_comm = bool(self_state.get("is_ideal_comm", False))
+
+        # Compute opportunistic midpoint rendezvous hub toward nearest high-gain teammate
+        reachable = _bfs_reachable(curr_cid, comms, adj)
+        best_mate_cid: Optional[int] = None
+        best_mate_dist = float("inf")
+        best_mate_rdv = False
+        best_mate_score = -1.0
+        for m in mates_clean:
+            mc = m["cid"]
+            if mc is None or mc not in reachable or mc not in comms:
+                continue
+            d_m = _comm_dist(mc)
+            g_m = float(m["gain_lvl"])
+            is_m_rdv = str(m["mode"]).upper() == "RENDEZVOUS"
+            score = (2.0 if is_m_rdv else 1.0) * (g_m + 1.0) / (d_m + 120.0)
+            if score > best_mate_score:
+                best_mate_score = score
+                best_mate_cid = mc
+                best_mate_dist = d_m
+                best_mate_rdv = is_m_rdv
+
+        rdv_hub_hint: Optional[int] = None
+        if best_mate_cid is not None:
+            if curr_cid is not None and curr_cid in comms:
+                hop_path = _shortest_community_path(curr_cid, best_mate_cid, comms, adj)
+                rdv_hub_hint = int(hop_path[len(hop_path) // 2]) if len(hop_path) >= 2 else best_mate_cid
+            else:
+                rdv_hub_hint = best_mate_cid
+
+        unclaimed_fr_dists = [
+            _comm_dist(c)
+            for c in reachable
+            if c in comms and comms[c]["frontier_count"] > 0 and claim_counts.get(c, 0) == 0
+        ]
+        min_unclaimed_fr_dist = min(unclaimed_fr_dists) if unclaimed_fr_dists else float("inf")
+
+        if not self.allow_rendezvous or curr_mode == "RENDEZVOUS" or is_ideal_comm:
             rdv_signal = "EXPLORE_ONLY"
-        elif mates_clean and steps_since_sync >= 20 and gain_ratio >= 2.0:
+            rdv_hub_hint = None
+        elif (
+            best_mate_cid is not None
+            and (
+                (best_mate_rdv and steps_since_sync >= 18 and gain_ratio >= 2.0 and best_mate_dist <= 220.0)
+                or (
+                    steps_since_sync >= 35
+                    and gain_ratio >= 3.5
+                    and best_mate_dist <= 160.0
+                    and min_unclaimed_fr_dist >= 140.0
+                )
+            )
+        ):
             rdv_signal = "IMMEDIATE_RDV"
-        elif mates_clean and steps_since_sync >= 12 and (gain_ratio >= 1.0 or max_mate_gain >= 4):
+        elif (
+            best_mate_cid is not None
+            and steps_since_sync >= 24
+            and (gain_ratio >= 2.2 or max_mate_gain >= 5)
+            and (
+                best_mate_dist <= 210.0
+                or (best_mate_dist <= 280.0 and min_unclaimed_fr_dist >= 200.0)
+            )
+        ):
             rdv_signal = "SWITCH_ON_COMM"
         else:
             rdv_signal = "EXPLORE_ONLY"
+            rdv_hub_hint = None
 
         compact_self = {
             "robot_id": int(self_state.get("robot_id", 0)),
@@ -563,8 +655,29 @@ class LLMSlowPlanner:
             "gain_ratio": gain_ratio,
             "steps_since_sync": steps_since_sync,
             "rdv_signal": rdv_signal,
+            "rdv_hub_hint": rdv_hub_hint,
             "step": step_val,
         }
+
+        # Compute top decentralized unclaimed reachable frontier candidates (from G_{g,i} + 24-bit packets)
+        unclaimed_fr = [
+            c for c in reachable
+            if c in comms and comms[c]["frontier_count"] > 0 and claim_counts.get(c, 0) == 0
+        ]
+        cand_pool = unclaimed_fr if unclaimed_fr else [
+            c for c in reachable if c in comms and comms[c]["frontier_count"] > 0
+        ]
+        cand_pool.sort(
+            key=lambda c: float(comms[c]["frontier_count"] + 1.0) / (_comm_dist(c) + 80.0),
+            reverse=True,
+        )
+        # Break initial launch symmetry from shared start room at step 0..2
+        rid_int = int(self_state.get("robot_id", 0))
+        if len(cand_pool) >= 2 and step_val <= 2 and not claim_counts:
+            shift = rid_int % min(len(cand_pool), 4)
+            top_k = cand_pool[: min(len(cand_pool), 4)]
+            cand_pool = top_k[shift:] + top_k[:shift] + cand_pool[len(top_k):]
+        free_frontier_cids = cand_pool[:6]
 
         def _render_user(max_comms: int, include_hint: bool, adj_cap: int = 4) -> str:
             selected = self._select_top_communities(
@@ -578,22 +691,22 @@ class LLMSlowPlanner:
             comm_rows = []
             for c in selected:
                 cid = c["cid"]
-                cx, cy = c["centroid"]
                 nbrs = [n for n in adj.get(cid, []) if n in kept_ids][:adj_cap]
                 comm_rows.append(
                     [
                         cid,
-                        int(round(cx)),
-                        int(round(cy)),
+                        int(round(_comm_dist(cid))),
                         int(c["frontier_count"]),
                         round(float(c["visited_ratio"]), 1),
+                        int(claim_counts.get(cid, 0)),
                         nbrs,
                     ]
                 )
 
             state_obj: Dict[str, Any] = {
                 "self_state": compact_self,
-                "communities_schema": ["cid", "x", "y", "frontiers", "vis", "adj"],
+                "free_frontier_cids": [c for c in free_frontier_cids if c in kept_ids],
+                "communities_schema": ["cid", "dist", "frontiers", "vis", "clm", "adj"],
                 "communities": comm_rows,
                 "teammate_beliefs": mates_clean,
                 "reflection_memories": mems_clean,
@@ -604,18 +717,19 @@ class LLMSlowPlanner:
             directive = ""
             if rdv_signal == "SWITCH_ON_COMM":
                 directive = (
-                    "\nDirective: rdv_signal=SWITCH_ON_COMM; set mode='EXPLORE', "
-                    "switch_to_rdv_after_first_comm=true, and rendezvous_hub to a valid cid near highest-gain teammate."
+                    f"\nDirective: rdv_signal=SWITCH_ON_COMM; set mode='EXPLORE', "
+                    f"switch_to_rdv_after_first_comm=true, and rendezvous_hub={rdv_hub_hint}."
                 )
             elif rdv_signal == "IMMEDIATE_RDV":
                 directive = (
-                    "\nDirective: rdv_signal=IMMEDIATE_RDV; set mode='RENDEZVOUS' "
-                    "and rendezvous_hub to a valid reachable cid toward highest-gain teammate."
+                    f"\nDirective: rdv_signal=IMMEDIATE_RDV; set mode='RENDEZVOUS', "
+                    f"target_sequence=[{rdv_hub_hint}], and rendezvous_hub={rdv_hub_hint}."
                 )
             else:
                 directive = (
                     "\nDirective: rdv_signal=EXPLORE_ONLY; set mode='EXPLORE', "
-                    "switch_to_rdv_after_first_comm=false, and rendezvous_hub=null."
+                    "switch_to_rdv_after_first_comm=false, rendezvous_hub=null. "
+                    "Choose 1..3 cids from free_frontier_cids."
                 )
             if include_hint:
                 return f"{_STEP0_PROTOCOL_HINT}\nSTATE_JSON:{state_json}{directive}"
@@ -638,7 +752,7 @@ class LLMSlowPlanner:
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
-        while est > self.token_budget_max - 45 and max_comms > 10:
+        while est > self.token_budget_max - 65 and max_comms > 10:
             max_comms -= 1
             user_msg = _render_user(max_comms=max_comms, include_hint=False, adj_cap=2)
             messages[1]["content"] = user_msg
@@ -647,15 +761,16 @@ class LLMSlowPlanner:
         # Pad concisely if below lower budget (e.g. step=0 with 1-8 communities & 0 memories)
         if est < self.token_budget_min + 40:
             pad_clauses = [
-                "Protocol notes: (a) target_sequence length must be 1..3 valid cids from communities;",
+                "Protocol notes: (a) target_sequence length must be 1..3 valid reachable cids from communities;",
                 "(b) if teammate packet age is large or blackout suspected, hedge predicted_teammate_cleared conservatively;",
-                "(c) honor rdv_signal: SWITCH_ON_COMM sets switch_to_rdv_after_first_comm=true with a valid rendezvous_hub;",
-                "(d) prioritize frontier-rich reachable communities not targeted by teammates to minimize overlap;",
-                "(e) ensure each target community in target_sequence forms a coherent forward exploration path.",
+                "(c) honor rdv_signal: SWITCH_ON_COMM sets switch_to_rdv_after_first_comm=true with rendezvous_hub=rdv_hub_hint;",
+                "(d) prioritize closest unclaimed (clm=0) frontier-rich communities to minimize travel distance and overlap;",
+                "(e) chain nearby adjacent communities into a coherent non-backtracking forward exploration tour;",
+                "(f) break ties across equal-distance unclaimed frontiers using robot_id so teammates disperse immediately.",
             ]
             extra = ""
             for clause in pad_clauses:
-                if self.estimate_prompt_tokens(messages) >= self.token_budget_min + 50:
+                if self.estimate_prompt_tokens(messages) >= self.token_budget_min + 60:
                     break
                 extra = f"{extra} {clause}".strip()
                 messages[1]["content"] = f"{user_msg}\n{extra}"
@@ -829,10 +944,20 @@ class LLMSlowPlanner:
 
         ordered_cids = list(unique_cids)
         if len(unique_cids) >= 2:
-            # Open-path TSP: node 0 = own_pos, nodes 1..K = targets, node K+1 = dummy end (0 cost)
+            # Open-path TSP over GEODESIC distances on G_{g,i}:
+            # node 0 = own_pos (curr_cid), nodes 1..K = targets, node K+1 = dummy end (0 cost)
             points: List[Tuple[float, float]] = [(float(own_pos[0]), float(own_pos[1]))] + [
                 comms[c]["centroid"] for c in unique_cids
             ]
+            start_cid_eff = curr_cid if (curr_cid is not None and curr_cid in comms) else min(
+                comms.keys(),
+                key=lambda c: math.hypot(comms[c]["centroid"][0] - own_pos[0], comms[c]["centroid"][1] - own_pos[1]),
+            )
+            node_cids: List[int] = [int(start_cid_eff)] + list(unique_cids)
+            dijk_cache: Dict[int, Dict[int, float]] = {}
+            for cid_k in set(node_cids):
+                dijk_cache[cid_k] = _dijkstra_community_dists(cid_k, comms, adj)
+
             n_real = len(points)
             dummy_end = n_real
             n_total = n_real + 1
@@ -845,7 +970,17 @@ class LLMSlowPlanner:
                 v = manager.IndexToNode(to_index)
                 if u == dummy_end or v == dummy_end or u == v:
                     return 0
-                d = math.hypot(points[u][0] - points[v][0], points[u][1] - points[v][1])
+                c_u, c_v = node_cids[u], node_cids[v]
+                d_geo = dijk_cache.get(c_u, {}).get(c_v)
+                if d_geo is not None:
+                    d = float(d_geo)
+                    if u == 0:
+                        d += math.hypot(
+                            comms[c_u]["centroid"][0] - own_pos[0],
+                            comms[c_u]["centroid"][1] - own_pos[1],
+                        )
+                else:
+                    d = math.hypot(points[u][0] - points[v][0], points[u][1] - points[v][1]) + 300.0
                 return int(round(d * 100.0))
 
             cb_idx = routing.RegisterTransitCallback(_transit_cb)
@@ -980,11 +1115,23 @@ class LLMSlowPlanner:
             completion_tokens = int(usage.get("completion_tokens", 0))
             parsed_dict = json.loads(content)
             if isinstance(parsed_dict, dict):
-                if "reason_summary" in parsed_dict and isinstance(parsed_dict["reason_summary"], str):
+                if not isinstance(parsed_dict.get("reason_summary"), str) or not parsed_dict["reason_summary"].strip():
+                    parsed_dict["reason_summary"] = "Planned by LLM."
+                else:
                     parsed_dict["reason_summary"] = parsed_dict["reason_summary"][:160]
-                if "target_sequence" in parsed_dict and isinstance(parsed_dict["target_sequence"], list):
-                    if len(parsed_dict["target_sequence"]) > 3:
-                        parsed_dict["target_sequence"] = parsed_dict["target_sequence"][:3]
+                if parsed_dict.get("predicted_teammate_cleared") is None:
+                    parsed_dict["predicted_teammate_cleared"] = []
+                t_seq = parsed_dict.get("target_sequence")
+                if not isinstance(t_seq, list) or len(t_seq) == 0:
+                    rdv_h = parsed_dict.get("rendezvous_hub")
+                    fallback_cid = (
+                        int(rdv_h)
+                        if isinstance(rdv_h, int)
+                        else int(self_state.get("curr_cid") or 0)
+                    )
+                    parsed_dict["target_sequence"] = [fallback_cid]
+                elif len(t_seq) > 3:
+                    parsed_dict["target_sequence"] = t_seq[:3]
             raw_plan = SlowPlanSchema.model_validate(parsed_dict)
             return {
                 "raw_plan": raw_plan,

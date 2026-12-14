@@ -448,12 +448,19 @@ class LLMSlowPlannerEnvAdapter:
         last_sync = 0
         global_graph = None
         delta_m_min = 1500
+        is_ideal_comm = False
         if self._env is not None:
             cur_p = self._env.current_plans[rid]
             if cur_p is not None and self.allow_rendezvous:
                 curr_mode = str(cur_p.mode)
-            last_sync = int(max(0, self._env.last_reconnected_step[rid]))
+            last_sync = int(
+                max(
+                    0,
+                    getattr(self._env, "last_highbw_sync_step", self._env.last_reconnected_step)[rid],
+                )
+            )
             global_graph = self._env.graph_generators[rid].global_graph
+            is_ideal_comm = bool(self._env._is_ideal_comm())
             delta_m_min = max(
                 1,
                 int(round(float(self._env.map_area) * float(self._env.fs_config.comm.delta_m_min_ratio))),
@@ -467,6 +474,7 @@ class LLMSlowPlannerEnvAdapter:
             "unsynced_gain": int(unsynced_cells),
             "delta_m_min": delta_m_min,
             "last_sync_step": last_sync,
+            "is_ideal_comm": is_ideal_comm,
             "step": int(step),
         }
 
@@ -1108,8 +1116,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             base_url=vllm_url,
             model_name=vllm_model,
             timeout_sec=45.0,
-            temperature=0.1,
-            max_tokens=256,
+            temperature=0.0,
+            max_tokens=320,
             allow_rendezvous=allow_rdv,
             use_guided_json=True,
         )

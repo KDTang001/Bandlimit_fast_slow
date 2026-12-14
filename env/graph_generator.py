@@ -194,58 +194,132 @@ class FSGraphGenerator(Graph_generator):
         max_edge_len: Optional[float] = None,
         global_graph: Optional[Graph] = None,
     ) -> None:
-        """Clean, fast KDTree-based collision-free graph edge builder."""
+        """Clean, fast KDTree-based collision-free graph edge builder.
+
+        Matches native IR2 express connectivity by adding long-range global_graph
+        highway edges (CUR_AGENT_KNN_RAD < dist <= GLOBAL_GRAPH_KNN_RAD) first,
+        then filling remaining slots up to k_size with nearest collision-free
+        local/global neighbors.
+        """
         target_graph.nodes = set()
         target_graph.edges = dict()
         n = len(node_coords)
         if n == 0:
             return
         coords_tuples = [tuple(int(v) for v in c) for c in node_coords]
-        for ct in coords_tuples:
+        coord_to_idx: Dict[Tuple[int, int], int] = {}
+        for idx, ct in enumerate(coords_tuples):
             target_graph.add_node(ct)
             target_graph.edges[ct] = {}
+            coord_to_idx[ct] = idx
 
         if n == 1:
             return
 
-        tree = KDTree(node_coords.astype(np.float64))
-        k_query = min(n, max(self.k_size, 12))
+        coords_f = node_coords.astype(np.float64)
+        tree = KDTree(coords_f)
+        k_query = min(n, max(self.k_size * 2, 48))
 
-        for i, p in enumerate(node_coords):
+        # Pre-index global_graph nodes present in node_coords for fast express highway lookup
+        g_present_tuples: List[Tuple[int, int]] = []
+        g_tree: Optional[KDTree] = None
+        if global_graph is not None and len(global_graph.nodes) > 0:
+            for gn in global_graph.nodes:
+                gt = (int(gn[0]), int(gn[1]))
+                if gt in coord_to_idx:
+                    g_present_tuples.append(gt)
+            if g_present_tuples:
+                g_tree = KDTree(np.asarray(g_present_tuples, dtype=np.float64))
+
+        max_highway = min(4, max(2, self.k_size // 6))
+        eff_max_len = GLOBAL_GRAPH_KNN_RAD if max_edge_len is None else float(max_edge_len)
+        # Keep local action-graph highway hops <= 115px (< 1.5 * SENSOR_RANGE) so robots
+        # traverse corridors rapidly without skipping sensor coverage or jumping across
+        # distant side-corridor walls; sparse global_graph keeps full GLOBAL_GRAPH_KNN_RAD.
+        hw_max_len = min(eff_max_len, 115.0) if global_graph is not None else eff_max_len
+        reserve_hw = max_highway if (g_tree is not None and hw_max_len > CUR_AGENT_KNN_RAD) else 0
+
+        for i, p in enumerate(coords_f):
             ct = coords_tuples[i]
             added: Set[Tuple[int, int]] = set()
 
-            # Preserve global graph connectivity edges first if provided
+            # 1. Preserve direct global_graph connectivity edges if ct is a global node (capped)
             if global_graph is not None and ct in global_graph.edges:
                 g_edges = sorted(
                     global_graph.edges[ct].values(),
                     key=lambda e: float(e.length),
                 )
+                g_added = 0
                 for e in g_edges:
-                    if len(added) >= self.k_size:
+                    if g_added >= max_highway or len(added) >= self.k_size:
                         break
                     nb = tuple(int(v) for v in e.to_node)
-                    if nb == ct or nb not in target_graph.edges:
+                    if nb == ct or nb in added or nb not in target_graph.edges:
                         continue
                     dist = float(math.hypot(p[0] - nb[0], p[1] - nb[1]))
-                    if max_edge_len is not None and dist > max_edge_len:
+                    if dist > hw_max_len:
                         continue
                     if not self._is_blocked_cached(ct, nb, robot_belief):
                         target_graph.add_edge(ct, nb, dist)
                         target_graph.add_edge(nb, ct, dist)
                         added.add(nb)
+                        g_added += 1
 
-            _, indices = tree.query(p.astype(np.float64), k=k_query)
+            # 2. Fill nearest collision-free local neighbors first so dense grids never lose
+            #    local reach around T-junctions; reserve up to `reserve_hw` slots for express
+            #    corridor highways only when local reach already exceeds 35px.
+            _, indices = tree.query(p, k=k_query)
             if np.isscalar(indices):
                 indices = [int(indices)]
+            local_cap = max(1, self.k_size - reserve_hw)
+            max_local_d = 0.0
+            overflow_local: List[Tuple[float, Tuple[int, int]]] = []
             for idx in indices:
-                if len(added) >= self.k_size:
-                    break
                 nb = coords_tuples[int(idx)]
                 if nb == ct or nb in added:
                     continue
                 dist = float(math.hypot(p[0] - nb[0], p[1] - nb[1]))
-                if max_edge_len is not None and dist > max_edge_len:
+                lim = eff_max_len if len(added) == 0 else hw_max_len
+                if dist > lim:
+                    continue
+                if len(added) < local_cap:
+                    if not self._is_blocked_cached(ct, nb, robot_belief):
+                        target_graph.add_edge(ct, nb, dist)
+                        target_graph.add_edge(nb, ct, dist)
+                        added.add(nb)
+                        if dist > max_local_d:
+                            max_local_d = dist
+                elif len(overflow_local) < reserve_hw * 2:
+                    overflow_local.append((dist, nb))
+                else:
+                    break
+
+            # 3. Use remaining slots for express highway edges (80..115px) on sparse/large maps,
+            #    or top up with local neighbors on dense small maps (max_local_d < 35px).
+            if reserve_hw > 0 and max_local_d >= 35.0 and len(added) < self.k_size:
+                cand_g = g_tree.query_ball_point(p, r=hw_max_len)
+                long_cands: List[Tuple[float, Tuple[int, int]]] = []
+                for gi in cand_g:
+                    nb = g_present_tuples[int(gi)]
+                    if nb == ct or nb in added:
+                        continue
+                    dist = float(math.hypot(p[0] - nb[0], p[1] - nb[1]))
+                    if CUR_AGENT_KNN_RAD < dist <= hw_max_len:
+                        long_cands.append((dist, nb))
+                if long_cands:
+                    long_cands.sort(key=lambda x: x[0])
+                    for dist, nb in long_cands:
+                        if len(added) >= self.k_size:
+                            break
+                        if not self._is_blocked_cached(ct, nb, robot_belief):
+                            target_graph.add_edge(ct, nb, dist)
+                            target_graph.add_edge(nb, ct, dist)
+                            added.add(nb)
+
+            for dist, nb in overflow_local:
+                if len(added) >= self.k_size:
+                    break
+                if nb in added:
                     continue
                 if not self._is_blocked_cached(ct, nb, robot_belief):
                     target_graph.add_edge(ct, nb, dist)
@@ -444,8 +518,54 @@ class FSGraphGenerator(Graph_generator):
                         g_arr = np.asarray(self.global_graph_nodes, dtype=float)
                         added_offshoots += 1
 
-        # Cap global graph nodes smoothly if growing large (sparsify zero-utility dense nodes)
-        max_global_cap = max(80, self.node_padding_size - 160)
+        # Add decentralized belief-only frontier anchor offshoots for uncovered frontiers
+        # (e.g. frontiers revealed via HIGH_BW teammate map merge or narrow doorway openings)
+        if frontiers is not None and len(frontiers) > 0:
+            fr_arr = np.asarray(frontiers, dtype=np.float64).reshape(-1, 2)
+            if len(self.global_graph_nodes) > 0:
+                g_tree_fr = KDTree(np.asarray(self.global_graph_nodes, dtype=np.float64))
+                d_fr_to_g, _ = g_tree_fr.query(fr_arr)
+                uncovered_fr = fr_arr[d_fr_to_g > UTILITY_CALC_RANGE * 0.72]
+            else:
+                uncovered_fr = fr_arr
+
+            if len(uncovered_fr) > 0:
+                # Bin uncovered frontiers spatially and place clearance-maximizing free anchors
+                bins: Dict[Tuple[int, int], List[np.ndarray]] = {}
+                cell_sz = GLOBAL_GRAPH_OFFSHOOT_UNIQUE_RAD
+                for fpt in uncovered_fr:
+                    bkey = (int(fpt[0] // cell_sz), int(fpt[1] // cell_sz))
+                    bins.setdefault(bkey, []).append(fpt)
+
+                g_arr = (
+                    np.asarray(self.global_graph_nodes, dtype=float)
+                    if self.global_graph_nodes
+                    else np.zeros((0, 2))
+                )
+                added_fr_anchors = 0
+                for pts_bin in sorted(bins.values(), key=len, reverse=True):
+                    if added_fr_anchors >= 12:
+                        break
+                    # Pick bin member closest to bin centroid, then maximize free clearance locally
+                    b_arr = np.asarray(pts_bin, dtype=np.float64)
+                    b_cent = b_arr.mean(axis=0)
+                    seed_pt = b_arr[int(np.argmin(np.linalg.norm(b_arr - b_cent, axis=1)))]
+                    anchor = self._snap_to_clear_free_pixel(
+                        int(round(seed_pt[0])), int(round(seed_pt[1])), robot_belief, search_rad=8
+                    )
+                    if anchor is None or anchor in existing_g_set:
+                        continue
+                    if len(g_arr) > 0:
+                        min_d = float(np.min(np.linalg.norm(g_arr - np.asarray(anchor, dtype=float), axis=1)))
+                        if min_d < GLOBAL_GRAPH_OFFSHOOT_UNIQUE_RAD * 0.75:
+                            continue
+                    self.global_graph_nodes.append(np.array(anchor, dtype=np.int64))
+                    existing_g_set.add(anchor)
+                    g_arr = np.asarray(self.global_graph_nodes, dtype=float)
+                    added_fr_anchors += 1
+
+        # Cap global graph nodes smoothly if growing large (always preserving frontier-near nodes first)
+        max_global_cap = max(80, self.node_padding_size - 140)
         if len(self.global_graph_nodes) > max_global_cap:
             self._sparsify_global_nodes(robot_belief, frontiers, own_pt, max_global_cap)
 
@@ -478,7 +598,10 @@ class FSGraphGenerator(Graph_generator):
 
         uni_x = self.uniform_points[:, 0]
         uni_y = self.uniform_points[:, 1]
-        for center_pt, rad in agent_windows:
+        own_labeled = None
+        own_box = None
+        own_center_lbl = 0
+        for w_idx, (center_pt, rad) in enumerate(agent_windows):
             x0 = max(0, int(center_pt[0] - rad))
             x1 = min(w, int(center_pt[0] + rad) + 1)
             y0 = max(0, int(center_pt[1] - rad))
@@ -488,6 +611,10 @@ class FSGraphGenerator(Graph_generator):
             cy_rel = int(np.clip(center_pt[1] - y0, 0, max(0, sub_belief.shape[0] - 1)))
             cx_rel = int(np.clip(center_pt[0] - x0, 0, max(0, sub_belief.shape[1] - 1)))
             center_lbl = int(labeled[cy_rel, cx_rel]) if labeled.size > 0 else 0
+            if w_idx == 0:
+                own_labeled = labeled
+                own_box = (x0, y0, x1, y1)
+                own_center_lbl = center_lbl
             if center_lbl == 0:
                 continue
 
@@ -504,7 +631,55 @@ class FSGraphGenerator(Graph_generator):
             for pt in conn_pts:
                 local_node_set.add((int(pt[0]), int(pt[1])))
 
+        # Adaptive local bottleneck/doorway sampling strictly from own robot_belief:
+        # If a frontier inside own_pt's connected free component has no local node within 24px
+        # (e.g. a narrow doorway narrower than the 50x50 uniform grid spacing), add a clear
+        # free-space bridge node so robots can traverse narrow passages cleanly.
+        if (
+            own_labeled is not None
+            and own_box is not None
+            and own_center_lbl > 0
+            and frontiers is not None
+            and len(frontiers) > 0
+        ):
+            x0, y0, x1, y1 = own_box
+            fr_arr = np.asarray(frontiers, dtype=np.float64).reshape(-1, 2)
+            d_own_fr = np.hypot(fr_arr[:, 0] - own_pt[0], fr_arr[:, 1] - own_pt[1])
+            near_fr = fr_arr[d_own_fr <= CUR_AGENT_KNN_RAD]
+            if len(near_fr) > 0:
+                local_arr = np.asarray(list(local_node_set), dtype=np.float64).reshape(-1, 2)
+                loc_tree = KDTree(local_arr)
+                d_to_loc, _ = loc_tree.query(near_fr)
+                gap_fr = near_fr[d_to_loc > 22.0]
+                if len(gap_fr) > 0:
+                    gap_bins: Dict[Tuple[int, int], List[np.ndarray]] = {}
+                    for fp in gap_fr:
+                        gap_bins.setdefault((int(fp[0] // 24.0), int(fp[1] // 24.0)), []).append(fp)
+                    added_door = 0
+                    for g_pts in sorted(gap_bins.values(), key=len, reverse=True):
+                        if added_door >= 6:
+                            break
+                        gp_arr = np.asarray(g_pts, dtype=np.float64)
+                        gc = gp_arr.mean(axis=0)
+                        seed_p = gp_arr[int(np.argmin(np.linalg.norm(gp_arr - gc, axis=1)))]
+                        bridge = self._snap_to_clear_free_pixel(
+                            int(round(seed_p[0])),
+                            int(round(seed_p[1])),
+                            robot_belief,
+                            search_rad=6,
+                            labeled_comp=own_labeled,
+                            comp_box=own_box,
+                            target_lbl=own_center_lbl,
+                        )
+                        if bridge is not None and bridge not in local_node_set:
+                            local_node_set.add(bridge)
+                            if bridge not in existing_g_set:
+                                self.global_graph_nodes.append(np.array(bridge, dtype=np.int64))
+                                existing_g_set.add(bridge)
+                            added_door += 1
+
         # Combine global + local nodes, keeping under node_padding_size - 1
+        # Prioritize own_pt + local nodes + frontier-near global nodes before zero-utility far nodes
         combined_list: List[Tuple[int, int]] = []
         seen: Set[Tuple[int, int]] = set()
         for pt in [own_pt] + list(local_node_set) + [_to_coord_tuple(c) for c in self.global_graph_nodes]:
@@ -515,14 +690,28 @@ class FSGraphGenerator(Graph_generator):
 
         max_nodes = self.node_padding_size - 1
         if len(combined_list) > max_nodes:
-            # Keep own_pt + all local nodes + most distant/high-utility global nodes up to max_nodes
             local_priority = [pt for pt in combined_list if pt in local_node_set]
             global_rest = [pt for pt in combined_list if pt not in local_node_set]
             rem_slots = max(0, max_nodes - len(local_priority))
             if len(global_rest) > rem_slots:
-                # Subsample evenly / prefer frontier-near nodes
-                idxs = np.linspace(0, len(global_rest) - 1, rem_slots, dtype=int) if rem_slots > 0 else []
-                global_rest = [global_rest[i] for i in idxs]
+                if frontiers is not None and len(frontiers) > 0 and rem_slots > 0:
+                    f_tree = KDTree(np.asarray(frontiers, dtype=np.float64).reshape(-1, 2))
+                    g_arr = np.asarray(global_rest, dtype=np.float64)
+                    d_f, _ = f_tree.query(g_arr)
+                    fr_near_g = [global_rest[idx] for idx in range(len(global_rest)) if float(d_f[idx]) < UTILITY_CALC_RANGE * 1.5]
+                    far_zero_g = [global_rest[idx] for idx in range(len(global_rest)) if float(d_f[idx]) >= UTILITY_CALC_RANGE * 1.5]
+                    if len(fr_near_g) >= rem_slots:
+                        idxs = np.linspace(0, len(fr_near_g) - 1, rem_slots, dtype=int)
+                        global_rest = [fr_near_g[i] for i in idxs]
+                    else:
+                        left_slots = rem_slots - len(fr_near_g)
+                        if len(far_zero_g) > left_slots:
+                            idxs = np.linspace(0, len(far_zero_g) - 1, left_slots, dtype=int) if left_slots > 0 else []
+                            far_zero_g = [far_zero_g[i] for i in idxs]
+                        global_rest = fr_near_g + far_zero_g
+                else:
+                    idxs = np.linspace(0, len(global_rest) - 1, rem_slots, dtype=int) if rem_slots > 0 else []
+                    global_rest = [global_rest[i] for i in idxs]
             combined_list = (local_priority + global_rest)[:max_nodes]
 
         new_node_coords = np.asarray(combined_list, dtype=np.int64).reshape(-1, 2)
@@ -563,10 +752,14 @@ class FSGraphGenerator(Graph_generator):
             ct = (int(c[0]), int(c[1]))
             if ct in old_nodes_map:
                 n_obj = old_nodes_map[ct]
-                if not n_obj.zero_utility_node and changed_tree is not None:
-                    d_near, _ = changed_tree.query(c.astype(np.float64))
-                    if float(d_near) < UTILITY_CALC_RANGE:
-                        n_obj.update_observable_frontiers(obs_set, new_f, robot_belief)
+                if changed_tree is not None and ct not in self.visited_nodes_set:
+                    if (not n_obj.zero_utility_node) or len(new_f) > 0:
+                        d_near, _ = changed_tree.query(c.astype(np.float64))
+                        if float(d_near) < UTILITY_CALC_RANGE:
+                            if n_obj.zero_utility_node:
+                                n_obj = Node(c, cur_f, robot_belief)
+                            else:
+                                n_obj.update_observable_frontiers(obs_set, new_f, robot_belief)
             else:
                 n_obj = Node(c, cur_f, robot_belief)
 
@@ -595,6 +788,60 @@ class FSGraphGenerator(Graph_generator):
 
         return self.node_coords, self.graph.edges, self.node_utility, self.guidepost
 
+    @staticmethod
+    def _snap_to_clear_free_pixel(
+        cx: int,
+        cy: int,
+        robot_belief: np.ndarray,
+        search_rad: int = 8,
+        labeled_comp: Optional[np.ndarray] = None,
+        comp_box: Optional[Tuple[int, int, int, int]] = None,
+        target_lbl: int = 0,
+    ) -> Optional[Tuple[int, int]]:
+        """Find a free (255) pixel near (cx, cy) maximizing local clearance from walls (1)."""
+        h, w = robot_belief.shape[:2]
+        x_lo = max(1, cx - search_rad)
+        x_hi = min(w - 1, cx + search_rad + 1)
+        y_lo = max(1, cy - search_rad)
+        y_hi = min(h - 1, cy + search_rad + 1)
+        if x_lo >= x_hi or y_lo >= y_hi:
+            return None
+
+        sub = robot_belief[y_lo:y_hi, x_lo:x_hi]
+        free_mask = sub == 255
+        if labeled_comp is not None and comp_box is not None and target_lbl > 0:
+            bx0, by0, bx1, by1 = comp_box
+            iy0 = max(y_lo, by0)
+            iy1 = min(y_hi, by1)
+            ix0 = max(x_lo, bx0)
+            ix1 = min(x_hi, bx1)
+            if iy0 >= iy1 or ix0 >= ix1:
+                return None
+            comp_ok = np.zeros_like(free_mask)
+            comp_ok[iy0 - y_lo : iy1 - y_lo, ix0 - x_lo : ix1 - x_lo] = (
+                labeled_comp[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0] == target_lbl
+            )
+            free_mask = free_mask & comp_ok
+
+        fys, fxs = np.nonzero(free_mask)
+        if len(fxs) == 0:
+            return None
+
+        # Score candidate free pixels by 3x3/5x5 free neighborhood count minus distance to (cx, cy)
+        best_pt: Optional[Tuple[int, int]] = None
+        best_score = -1e9
+        for ry, rx in zip(fys, fxs):
+            wx, wy = x_lo + int(rx), y_lo + int(ry)
+            patch = robot_belief[max(0, wy - 2) : min(h, wy + 3), max(0, wx - 2) : min(w, wx + 3)]
+            n_wall = int(np.count_nonzero(patch == 1))
+            n_free = int(np.count_nonzero(patch == 255))
+            d_c = math.hypot(wx - cx, wy - cy)
+            score = float(n_free) - 3.0 * float(n_wall) - 0.35 * d_c
+            if score > best_score:
+                best_score = score
+                best_pt = (wx, wy)
+        return best_pt
+
     def _sparsify_global_nodes(
         self,
         robot_belief: np.ndarray,
@@ -602,27 +849,50 @@ class FSGraphGenerator(Graph_generator):
         own_pt: Tuple[int, int],
         max_cap: int,
     ) -> None:
-        """Merge dense zero-utility global nodes while preserving frontier & own nodes."""
+        """Merge dense zero-utility global nodes while strictly prioritizing frontier & own nodes."""
         if len(self.global_graph_nodes) <= max_cap:
             return
-        frontier_tree = KDTree(frontiers.astype(np.float64)) if frontiers is not None and len(frontiers) > 0 else None
-        kept: List[np.ndarray] = [np.array(own_pt, dtype=np.int64)]
-        kept_arr = np.asarray(kept, dtype=float)
+        frontier_tree = (
+            KDTree(np.asarray(frontiers, dtype=np.float64).reshape(-1, 2))
+            if frontiers is not None and len(frontiers) > 0
+            else None
+        )
+
+        # Partition so frontier-near nodes are ALWAYS kept first before interior zero-utility nodes
+        frontier_near_nodes: List[Tuple[int, int]] = []
+        interior_nodes: List[Tuple[int, int]] = []
         for c in self.global_graph_nodes:
             ct = _to_coord_tuple(c)
             if ct == own_pt:
                 continue
-            near_frontier = False
             if frontier_tree is not None:
                 d_f, _ = frontier_tree.query(np.asarray(ct, dtype=float))
-                near_frontier = float(d_f) < UTILITY_CALC_RANGE * 1.5
-            min_sep = GLOBAL_GRAPH_UNIQUE_RAD if near_frontier else GLOBAL_GRAPH_UNIQUE_RAD * 1.8
-            d_k = float(np.min(np.linalg.norm(kept_arr - np.asarray(ct, dtype=float), axis=1)))
-            if d_k >= min_sep:
-                kept.append(np.array(ct, dtype=np.int64))
-                kept_arr = np.asarray(kept, dtype=float)
+                if float(d_f) < UTILITY_CALC_RANGE * 1.5:
+                    frontier_near_nodes.append(ct)
+                    continue
+            interior_nodes.append(ct)
+
+        kept: List[np.ndarray] = [np.array(own_pt, dtype=np.int64)]
+        kept_arr = np.asarray(kept, dtype=float)
+
+        # Pass 1: keep frontier-near global nodes first (spacing GLOBAL_GRAPH_UNIQUE_RAD)
+        for ct in frontier_near_nodes:
             if len(kept) >= max_cap:
                 break
+            d_k = float(np.min(np.linalg.norm(kept_arr - np.asarray(ct, dtype=float), axis=1)))
+            if d_k >= GLOBAL_GRAPH_UNIQUE_RAD * 0.85:
+                kept.append(np.array(ct, dtype=np.int64))
+                kept_arr = np.asarray(kept, dtype=float)
+
+        # Pass 2: fill remaining backbone slots with well-spaced interior nodes
+        for ct in interior_nodes:
+            if len(kept) >= max_cap:
+                break
+            d_k = float(np.min(np.linalg.norm(kept_arr - np.asarray(ct, dtype=float), axis=1)))
+            if d_k >= GLOBAL_GRAPH_UNIQUE_RAD * 1.6:
+                kept.append(np.array(ct, dtype=np.int64))
+                kept_arr = np.asarray(kept, dtype=float)
+
         self.global_graph_nodes = kept
 
     # ------------------------------------------------------------------

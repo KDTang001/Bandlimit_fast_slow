@@ -367,6 +367,9 @@ class FastSlowEnv:
         self.last_comm_rx_step: List[int] = [-1 for _ in range(self.n_agent)]
         self.last_replan_step: List[int] = [-999 for _ in range(self.n_agent)]
         self.last_reconnected_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self.last_highbw_sync_step: List[int] = [0 for _ in range(self.n_agent)]
+        self.last_conflict_replan_step: List[int] = [-100 for _ in range(self.n_agent)]
+        self.last_event_b_force_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.last_rdv_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.rdv_entered_step: List[int] = [-1 for _ in range(self.n_agent)]
 
@@ -472,7 +475,7 @@ class FastSlowEnv:
         )
 
     def _rdv_cooldown_ok(self, robot_id: int) -> bool:
-        return (self.step_count - self.last_rdv_step[robot_id]) >= 25
+        return (self.step_count - self.last_rdv_step[robot_id]) >= 50
 
     def _has_rdv_surplus(self, robot_id: int) -> bool:
         delta_m_min = self.map_area * DELTA_M_MIN_RATIO
@@ -633,33 +636,50 @@ class FastSlowEnv:
             )
 
         hub_cid = plan.rendezvous_hub
+        tm_beliefs = self.teammate_intent_beliefs[robot_id]
+        comm_dict = {
+            cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+            for cid, cn in cg.nodes.items()
+        }
         if hub_cid is None or hub_cid not in cg.nodes:
-            # Fallback: matched community of highest-gain teammate
-            tm_beliefs = self.teammate_intent_beliefs[robot_id]
-            if tm_beliefs:
-                best_tm = max(
-                    tm_beliefs.values(),
-                    key=lambda d: (int(d.get("unsynced_gain_lvl", 0)), int(d.get("last_comm_step", -1))),
-                )
+            # Opportunistic midpoint hub toward best nearby high-gain teammate
+            if tm_beliefs and cg.nodes:
+                def _tm_rdv_score(d: Dict[str, Any]) -> float:
+                    mc = d.get("matched_cid")
+                    if mc is not None and int(mc) in cg.nodes:
+                        cxy = cg.nodes[int(mc)].centroid
+                        dist_m = math.hypot(float(cxy[0]) - pos_xy[0], float(cxy[1]) - pos_xy[1])
+                    elif d.get("target_coord") is not None:
+                        tc = d["target_coord"]
+                        dist_m = math.hypot(float(tc[0]) - pos_xy[0], float(tc[1]) - pos_xy[1])
+                    else:
+                        dist_m = 500.0
+                    gain = float(d.get("unsynced_gain_lvl", 0))
+                    rdv_bonus = 2.0 if str(d.get("mode", "EXPLORE")) == "RENDEZVOUS" else 1.0
+                    return rdv_bonus * (gain + 1.0) / (dist_m + 120.0)
+
+                best_tm = max(tm_beliefs.values(), key=_tm_rdv_score)
+                tm_cid: Optional[int] = None
                 mc = best_tm.get("matched_cid")
                 if mc is not None and int(mc) in cg.nodes:
-                    hub_cid = int(mc)
-                elif best_tm.get("target_coord") is not None and cg.nodes:
+                    tm_cid = int(mc)
+                elif best_tm.get("target_coord") is not None:
                     tc = best_tm["target_coord"]
-                    hub_cid = min(
+                    tm_cid = min(
                         cg.nodes.keys(),
                         key=lambda c: math.hypot(cg.nodes[c].centroid[0] - tc[0], cg.nodes[c].centroid[1] - tc[1]),
                     )
+                if tm_cid is not None and curr_cid in cg.nodes:
+                    path_to_tm = _astar_community_path(curr_cid, tm_cid, comm_dict, cg.adj)
+                    hub_cid = int(path_to_tm[len(path_to_tm) // 2]) if len(path_to_tm) >= 2 else tm_cid
+                elif tm_cid is not None:
+                    hub_cid = tm_cid
         if hub_cid is None and cg.nodes:
             hub_cid = curr_cid
 
         # Recompute macro_path P_g via community A* toward hub_cid
         macro_path: List[Tuple[float, float]] = []
         if hub_cid is not None and hub_cid in cg.nodes and curr_cid in cg.nodes:
-            comm_dict = {
-                cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
-                for cid, cn in cg.nodes.items()
-            }
             cid_seq = _astar_community_path(curr_cid, hub_cid, comm_dict, cg.adj)
             macro_path = [comm_dict[c]["centroid"] for c in cid_seq if c in comm_dict]
         if not macro_path:
@@ -804,13 +824,16 @@ class FastSlowEnv:
             )
         cur_p = self.current_plans[robot_id]
         curr_mode = str(cur_p.mode) if (cur_p is not None and self.enable_slow_rdv) else "EXPLORE"
+        delta_m_min = max(1, int(round(float(self.map_area) * float(self.fs_config.comm.delta_m_min_ratio))))
         self_state = {
             "robot_id": int(robot_id),
             "curr_cid": curr_cid,
             "own_pos": (float(pos_xy[0]), float(pos_xy[1])),
             "mode": curr_mode,
             "unsynced_gain": int(self.unsynced_cells[robot_id]),
-            "last_sync_step": int(max(0, self.last_reconnected_step[robot_id])),
+            "delta_m_min": delta_m_min,
+            "last_sync_step": int(max(0, self.last_highbw_sync_step[robot_id])),
+            "is_ideal_comm": bool(self._is_ideal_comm()),
             "step": int(self.step_count),
         }
         mates_list: List[Dict[str, Any]] = []
@@ -1117,11 +1140,47 @@ class FastSlowEnv:
                 # Event A check via ReflectionManager (adapter or direct)
                 event_a_trigger = self._check_event_a_trigger(i, cg, pos_xy)
 
+                # Packet-driven target deconfliction (strictly decentralized via 24-bit packets):
+                # If a lower-ID teammate's fresh intent packet claims our exact target community
+                # and another unclaimed frontier community exists in G_{g,i}, trigger replanning.
+                conflict_replan = False
+                cur_p = self.current_plans[i]
+                if (
+                    self.enable_tom_packet
+                    and cur_p is not None
+                    and cur_p.mode == "EXPLORE"
+                    and cur_p.target_sequence
+                    and (self.step_count - self.last_conflict_replan_step[i]) >= 6
+                    and getattr(cg, "nodes", None)
+                ):
+                    my_t0 = int(cur_p.target_sequence[0])
+                    lower_id_conflict = any(
+                        int(tid) < i
+                        and tb.get("matched_cid") is not None
+                        and int(tb["matched_cid"]) == my_t0
+                        and (self.step_count - int(tb.get("last_comm_step", -999))) <= 15
+                        for tid, tb in self.teammate_intent_beliefs[i].items()
+                    )
+                    if lower_id_conflict:
+                        claimed_set = {
+                            int(tb["matched_cid"])
+                            for tid, tb in self.teammate_intent_beliefs[i].items()
+                            if tb.get("matched_cid") is not None
+                            and (self.step_count - int(tb.get("last_comm_step", -999))) <= 15
+                        }
+                        has_unclaimed_alt = any(
+                            cid != my_t0 and cid not in claimed_set and cn.frontier_count > 0
+                            for cid, cn in cg.nodes.items()
+                        )
+                        if has_unclaimed_alt:
+                            conflict_replan = True
+                            self.last_conflict_replan_step[i] = int(self.step_count)
+
                 periodic_due = (
                     self.current_plans[i] is None
-                    or (self.step_count - self.last_replan_step[i]) >= self.fs_config.llm.plan_interval_max
+                    or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 2)
                 )
-                if (self.step_count == 0 or event_a_trigger or periodic_due or target_cleared) and not self._planner_is_in_flight(i):
+                if (self.step_count == 0 or event_a_trigger or conflict_replan or periodic_due or target_cleared) and not self._planner_is_in_flight(i):
                     memories = self._get_reflection_memories(i)
                     self._submit_async_plan_request(
                         robot_id=i,
@@ -1335,23 +1394,40 @@ class FastSlowEnv:
         self.last_comm_result = comm_res
 
         # Stage 3: Process merges, Event B, 24-bit reverse matching, & switch_to_rdv
+        # Compute multi-hop HIGH_BW connected components (matching CommChannel belief union)
+        hbw_comps = CommChannel._connected_components_from_high_bw(comm_res.link_states)
+        comp_by_robot: Dict[int, List[int]] = {}
+        for comp in hbw_comps:
+            for r_idx in comp:
+                comp_by_robot[r_idx] = comp
+
+        # Snapshot pre-update global_graph_nodes so HIGH_BW peers share full sparse roadmaps
+        # (already accounted for in CommChannel's 48 bits/node high-BW bandwidth log!)
+        pre_stage3_gg_nodes: List[List[Tuple[int, int]]] = [
+            [(int(p[0]), int(p[1])) for p in self.graph_generators[r].global_graph_nodes]
+            for r in range(self.n_agent)
+        ]
+
         for i in range(self.n_agent):
             self.prev_belief_before_merge[i] = self.robot_beliefs[i].copy()
             merged_b = comm_res.merged_beliefs[i]
             delta_sum = int(comm_res.delta_m_matrix[i].sum())
             self.last_delta_m_synced[i] = delta_sum
 
-            # Update known teammate positions for HIGH_BW links
+            # Update known teammate positions & share full global_graph_nodes across HIGH_BW component
+            comp_i = comp_by_robot.get(i, [i])
+            if len(comp_i) > 1:
+                self.last_highbw_sync_step[i] = int(self.step_count)
             for k in range(self.n_agent):
                 if k == i:
                     continue
                 if comm_res.link_states[i][k] == "HIGH_BW":
                     self.teammate_known_positions[i][k] = self.robot_positions[k].copy()
-                    # Share route nodes on high-BW link
-                    for rn in self.graph_generators[k].route_node[-8:]:
-                        self.synced_route_nodes[i].append((int(rn[0]), int(rn[1])))
                 else:
                     self.teammate_known_positions[i][k] = None
+                if k in comp_i:
+                    for gn in pre_stage3_gg_nodes[k]:
+                        self.synced_route_nodes[i].append(gn)
 
             if delta_sum > 0:
                 self.robot_beliefs[i] = merged_b.copy()
@@ -1385,13 +1461,13 @@ class FastSlowEnv:
             reconnected_with = [k for (ri, k) in comm_res.reconnected_pairs if ri == i]
             graph_updated_stage3 = False
             if reconnected_with:
-                if delta_sum > 0:
+                if delta_sum > 0 or self.synced_route_nodes[i]:
                     self.graph_generators[i].update_decentralized_graph(
                         own_pos=self.robot_positions[i],
                         robot_belief=self.robot_beliefs[i],
                         frontiers=self.frontiers[i],
                         known_teammate_positions=self.teammate_known_positions[i],
-                        synced_route_nodes=self.synced_route_nodes[i][-16:],
+                        synced_route_nodes=self.synced_route_nodes[i],
                         step=self.step_count,
                     )
                     self.synced_route_nodes[i].clear()
@@ -1413,6 +1489,7 @@ class FastSlowEnv:
             if reconnected_with:
                 comm_rx_any = True
                 self.last_reconnected_step[i] = self.step_count
+                self.last_highbw_sync_step[i] = self.step_count
                 self.last_global_sync_beliefs[i] = merged_b.copy()
                 self.unsynced_cells[i] = 0
                 self.events_log.append(
@@ -1426,12 +1503,27 @@ class FastSlowEnv:
                 )
                 if self.reflection_manager is not None and self.enable_reconnect_refl:
                     force_replan = self._check_event_b_trigger(i, reconnected_with)
-                    if force_replan and hasattr(self.slow_planner, "submit_plan_request"):
+                    cg_post = self.topo_managers[i].community_graph
+                    cur_p_b = self.current_plans[i]
+                    target_invalidated = (
+                        cur_p_b is None
+                        or cur_p_b.mode == "RENDEZVOUS"
+                        or not cur_p_b.target_sequence
+                        or int(cur_p_b.target_sequence[0]) not in cg_post.nodes
+                        or int(cg_post.nodes[int(cur_p_b.target_sequence[0])].frontier_count) == 0
+                    )
+                    if (
+                        force_replan
+                        and hasattr(self.slow_planner, "submit_plan_request")
+                        and (target_invalidated or delta_sum >= 2000)
+                        and (self.step_count - self.last_event_b_force_step[i]) >= 10
+                    ):
+                        self.last_event_b_force_step[i] = int(self.step_count)
                         memories = self._get_reflection_memories(i)
                         pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
                         self._submit_async_plan_request(
                             robot_id=i,
-                            cg=self.topo_managers[i].community_graph,
+                            cg=cg_post,
                             pos_xy=pos_xy,
                             memories=memories,
                             force=True,
@@ -1479,7 +1571,7 @@ class FastSlowEnv:
                         robot_belief=self.robot_beliefs[i],
                         frontiers=self.frontiers[i],
                         known_teammate_positions=self.teammate_known_positions[i],
-                        synced_route_nodes=self.synced_route_nodes[i][-16:],
+                        synced_route_nodes=self.synced_route_nodes[i],
                         step=self.step_count,
                     )
                     self.synced_route_nodes[i].clear()
@@ -1704,6 +1796,7 @@ class FastSlowEnv:
         greedy: bool = False,
         device: str = "cpu",
         collect_experience: bool = False,
+        explore_eps: float = 0.0,
     ) -> Dict[str, Any]:
         """Run a full decentralized episode and optionally collect SAC replay tuples."""
         t_start = time.perf_counter()
@@ -1742,6 +1835,16 @@ class FastSlowEnv:
                     )
                 if greedy:
                     act = int(torch.argmax(logp, dim=-1).item())
+                elif explore_eps > 0.0 and float(self.rng.random()) < float(explore_eps):
+                    valid_a = [
+                        k for k in range(logp.size(-1))
+                        if float(ob["edge_padding_mask"][0, k]) == 0.0
+                        and not (k == 0 and int(ob["edge_inputs"][0, 0]) == int(ob["current_index"][0, 0]))
+                    ]
+                    if valid_a:
+                        act = int(valid_a[int(self.rng.integers(0, len(valid_a)))])
+                    else:
+                        act = int(torch.argmax(logp, dim=-1).item())
                 else:
                     probs = logp.exp().clamp(min=0.0)
                     if float(probs.sum().item()) <= 0.0 or not torch.isfinite(probs).all():

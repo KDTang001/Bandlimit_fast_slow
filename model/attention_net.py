@@ -13,7 +13,7 @@ Supports:
 from __future__ import annotations
 
 import math
-from typing import Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -591,3 +591,115 @@ class AttentionQNet(nn.Module):
         if return_attention:
             return q_values, attn_weights
         return q_values
+
+
+def _transfer_ir2_backbone(
+    target_net: Union[AttentionPolicyNet, AttentionQNet],
+    src_sd: Dict[str, torch.Tensor],
+    policy_src_sd: Optional[Dict[str, torch.Tensor]] = None,
+    map_surplus_col: bool = False,
+) -> Dict[str, int]:
+    """Transfer pretrained IR2 6-dim backbone weights into 8-dim AttentionPolicyNet / AttentionQNet.
+
+    Exact input feature column permutation:
+      IR2 6-dim : [0:x, 1:y, 2:u, 3:rdv_util, 4:guidepost, 5:occupied]
+      FS  8-dim : [0:dx, 1:dy, 2:visited, 3:u, 4:b, 5:e, 6:s, 7:I_RDV]
+
+    New cross-scale guidance channels (b, s [unless map_surplus_col=True], I_RDV) are
+    strictly zero-initialized, initial_embedding.bias is shifted by +0.5*(w_x + w_y) to
+    compensate for relative (dx, dy) centering vs IR2's [0, 1] absolute coordinates, and
+    cooperative_decoder's residual output projections (w_out, feedForward[2]) are zero-
+    initialized so step-0 forward behavior preserves native IR2 exploration exactly while
+    allowing immediate non-zero gradients into all new branches.
+    """
+    copied = 0
+    zeroed = 0
+
+    with torch.no_grad():
+        # 1. initial_embedding: (128, 6) -> (128, 8) with exact column permutation
+        w_src = src_sd["initial_embedding.weight"]
+        b_src = src_sd["initial_embedding.bias"]
+        w_dst = target_net.graph_encoder.initial_embedding.weight
+        b_dst = target_net.graph_encoder.initial_embedding.bias
+
+        w_dst.zero_()
+        w_dst[:, 0].copy_(w_src[:, 0])  # dx <- x
+        w_dst[:, 1].copy_(w_src[:, 1])  # dy <- y
+        w_dst[:, 2].copy_(w_src[:, 4])  # visited <- guidepost
+        w_dst[:, 3].copy_(w_src[:, 2])  # u <- node_utility
+        # col 4 (b_feat): strictly zero-initialized
+        w_dst[:, 5].copy_(w_src[:, 5])  # e <- occupied
+        if map_surplus_col:
+            w_dst[:, 6].copy_(w_src[:, 3])  # optional s <- rdv_util
+        # col 7 (I_RDV): strictly zero-initialized
+        b_dst.copy_(b_src + 0.5 * w_src[:, 0] + 0.5 * w_src[:, 1])
+        copied += 2
+
+        # 2. 6-layer GraphEncoder Transformer backbone: encoder.* -> graph_encoder.encoder.*
+        enc_dst = target_net.graph_encoder.encoder.state_dict()
+        for k, dst_t in enc_dst.items():
+            src_k = f"encoder.{k}"
+            if src_k in src_sd and src_sd[src_k].shape == dst_t.shape:
+                dst_t.copy_(src_sd[src_k])
+                copied += 1
+
+        # 3. 1-layer SelfStateDecoder: decoder.* -> self_state_decoder.decoder.*
+        dec_dst = target_net.self_state_decoder.decoder.state_dict()
+        for k, dst_t in dec_dst.items():
+            src_k = f"decoder.{k}"
+            if src_k in src_sd and src_sd[src_k].shape == dst_t.shape:
+                dst_t.copy_(src_sd[src_k])
+                copied += 1
+
+        # 4. SelfStateDecoder current_embedding (from policy_model if available)
+        ce_src = src_sd if "current_embedding.weight" in src_sd else (policy_src_sd or {})
+        if "current_embedding.weight" in ce_src:
+            target_net.self_state_decoder.current_embedding.weight.copy_(ce_src["current_embedding.weight"])
+            target_net.self_state_decoder.current_embedding.bias.copy_(ce_src["current_embedding.bias"])
+            copied += 2
+
+        # 5. Policy pointer head (AttentionPolicyNet only)
+        if isinstance(target_net, AttentionPolicyNet) and "pointer.w_query" in src_sd:
+            target_net.pointer.w_query.copy_(src_sd["pointer.w_query"])
+            target_net.pointer.w_key.copy_(src_sd["pointer.w_key"])
+            copied += 2
+
+        # 6. Residual zero-initialization of CooperativeDecoder output projections so
+        #    cooperative_decoder(x) == x at step 0 (exact identity) with live gradients
+        for layer in target_net.cooperative_decoder.decoder.layers:
+            layer.multiHeadAttention.w_out.zero_()
+            layer.feedForward[2].weight.zero_()
+            layer.feedForward[2].bias.zero_()
+            zeroed += 3
+
+    return {"copied_tensors": copied, "zeroed_residual_tensors": zeroed}
+
+
+def warm_start_from_ir2_checkpoint(
+    policy_net: AttentionPolicyNet,
+    q_net1: Optional[AttentionQNet] = None,
+    q_net2: Optional[AttentionQNet] = None,
+    ir2_checkpoint_path: str = "model/stage2/checkpoint.pth",
+    map_location: Union[str, torch.device] = "cpu",
+    map_surplus_col: bool = False,
+) -> Dict[str, Any]:
+    """Warm-start Bandlimit_fast_slow AttentionPolicyNet (+ Q-nets) from pretrained IR2 checkpoint."""
+    ckpt = torch.load(ir2_checkpoint_path, map_location=map_location, weights_only=False)
+    policy_sd = ckpt["policy_model"]
+    stats: Dict[str, Any] = {
+        "source_path": str(ir2_checkpoint_path),
+        "source_episode": int(ckpt.get("episode", 0)),
+        "map_surplus_col": bool(map_surplus_col),
+    }
+    stats["policy"] = _transfer_ir2_backbone(
+        policy_net, policy_sd, policy_src_sd=policy_sd, map_surplus_col=map_surplus_col
+    )
+    if q_net1 is not None and "q_net1_model" in ckpt:
+        stats["q_net1"] = _transfer_ir2_backbone(
+            q_net1, ckpt["q_net1_model"], policy_src_sd=policy_sd, map_surplus_col=map_surplus_col
+        )
+    if q_net2 is not None and "q_net2_model" in ckpt:
+        stats["q_net2"] = _transfer_ir2_backbone(
+            q_net2, ckpt["q_net2_model"], policy_src_sd=policy_sd, map_surplus_col=map_surplus_col
+        )
+    return stats

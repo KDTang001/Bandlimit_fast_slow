@@ -210,14 +210,16 @@ class RewardShaper:
                 m_tree = KDTree(m_arr)
                 d_to_m, _ = m_tree.query(fr)
                 sub_fr = fr[d_to_m <= 80.0]
-                if len(sub_fr) > 0:
-                    fr = sub_fr
+                if len(sub_fr) == 0:
+                    return []
+                fr = sub_fr
             elif centroid is not None:
                 c_arr = np.asarray(centroid, dtype=np.float64).reshape(2)
                 d_to_c = np.linalg.norm(fr - c_arr, axis=1)
                 sub_fr = fr[d_to_c <= 140.0]
-                if len(sub_fr) > 0:
-                    fr = sub_fr
+                if len(sub_fr) == 0:
+                    return []
+                fr = sub_fr
 
         # Spatial grid binning into sub-clusters
         bins: Dict[Tuple[int, int], List[np.ndarray]] = {}
@@ -288,7 +290,33 @@ class RewardShaper:
         if cur_node in local_graph.edges and end_node in local_graph.edges and cur_node != end_node:
             route, _, _, _ = a_star(cur_node, end_node, local_graph)
             if route and len(route) >= 2:
-                w_star = (float(route[1][0]), float(route[1][1]))
+                w_node = route[1]
+                w_dx = float(w_node[0] - cur_node[0])
+                w_dy = float(w_node[1] - cur_node[1])
+                w_dist = math.hypot(w_dx, w_dy)
+                # If A* picked a long highway hop (> 75px) to a visited global node, snap
+                # w_star to a collinear mid-range 1-hop neighbor (~55px) when available so
+                # smooth unvisited forward steps along b_j are not penalized relative to vis=1.
+                if w_dist > 75.0:
+                    best_mid = None
+                    best_mid_err = float("inf")
+                    for e in local_graph.edges.get(cur_node, {}).values():
+                        nb = e.to_node
+                        if nb == cur_node:
+                            continue
+                        ndx = float(nb[0] - cur_node[0])
+                        ndy = float(nb[1] - cur_node[1])
+                        nd = math.hypot(ndx, ndy)
+                        if 35.0 <= nd <= 75.0:
+                            cos_v = (ndx * w_dx + ndy * w_dy) / (nd * w_dist)
+                            if cos_v >= 0.90:
+                                err = abs(nd - 58.0) - 20.0 * (cos_v - 0.90)
+                                if err < best_mid_err:
+                                    best_mid_err = err
+                                    best_mid = nb
+                    if best_mid is not None:
+                        w_node = best_mid
+                w_star = (float(w_node[0]), float(w_node[1]))
                 return w_star, g_head
 
         # Privileged fallback via ground_truth coarse A* if local_graph didn't reach end_node
@@ -363,33 +391,49 @@ class RewardShaper:
 
         # Exploration reward (non-overlapping newly revealed team cells + frontier signal)
         raw_explore = (
-            float(newly_revealed_team_cells) / 500.0
-            + float(max(0, newly_observed_frontiers)) / 25.0
-            + float(max(0.0, next_node_explore_util)) / 100.0
+            float(newly_revealed_team_cells) / 400.0
+            + float(max(0, newly_observed_frontiers)) / 20.0
+            + float(max(0.0, next_node_explore_util)) / 80.0
         )
-        raw_explore = min(raw_explore, 5.0)
+        raw_explore = min(raw_explore, 5.5)
 
-        # Directional-cone alignment toward w_t* + strict off-path explore gating:
-        # Requires stepping within 15px of w_t* OR within a ~50-deg forward cone
-        # (cos >= 0.65) so 90-deg turns into nearby off-path decoys never get explore_gate=1.
+        # Directional-cone alignment & progress-based shaping toward w_t* / g_head:
+        # Rewards genuine distance reduction toward g_head (preventing short baby-step
+        # reward farming and encouraging fast 80-160px express corridor hops), while
+        # strictly gating 90-deg off-path decoy detours (explore_gate = 0.25).
         vx = float(w_star[0]) - float(robot_pos_prev[0])
         vy = float(w_star[1]) - float(robot_pos_prev[1])
+        gx = float(g_head[0]) - float(robot_pos_prev[0])
+        gy = float(g_head[1]) - float(robot_pos_prev[1])
         sx = float(robot_pos_next[0]) - float(robot_pos_prev[0])
         sy = float(robot_pos_next[1]) - float(robot_pos_prev[1])
         prev_d_to_w = math.hypot(vx, vy)
+        prev_d_to_g = math.hypot(gx, gy)
+        next_d_to_g = math.hypot(float(g_head[0]) - float(robot_pos_next[0]), float(g_head[1]) - float(robot_pos_next[1]))
         step_norm = math.hypot(sx, sy)
         cos_align = ((vx * sx + vy * sy) / (prev_d_to_w * step_norm)) if (prev_d_to_w > 1e-6 and step_norm > 1e-6) else 1.0
-        is_aligned = (d_t <= 15.0) or (cos_align >= 0.65 and d_t <= max(prev_d_to_w, 45.0))
+        cos_goal = ((gx * sx + gy * sy) / (prev_d_to_g * step_norm)) if (prev_d_to_g > 1e-6 and step_norm > 1e-6) else 1.0
+        progress_g = prev_d_to_g - next_d_to_g
+
+        # Allow fast long-range hops in the same forward direction (cos_align >= 0.65)
+        # even if they overshoot the nearest 1-hop w_star toward g_head.
+        is_aligned = (
+            (d_t <= 15.0)
+            or (cos_align >= 0.65 and (d_t <= max(prev_d_to_w, 45.0) or progress_g > 15.0))
+            or (cos_goal >= 0.75 and progress_g > 25.0)
+        )
 
         if is_aligned:
             explore_gate = 1.0
-            denom = max(prev_d_to_w, 40.0)
-            r_align = 1.0 * max(0.0, 1.0 - d_t / denom)
+            # Pure progress-proportional alignment (no flat per-step base) so fast corridor
+            # hops strictly dominate short baby steps while staying aligned with P_g.
+            r_align = float(np.clip(progress_g / 60.0, 0.0, 1.8))
         else:
-            explore_gate = 0.25
+            explore_gate = 0.15
             r_align = 0.0
 
-        r_explore = raw_explore * explore_gate + r_align
+        # Per-step time cost penalizes multi-hop crawling & accelerates steps_to_95
+        r_explore = raw_explore * explore_gate + r_align - 0.08
 
         # Rendezvous surplus capture reward on high-BW sync
         r_rdv = 0.0
