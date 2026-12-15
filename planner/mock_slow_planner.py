@@ -545,3 +545,210 @@ class MockSlowPlanner:
         t_plan = int(self.rng.integers(self.replan_interval_range[0], self.replan_interval_range[1] + 1))
         self._robot_state[robot_id] = {"plan": plan, "next_replan_step": int(step) + t_plan}
         return plan
+
+
+class HeuristicSlowPlanner:
+    """Pure rule-based greedy/TSP slow planner baseline (Table 5.1: Heuristic-FS).
+
+    Strictly zero LLM, zero 24-bit narrowband ToM packets, and zero active slow-RDV:
+    - Uses only robot i's local community graph G_{g,i} plus currently HIGH_BW-connected
+      teammates' positions (`known_teammate_positions`, None when disconnected).
+    - Under ideal communication (all teammates HIGH_BW-connected), avoids currently
+      occupied teammate communities and applies deterministic start-room tie-breaking.
+    - Under disconnection, has no teammate intent prediction (ToM) and greedily selects
+      local utility/distance frontier communities ordered via OR-Tools open-path TSP.
+    """
+
+    def __init__(
+        self,
+        rng_seed: int = 0,
+        replan_interval: int = 20,
+        d0: float = 100.0,
+    ):
+        self.rng = np.random.default_rng(rng_seed)
+        self.replan_interval = int(replan_interval)
+        self.d0 = float(d0)
+        self._robot_state: Dict[int, Dict[str, Any]] = {}
+
+    def reset(self, rng_seed: Optional[int] = None) -> None:
+        if rng_seed is not None:
+            self.rng = np.random.default_rng(rng_seed)
+        self._robot_state.clear()
+
+    def should_replan(
+        self,
+        robot_id: int,
+        community_graph: Any,
+        step: int,
+    ) -> bool:
+        state = self._robot_state.get(robot_id)
+        if state is None or state.get("plan") is None:
+            return True
+        if step >= state["next_replan_step"]:
+            return True
+        plan: SlowPlan = state["plan"]
+        communities, _ = _extract_communities_and_adj(community_graph)
+        if not communities:
+            return False
+        if not plan.target_sequence:
+            return True
+        target_cid = plan.target_sequence[0]
+        if target_cid not in communities:
+            return True
+        if communities[target_cid]["frontier_count"] <= 0:
+            return True
+        return False
+
+    def update(
+        self,
+        robot_id: int,
+        community_graph: Any,
+        own_pos: Sequence[float],
+        step: int,
+        teammate_beliefs: Optional[Any] = None,
+        frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
+        force_replan: bool = False,
+        known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+    ) -> SlowPlan:
+        """Return cached greedy/TSP plan unless cadence elapsed or lead target cleared."""
+        del teammate_beliefs  # Strictly ignores 24-bit narrowband ToM packets
+        if force_replan or self.should_replan(robot_id, community_graph, step):
+            return self.plan(
+                robot_id=robot_id,
+                community_graph=community_graph,
+                own_pos=own_pos,
+                step=step,
+                frontier_sub_clusters=frontier_sub_clusters,
+                known_teammate_positions=known_teammate_positions,
+            )
+        return self._robot_state[robot_id]["plan"]
+
+    def plan(
+        self,
+        robot_id: int,
+        community_graph: Any,
+        own_pos: Sequence[float],
+        step: int,
+        teammate_beliefs: Optional[Any] = None,
+        frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
+        known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+    ) -> SlowPlan:
+        """Greedy utility/distance community selection + OR-Tools open-path TSP (EXPLORE only)."""
+        del teammate_beliefs  # Strictly no 24-bit narrowband ToM packets
+        communities, adj = _extract_communities_and_adj(community_graph)
+        pos_xy = (float(own_pos[0]), float(own_pos[1]))
+
+        if not communities:
+            empty_plan = SlowPlan(
+                mode="EXPLORE",
+                target_sequence=[],
+                rendezvous_hub=None,
+                predicted_teammate_cleared=[],
+                switch_to_rdv_after_first_comm=False,
+                reason_summary="heuristic_empty_graph",
+                macro_path=[pos_xy],
+                created_step=int(step),
+            )
+            self._robot_state[robot_id] = {
+                "plan": empty_plan,
+                "next_replan_step": int(step) + self.replan_interval,
+            }
+            return empty_plan
+
+        curr_cid = _nearest_community(pos_xy, communities)
+        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
+
+        # Only currently HIGH_BW-connected teammate positions are visible (None when disconnected)
+        visible_teammate_cids: Set[int] = set()
+        visible_teammate_pts: List[Tuple[float, float]] = []
+        if known_teammate_positions is not None:
+            for k, kp in enumerate(known_teammate_positions):
+                if k == int(robot_id) or kp is None:
+                    continue
+                tx, ty = float(kp[0]), float(kp[1])
+                visible_teammate_pts.append((tx, ty))
+                visible_teammate_cids.add(_nearest_community((tx, ty), communities))
+
+        frontier_cids = [cid for cid, info in communities.items() if info["frontier_count"] > 0]
+        if not frontier_cids:
+            frontier_cids = list(communities.keys())
+
+        def _score_cid(cid: int) -> float:
+            info = communities[cid]
+            util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
+            d = geo_dists.get(
+                cid,
+                math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,
+            )
+            # Only penalize communities currently occupied by a HIGH_BW-visible teammate
+            pen = 0.55 if (cid in visible_teammate_cids and cid != curr_cid) else 1.0
+            if visible_teammate_pts and cid != curr_cid:
+                cx, cy = info["centroid"]
+                min_tm_d = min(math.hypot(cx - tx, cy - ty) for tx, ty in visible_teammate_pts)
+                if min_tm_d < 70.0 and d > min_tm_d + 20.0:
+                    pen *= 0.65
+            return pen * util / (d + self.d0)
+
+        ranked = sorted(frontier_cids, key=_score_cid, reverse=True)
+        # Under continuous high-BW visibility at step 0, disperse start choices across visible peers
+        if step <= 1 and len(visible_teammate_pts) >= 1 and len(ranked) >= 2:
+            shift = int(robot_id) % min(len(ranked), len(visible_teammate_pts) + 1)
+            top_k = ranked[: min(len(ranked), len(visible_teammate_pts) + 1)]
+            ranked = top_k[shift:] + top_k[:shift] + ranked[len(top_k):]
+
+        selected_cids = ranked[: min(3, len(ranked))]
+
+        if len(selected_cids) >= 2:
+            cid_dijk_cache: Dict[int, Dict[int, float]] = {curr_cid: geo_dists}
+            for cid in selected_cids:
+                cid_dijk_cache[cid], _ = _dijkstra_all(cid, communities, adj)
+
+            def _pair_dist(i: int, j: int, pt_i: Tuple[float, float], pt_j: Tuple[float, float]) -> float:
+                src_c = curr_cid if i == 0 else selected_cids[i - 1]
+                dst_c = selected_cids[j - 1]
+                d_geo = cid_dijk_cache.get(src_c, {}).get(dst_c)
+                if d_geo is not None:
+                    return d_geo
+                return math.hypot(pt_i[0] - pt_j[0], pt_i[1] - pt_j[1]) + 400.0
+
+            wp_coords = [communities[c]["centroid"] for c in selected_cids]
+            order = _solve_open_tsp_ortools(pos_xy, wp_coords, pairwise_dist_fn=_pair_dist)
+            selected_cids = [selected_cids[idx] for idx in order]
+
+        macro_path: List[Tuple[float, float]] = []
+        cur_node = curr_cid
+        for target_cid in selected_cids:
+            seg = _astar_community_path(cur_node, target_cid, communities, adj)
+            for node_cid in seg:
+                pt = communities[node_cid]["centroid"]
+                if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
+                    macro_path.append(pt)
+            if frontier_sub_clusters and target_cid in frontier_sub_clusters:
+                sub_pts = [(float(p[0]), float(p[1])) for p in frontier_sub_clusters[target_cid]]
+                if len(sub_pts) >= 2:
+                    anchor = macro_path[-1] if macro_path else pos_xy
+                    sub_order = _solve_open_tsp_ortools(anchor, sub_pts)
+                    sub_pts = [sub_pts[idx] for idx in sub_order]
+                for pt in sub_pts:
+                    if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
+                        macro_path.append(pt)
+            cur_node = target_cid
+
+        if not macro_path:
+            macro_path = [communities[selected_cids[0]]["centroid"]] if selected_cids else [pos_xy]
+
+        plan = SlowPlan(
+            mode="EXPLORE",
+            target_sequence=selected_cids,
+            rendezvous_hub=None,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary=f"heuristic_tsp: cids={selected_cids}",
+            macro_path=macro_path,
+            created_step=int(step),
+        )
+        self._robot_state[robot_id] = {
+            "plan": plan,
+            "next_replan_step": int(step) + self.replan_interval,
+        }
+        return plan

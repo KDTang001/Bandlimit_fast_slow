@@ -81,16 +81,34 @@ _SYSTEM_PROMPT = (
     "communities:[cid,dist,frontiers,vis,clm,adj] (dist=geodesic px, vis=0..1, clm=teammates targeting cid); "
     "teammate_beliefs{rid,mode,cid,gain_lvl,eta,age}; reflection_memories(<=5).\n"
     "Rules:\n"
-    "1. ToM: Infer predicted_teammate_cleared from teammate_beliefs and reflection_memories.\n"
-    "2. EXPLORE: Pick 2..3 cids (1 if only 1 exists) from free_frontier_cids (unclaimed reachable frontiers "
-    "with SMALL dist and high frontiers), chaining nearby adj regions to minimize travel distance and overlap. "
-    "Break ties using robot_id so teammates spread across different branches.\n"
+    "1. ToM: Infer predicted_teammate_cleared from teammate_beliefs and reflection_memories (never assume 'unclr' cids are done).\n"
+    "2. EXPLORE: Pick 2..3 cids (1 if only 1 exists) starting from top free_frontier_cids (unclaimed reachable frontiers "
+    "with low dist, high frontiers, and separated from teammates' branches), chaining nearby adj regions to cut travel and overlap.\n"
     "3. RENDEZVOUS: Follow rdv_signal: 'IMMEDIATE_RDV'->mode='RENDEZVOUS', rendezvous_hub=rdv_hub_hint; "
     "'SWITCH_ON_COMM'->mode='EXPLORE', switch_to_rdv_after_first_comm=true, rendezvous_hub=rdv_hub_hint; "
     "'EXPLORE_ONLY'->mode='EXPLORE', switch_to_rdv_after_first_comm=false, rendezvous_hub=null.\n"
     "4. All cids in target_sequence (1..3) and rendezvous_hub MUST exist in communities. "
-    "Keep reason_summary brief (<=60 chars). Output SlowPlanSchema JSON only."
+    "Keep reason_summary ultra-brief (<=35 chars). Output SlowPlanSchema JSON only."
 )
+
+_RECLAIM_RE = re.compile(r"C(\d+)\s+unclr", re.IGNORECASE)
+_CONFIRMED_CLR_RE = re.compile(r"C(\d+)\s+clr\b", re.IGNORECASE)
+
+
+def _parse_reflection_hints(
+    reflection_memories: Optional[Sequence[str]],
+) -> Tuple[Set[int], Set[int]]:
+    """Extract Event-B ToM calibration cid hints ('C<id> unclr' / 'C<id> clr') from FIFO memories."""
+    reclaim_cids: Set[int] = set()
+    confirmed_cleared: Set[int] = set()
+    for mem in (reflection_memories or []):
+        s = str(mem)
+        for m in _RECLAIM_RE.finditer(s):
+            reclaim_cids.add(int(m.group(1)))
+        for m in _CONFIRMED_CLR_RE.finditer(s):
+            confirmed_cleared.add(int(m.group(1)))
+    confirmed_cleared -= reclaim_cids
+    return reclaim_cids, confirmed_cleared
 
 _STEP0_PROTOCOL_HINT = (
     "Strategic checklist: (1) Prioritize reachable communities with frontiers>0 and low "
@@ -454,7 +472,7 @@ class LLMSlowPlanner:
         model_name: str = "Qwen/Qwen2.5-7B-Instruct",
         timeout_sec: float = 8.0,
         temperature: float = 0.1,
-        max_tokens: int = 256,
+        max_tokens: int = 140,
         allow_rendezvous: bool = True,
         token_budget_min: int = 600,
         token_budget_max: int = 1000,
@@ -539,21 +557,46 @@ class LLMSlowPlanner:
             if isinstance(teammate_beliefs, dict)
             else (teammate_beliefs or [])
         )
+        rid_int = int(self_state.get("robot_id", 0))
         mates_clean: List[Dict[str, Any]] = []
         teammate_cids: Set[int] = set()
         claim_counts: Dict[int, int] = {}
+        lower_id_claims: Set[int] = set()
+        mate_1hop_nbrs: Set[int] = set()
+        mate_branch_anchors: List[Tuple[float, float, float, int]] = []  # (wx, wy, fresh_w, rid)
         for m in list(mates_iter)[:5]:
             mcid = m.get("matched_cid", m.get("cid"))
             age_val = int(m.get("age", m.get("age_steps", 0)))
+            m_rid = int(m.get("rid", m.get("robot_id", 0)))
+            m_mode = str(m.get("mode", "EXPLORE")).upper()
             if mcid is not None:
                 mc_i = int(mcid)
                 teammate_cids.add(mc_i)
-                if age_val <= 25:
+                if age_val <= 25 and m_mode == "EXPLORE":
                     claim_counts[mc_i] = claim_counts.get(mc_i, 0) + 1
+                    if m_rid < rid_int:
+                        lower_id_claims.add(mc_i)
+                    if mc_i != curr_cid:
+                        for nbr in adj.get(mc_i, []):
+                            if nbr != curr_cid:
+                                mate_1hop_nbrs.add(int(nbr))
+            # Extract dequantized 24-bit (wx, wy) target anchor for branch repulsion (zero extra bits)
+            if age_val <= 25 and m_mode == "EXPLORE":
+                wx_val = m.get("wx")
+                wy_val = m.get("wy")
+                if wx_val is None or wy_val is None:
+                    tc = m.get("target_coord")
+                    if tc is not None and len(tc) >= 2:
+                        wx_val, wy_val = tc[0], tc[1]
+                    elif mcid is not None and int(mcid) in comms:
+                        wx_val, wy_val = comms[int(mcid)]["centroid"]
+                if wx_val is not None and wy_val is not None:
+                    fresh_w = 1.0 / (1.0 + 0.05 * float(max(0, age_val)))
+                    mate_branch_anchors.append((float(wx_val), float(wy_val), fresh_w, m_rid))
             mates_clean.append(
                 {
-                    "rid": int(m.get("rid", m.get("robot_id", 0))),
-                    "mode": str(m.get("mode", "EXPLORE")),
+                    "rid": m_rid,
+                    "mode": m_mode,
                     "cid": None if mcid is None else int(mcid),
                     "gain_lvl": int(m.get("gain_lvl", m.get("unsynced_gain_lvl", 0))),
                     "eta": int(m.get("eta", m.get("eta_bucket", 0))),
@@ -571,17 +614,17 @@ class LLMSlowPlanner:
             return float(math.hypot(cx - own_pos[0], cy - own_pos[1]))
 
         mems_clean = [str(x)[:30] for x in (reflection_memories or [])][-5:]
+        reclaim_cids, _ = _parse_reflection_hints(mems_clean)
         step_val = int(self_state.get("step", 0))
         last_sync_val = int(self_state.get("last_sync_step", 0))
         unsynced_val = int(self_state.get("unsynced_gain", 0))
         delta_m_min_val = max(1, int(self_state.get("delta_m_min", 1500)))
         steps_since_sync = max(0, step_val - last_sync_val)
         gain_ratio = round(float(unsynced_val) / float(delta_m_min_val), 2)
-        max_mate_gain = max((int(m["gain_lvl"]) for m in mates_clean), default=0)
         curr_mode = str(self_state.get("mode", "EXPLORE")).upper()
         is_ideal_comm = bool(self_state.get("is_ideal_comm", False))
 
-        # Compute opportunistic midpoint rendezvous hub toward nearest fresh high-gain teammate
+        # Compute opportunistic midpoint bottleneck hub toward nearest fresh high-gain teammate
         reachable = _bfs_reachable(curr_cid, comms, adj)
         best_mate_cid: Optional[int] = None
         best_mate_dist = float("inf")
@@ -611,7 +654,15 @@ class LLMSlowPlanner:
         if best_mate_cid is not None:
             if curr_cid is not None and curr_cid in comms:
                 hop_path = _shortest_community_path(curr_cid, best_mate_cid, comms, adj)
-                rdv_hub_hint = int(hop_path[len(hop_path) // 2]) if len(hop_path) >= 2 else best_mate_cid
+                if len(hop_path) >= 3:
+                    mid_idx = len(hop_path) // 2
+                    cand_hops = hop_path[max(1, mid_idx - 1) : min(len(hop_path), mid_idx + 2)]
+                    # Prefer central high-degree bottleneck hub near midpoint
+                    rdv_hub_hint = int(max(cand_hops, key=lambda hc: (len(adj.get(hc, [])), -abs(hop_path.index(hc) - mid_idx))))
+                elif len(hop_path) == 2:
+                    rdv_hub_hint = int(hop_path[1])
+                else:
+                    rdv_hub_hint = best_mate_cid
             else:
                 rdv_hub_hint = best_mate_cid
 
@@ -627,28 +678,27 @@ class LLMSlowPlanner:
             rdv_hub_hint = None
         elif (
             best_mate_cid is not None
-            and best_mate_age <= 15
+            and best_mate_age <= 18
             and (
-                (best_mate_rdv and steps_since_sync >= 18 and gain_ratio >= 2.0 and best_mate_dist <= 220.0)
+                (best_mate_rdv and steps_since_sync >= 16 and gain_ratio >= 1.2 and best_mate_dist <= 190.0)
                 or (
-                    steps_since_sync >= 35
-                    and gain_ratio >= 3.5
-                    and best_mate_dist <= 160.0
-                    and min_unclaimed_fr_dist >= 140.0
+                    steps_since_sync >= 30
+                    and gain_ratio >= 2.4
+                    and best_mate_dist <= 165.0
+                    and min_unclaimed_fr_dist >= 110.0
                 )
             )
         ):
             rdv_signal = "IMMEDIATE_RDV"
         elif (
+            # Opportunistic low-detour sync: only arm switch_to_rdv_after_first_comm when a fresh
+            # 24-bit packet shows a nearby teammate (<=195 px) and meaningful unsynced gain (>=1.0x),
+            # avoiding costly blind cross-map detours during blackout.
             best_mate_cid is not None
-            and best_mate_age <= 20
-            and steps_since_sync >= 24
-            and gain_ratio >= 1.5
-            and (gain_ratio >= 2.2 or best_mate_gain >= 5)
-            and (
-                best_mate_dist <= 210.0
-                or (best_mate_dist <= 280.0 and min_unclaimed_fr_dist >= 200.0)
-            )
+            and best_mate_age <= 22
+            and steps_since_sync >= 14
+            and gain_ratio >= 1.0
+            and best_mate_dist <= 195.0
         ):
             rdv_signal = "SWITCH_ON_COMM"
         else:
@@ -656,7 +706,7 @@ class LLMSlowPlanner:
             rdv_hub_hint = None
 
         compact_self = {
-            "robot_id": int(self_state.get("robot_id", 0)),
+            "robot_id": rid_int,
             "curr_cid": curr_cid,
             "mode": curr_mode,
             "unsynced_gain": unsynced_val,
@@ -668,7 +718,8 @@ class LLMSlowPlanner:
             "step": step_val,
         }
 
-        # Compute top decentralized unclaimed reachable frontier candidates (from G_{g,i} + 24-bit packets)
+        # Compute top decentralized unclaimed reachable frontier candidates
+        # using local G_{g,i} geodesic distance, 24-bit packet branch repulsion, and Event-B calibration.
         unclaimed_fr = [
             c for c in reachable
             if c in comms and comms[c]["frontier_count"] > 0 and claim_counts.get(c, 0) == 0
@@ -676,15 +727,36 @@ class LLMSlowPlanner:
         cand_pool = unclaimed_fr if unclaimed_fr else [
             c for c in reachable if c in comms and comms[c]["frontier_count"] > 0
         ]
-        cand_pool.sort(
-            key=lambda c: float(comms[c]["frontier_count"] + 1.0) / (_comm_dist(c) + 80.0),
-            reverse=True,
-        )
+
+        def _branch_score(cid: int) -> float:
+            d_own = _comm_dist(cid)
+            base = float(comms[cid]["frontier_count"] + 1.0) / (d_own + 80.0)
+            if cid in reclaim_cids:
+                base *= 1.35
+            if cid in lower_id_claims:
+                base *= 0.15
+            elif claim_counts.get(cid, 0) > 0:
+                base *= 0.30
+            if mate_branch_anchors and cid != curr_cid:
+                cx, cy = comms[cid]["centroid"]
+                rep_mult = 1.0
+                if cid in mate_1hop_nbrs and len(cand_pool) > 1:
+                    rep_mult *= 0.72
+                for wx, wy, fw, m_rid in mate_branch_anchors:
+                    d_anchor = math.hypot(cx - wx, cy - wy)
+                    if d_anchor < 130.0:
+                        # Stronger repulsion from lower-ID teammates' branches
+                        strength = (0.45 if m_rid < rid_int else 0.30) * fw
+                        closeness = 1.0 - (d_anchor / 130.0)
+                        rep_mult *= max(0.35, 1.0 - strength * closeness)
+                base *= rep_mult
+            return base
+
+        cand_pool.sort(key=_branch_score, reverse=True)
         # Break initial launch symmetry from shared start room at step 0..2
-        rid_int = int(self_state.get("robot_id", 0))
         if len(cand_pool) >= 2 and step_val <= 2 and not claim_counts:
-            shift = rid_int % min(len(cand_pool), 4)
-            top_k = cand_pool[: min(len(cand_pool), 4)]
+            shift = rid_int % min(len(cand_pool), 5)
+            top_k = cand_pool[: min(len(cand_pool), 5)]
             cand_pool = top_k[shift:] + top_k[:shift] + cand_pool[len(top_k):]
         free_frontier_cids = cand_pool[:6]
 
@@ -807,6 +879,8 @@ class LLMSlowPlanner:
         community_graph: Any,
         teammate_beliefs: Optional[Sequence[Dict[str, Any]]] = None,
         is_ideal_comm: bool = False,
+        robot_id: Optional[int] = None,
+        reflection_memories: Optional[Sequence[str]] = None,
     ) -> Tuple[SlowPlanSchema, bool]:
         comms, adj = _extract_graph_structures(community_graph)
         disallow_rdv = (not self.allow_rendezvous) or bool(is_ideal_comm)
@@ -831,18 +905,49 @@ class LLMSlowPlanner:
         if not reachable:
             reachable = set(comms.keys())
 
+        reclaim_cids, _ = _parse_reflection_hints(reflection_memories)
         teammate_targets: Set[int] = set()
+        lower_id_fresh_claims: Set[int] = set()
+        mate_1hop_rep: Set[int] = set()
+        mate_anchors_rep: List[Tuple[float, float, float, int]] = []
         best_mate_cid: Optional[int] = None
         best_mate_gain = -1
         for m in (teammate_beliefs or []):
             mc = m.get("matched_cid", m.get("cid"))
+            age_m = int(m.get("age", m.get("age_steps", 0)))
+            m_rid = int(m.get("rid", m.get("robot_id", 0)))
+            m_mode = str(m.get("mode", "EXPLORE")).upper()
             if mc is not None and int(mc) in comms:
                 mc_i = int(mc)
-                teammate_targets.add(mc_i)
+                if age_m <= 25:
+                    teammate_targets.add(mc_i)
+                    if (
+                        robot_id is not None
+                        and m_rid < int(robot_id)
+                        and age_m <= 18
+                        and m_mode == "EXPLORE"
+                    ):
+                        lower_id_fresh_claims.add(mc_i)
+                    if m_mode == "EXPLORE" and mc_i != curr_cid:
+                        for nbr in adj.get(mc_i, []):
+                            if nbr != curr_cid:
+                                mate_1hop_rep.add(int(nbr))
                 g = int(m.get("gain_lvl", m.get("unsynced_gain_lvl", 0)))
                 if g > best_mate_gain:
                     best_mate_gain = g
                     best_mate_cid = mc_i
+            if age_m <= 25 and m_mode == "EXPLORE":
+                wx_val = m.get("wx")
+                wy_val = m.get("wy")
+                if wx_val is None or wy_val is None:
+                    tc = m.get("target_coord")
+                    if tc is not None and len(tc) >= 2:
+                        wx_val, wy_val = tc[0], tc[1]
+                    elif mc is not None and int(mc) in comms:
+                        wx_val, wy_val = comms[int(mc)]["centroid"]
+                if wx_val is not None and wy_val is not None:
+                    fresh_w = 1.0 / (1.0 + 0.05 * float(max(0, age_m)))
+                    mate_anchors_rep.append((float(wx_val), float(wy_val), fresh_w, m_rid))
 
         # Enforce w/o Slow-RDV ablation constraint or continuous high-BW ideal comm
         mode: Literal["EXPLORE", "RENDEZVOUS"] = raw_plan.mode
@@ -872,8 +977,23 @@ class LLMSlowPlanner:
                 return float(math.hypot(cx - own_pos[0], cy - own_pos[1]))
 
             def _score_rep(c: int) -> float:
-                pen = 0.45 if c in teammate_targets else 1.0
-                return pen * (comms[c]["frontier_count"] + 1.0) / (_rep_dist(c) + 80.0)
+                base = (comms[c]["frontier_count"] + 1.0) / (_rep_dist(c) + 80.0)
+                if c in reclaim_cids:
+                    base *= 1.35
+                if c in lower_id_fresh_claims:
+                    base *= 0.15
+                elif c in teammate_targets:
+                    base *= 0.35
+                if mate_anchors_rep and c != curr_cid:
+                    cx, cy = comms[c]["centroid"]
+                    rep_mult = 0.72 if c in mate_1hop_rep else 1.0
+                    for wx, wy, fw, m_rid in mate_anchors_rep:
+                        d_a = math.hypot(cx - wx, cy - wy)
+                        if d_a < 130.0:
+                            strength = (0.45 if (robot_id is not None and m_rid < int(robot_id)) else 0.30) * fw
+                            rep_mult *= max(0.35, 1.0 - strength * (1.0 - d_a / 130.0))
+                    base *= rep_mult
+                return base
 
             # Prefer frontier-bearing reachable targets
             frontier_reachable = [
@@ -886,14 +1006,46 @@ class LLMSlowPlanner:
                 else:
                     best_c = max(frontier_reachable, key=_score_rep)
                     valid_seq = [best_c]
-                # Avoid degenerate single-node [curr_cid] plan with zero forward lookahead
-                if len(valid_seq) == 1 and curr_cid is not None and valid_seq[0] == curr_cid:
-                    other_fr = [c for c in frontier_reachable if c != curr_cid]
+
+                # In-flight 24-bit packet deconfliction: if a lower-ID teammate freshly claimed
+                # our lead target while async vLLM was in flight, pivot to an unclaimed frontier.
+                if (
+                    valid_seq
+                    and valid_seq[0] in lower_id_fresh_claims
+                    and valid_seq[0] != curr_cid
+                ):
+                    unclaimed_alts = [
+                        c for c in frontier_reachable
+                        if c not in teammate_targets and c not in lower_id_fresh_claims
+                    ]
+                    if unclaimed_alts:
+                        best_alt = max(unclaimed_alts, key=_score_rep)
+                        rest = [c for c in valid_seq[1:] if c != best_alt and c not in lower_id_fresh_claims]
+                        valid_seq = ([best_alt] + rest)[:3]
+
+                # Avoid degenerate single-node plan when additional unclaimed frontiers exist nearby
+                if len(valid_seq) == 1:
+                    lead_c = valid_seq[0]
+                    other_fr = [c for c in frontier_reachable if c != lead_c]
                     if other_fr:
                         unclaimed_other = [c for c in other_fr if c not in teammate_targets]
                         pool_next = unclaimed_other if unclaimed_other else other_fr
-                        next_c = max(pool_next, key=_score_rep)
-                        valid_seq.append(next_c)
+                        if lead_c == curr_cid or unclaimed_other:
+                            lead_xy = comms[lead_c]["centroid"]
+                            next_c = max(
+                                pool_next,
+                                key=lambda c: _score_rep(c)
+                                * (
+                                    1.25
+                                    if math.hypot(
+                                        comms[c]["centroid"][0] - lead_xy[0],
+                                        comms[c]["centroid"][1] - lead_xy[1],
+                                    )
+                                    <= 180.0
+                                    else 1.0
+                                ),
+                            )
+                            valid_seq.append(next_c)
             elif not valid_seq:
                 nearest_c = min(reachable, key=_rep_dist)
                 valid_seq = [nearest_c]
@@ -1212,6 +1364,7 @@ class LLMSlowPlanner:
                 "self_state": dict(self_state),
                 "community_graph": community_graph,
                 "teammate_beliefs": list(teammate_beliefs or []),
+                "reflection_memories": list(reflection_memories or []),
                 "global_graph": global_graph,
             }
             return req_id
@@ -1283,6 +1436,8 @@ class LLMSlowPlanner:
             community_graph=cgraph,
             teammate_beliefs=mates_eval,
             is_ideal_comm=bool(self_state.get("is_ideal_comm", False)),
+            robot_id=rid,
+            reflection_memories=entry.get("reflection_memories"),
         )
         ordered_cids, macro_path = self.solve_tsp_macro_path(
             own_pos=own_pos,

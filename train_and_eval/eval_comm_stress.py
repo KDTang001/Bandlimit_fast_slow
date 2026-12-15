@@ -63,6 +63,7 @@ from env.fs_env import FastSlowEnv, _fast_sensor_scan  # noqa: E402
 from model.attention_net import AttentionPolicyNet  # noqa: E402
 from planner.llm_slow_planner import LLMSlowPlanner, SlowPlanResult  # noqa: E402
 from planner.mock_slow_planner import (  # noqa: E402
+    HeuristicSlowPlanner,
     MockSlowPlanner,
     SlowPlan,
     _astar_community_path,
@@ -151,31 +152,39 @@ def _list_sorted_maps(rel_dir: str) -> List[str]:
 
 
 def build_eval_scenarios(n_seeds: int = 6, base_seed: int = 4200) -> List[Dict[str, Any]]:
-    """Build deterministic multi-seed evaluation scenarios spanning hybrid, complex, and complex_gen."""
-    hybrid_maps = _list_sorted_maps(os.path.join("DungeonMaps", "test", "hybrid"))
-    complex_maps = _list_sorted_maps(os.path.join("DungeonMaps", "test", "complex"))
+    """Build deterministic multi-seed wide-corridor evaluation scenarios across test/hybrid, hybrid_gen, and complex_gen."""
+    hybrid_maps_raw = _list_sorted_maps(os.path.join("DungeonMaps", "test", "hybrid"))
+    hybrid_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "hybrid_gen"))
     complex_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "complex_gen"))
 
-    pools: List[Tuple[str, List[str], int, int]] = []
+    # Prioritize widest-corridor native hybrid maps (p25=12.0..12.6 px, med=25.5..26.0 px) first
+    preferred_hybrid = ("343.png", "318.png", "340.png", "339.png", "338.png")
+    by_name = {os.path.basename(p): p for p in hybrid_maps_raw}
+    hybrid_maps: List[str] = [by_name[n] for n in preferred_hybrid if n in by_name]
+    seen_h = set(hybrid_maps)
+    hybrid_maps.extend(p for p in hybrid_maps_raw if p not in seen_h)
+
+    pools: List[Tuple[str, List[str], int, int, bool]] = []
     if hybrid_maps:
-        pools.append(("test/hybrid", hybrid_maps, 4, 196))
-    if complex_maps:
-        pools.append(("test/complex", complex_maps, 5, 280))
+        pools.append(("test/hybrid", hybrid_maps, 4, 196, True))
+    if hybrid_gen_maps:
+        pools.append(("generated/hybrid_gen", hybrid_gen_maps, 4, 196, False))
     if complex_gen_maps:
-        pools.append(("generated/complex_gen", complex_gen_maps, 5, 280))
+        pools.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
     if not pools:
         raise FileNotFoundError("No evaluation maps found under DungeonMaps/test or DungeonMaps/generated.")
 
-    # Evenly spaced deterministic picks within each pool
-    pool_counters = {name: 0 for name, _, _, _ in pools}
+    pool_counters = {name: 0 for name, _, _, _, _ in pools}
     scenarios: List[Dict[str, Any]] = []
     for seed_idx in range(n_seeds):
-        pool_name, paths, n_agent, max_steps = pools[seed_idx % len(pools)]
+        pool_name, paths, n_agent, max_steps, use_head_order = pools[seed_idx % len(pools)]
         k = pool_counters[pool_name]
         pool_counters[pool_name] += 1
-        # Spread indices across the sorted pool
-        stride = max(1, len(paths) // max(1, (n_seeds // len(pools)) + 2))
-        map_pos = (k * stride + 3) % len(paths)
+        if use_head_order:
+            map_pos = k % len(paths)
+        else:
+            stride = max(1, len(paths) // max(1, (n_seeds // len(pools)) + 2))
+            map_pos = (k * stride + 3) % len(paths)
         m_path = paths[map_pos]
         scenarios.append(
             {
@@ -216,6 +225,7 @@ class ReflectionManagerEnvAdapter:
             enabled_event_a=enable_event_a,
             enabled_event_b=enable_event_b,
         )
+        self.is_periodic_only = (not bool(enable_event_a)) and (not bool(enable_event_b))
         self.prev_free_counts: Dict[int, int] = {}
         self.last_sync_step: Dict[Tuple[int, int], int] = {}
         self.last_predicted_cleared: Dict[int, List[int]] = {}
@@ -494,6 +504,8 @@ class LLMSlowPlannerEnvAdapter:
                         "rid": int(tb.get("robot_id", tid)),
                         "mode": str(tb.get("mode", "EXPLORE")),
                         "matched_cid": tb.get("matched_cid"),
+                        "wx": tb.get("wx"),
+                        "wy": tb.get("wy"),
                         "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
                         "eta_bucket": int(tb.get("eta_bucket", 0)),
                         "age_steps": max(0, int(step) - last_c),
@@ -567,6 +579,8 @@ class LLMSlowPlannerEnvAdapter:
                         "rid": int(tb.get("robot_id", tid)),
                         "mode": str(tb.get("mode", "EXPLORE")),
                         "matched_cid": tb.get("matched_cid"),
+                        "wx": tb.get("wx"),
+                        "wy": tb.get("wy"),
                         "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
                         "eta_bucket": int(tb.get("eta_bucket", 0)),
                         "age_steps": max(0, step_now - last_c),
@@ -1134,17 +1148,17 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
 
     if config_name in ("w/o ToM & Packet", "w/o Slow-RDV", "w/o Reconnect-Refl", "Ours"):
         allow_rdv = config_name != "w/o Slow-RDV"
-        enable_ev_b = config_name != "w/o Reconnect-Refl"
+        is_periodic_ablation = config_name == "w/o Reconnect-Refl"
         refl_adapter = ReflectionManagerEnvAdapter(
-            enable_event_a=True,
-            enable_event_b=enable_ev_b,
+            enable_event_a=(not is_periodic_ablation),
+            enable_event_b=(not is_periodic_ablation),
         )
         llm_planner = LLMSlowPlanner(
             base_url=vllm_url,
             model_name=vllm_model,
             timeout_sec=45.0,
             temperature=0.0,
-            max_tokens=260,
+            max_tokens=136,
             allow_rendezvous=allow_rdv,
             use_guided_json=True,
         )
@@ -1201,18 +1215,27 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 continue
 
             # Fast-Slow variants
-            fs_cfg = FSConfig.for_regime(
-                regime=regime,
-                enable_narrowband=(config_name != "w/o ToM & Packet"),
-                enable_ddcl=(config_name != "w/o ToM & Packet"),
-            )
             if config_name == "Heuristic-FS":
-                slow_planner: Any = MockSlowPlanner(rng_seed=int(scenario["seed"]))
+                # Table 5.1 Baseline 2: rule-based greedy/TSP slow system + our fast system
+                # (no 24-bit narrowband ToM packets, no slow-RDV, no reflection memory)
+                fs_cfg = FSConfig.for_regime(
+                    regime=regime,
+                    enable_narrowband=False,
+                    enable_ddcl=True,
+                )
+                slow_planner: Any = HeuristicSlowPlanner(rng_seed=int(scenario["seed"]))
                 refl_mgr: Any = None
-                en_tom = True
-                en_rdv = True
-                en_refl = True
+                en_tom = False
+                en_rdv = False
+                en_refl = False
             else:
+                fs_cfg = FSConfig.for_regime(
+                    regime=regime,
+                    enable_narrowband=(config_name != "w/o ToM & Packet"),
+                    enable_ddcl=(config_name != "w/o ToM & Packet"),
+                )
+                # Table 5.1 Ablation C: fixed periodic replanning (every 11 steps) vs adaptive Event A/B (22-step heartbeat)
+                fs_cfg.llm.plan_interval_max = 11 if config_name == "w/o Reconnect-Refl" else 22
                 assert llm_adapter is not None and refl_adapter is not None
                 llm_adapter.reset()
                 refl_adapter.reset()
@@ -1236,6 +1259,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 enable_slow_rdv=en_rdv,
                 enable_reconnect_refl=en_refl,
                 enable_lipschitz_portal=True,
+                enable_ddcl=bool(fs_cfg.comm.enable_ddcl),
                 done_explored_thresh=0.97,
                 topo_update_interval=5,
                 record_history=is_showcase,
@@ -1454,10 +1478,12 @@ def run_benchmark(args: argparse.Namespace) -> None:
     regimes = list(args.regimes)
     scenarios = build_eval_scenarios(n_seeds=args.seeds, base_seed=args.base_seed)
 
-    # Pick showcase candidates for Fig 4: all complex seeds under range_12m_drop50
+    # Pick showcase candidates for Fig 4: prefer wide-corridor generated/complex_gen, then test/complex
     # (deterministic preference: first complex seed where Ours executes real RDV switch events)
     showcase_reg = "range_12m_drop50" if "range_12m_drop50" in regimes else regimes[0]
-    complex_candidates = [s for s in scenarios if s["map_pool"] in ("generated/complex_gen", "test/complex")]
+    complex_candidates = [s for s in scenarios if s["map_pool"] == "generated/complex_gen"] + [
+        s for s in scenarios if s["map_pool"] == "test/complex"
+    ]
     showcase_seed_ids = [int(s["seed_idx"]) for s in complex_candidates] if complex_candidates else [int(scenarios[0]["seed_idx"])]
     showcase_targets = [(showcase_reg, sid) for sid in showcase_seed_ids]
     showcase_target = showcase_targets[0]

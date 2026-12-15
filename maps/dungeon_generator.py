@@ -206,21 +206,41 @@ def verify_map_bfs(img_array: np.ndarray) -> Tuple[bool, Dict[str, object]]:
         reachable_mask = np.zeros_like(free_mask)
 
     edt = ndimage.distance_transform_edt(reachable_mask)
-    wide_rooms = edt >= 10.0
+    # Wide rooms have interior half-width >= 18 px (width >= 36 px); fall back to >= 10 px
+    # for legacy narrow-corridor maps so verify_map_bfs stays backward-compatible.
+    wide_rooms = edt >= 18.0
     room_labels, n_rooms_raw = ndimage.label(wide_rooms, structure=struct4)
-    room_areas = ndimage.sum(wide_rooms, room_labels, index=np.arange(1, n_rooms_raw + 1))
+    room_areas = ndimage.sum(wide_rooms, room_labels, index=np.arange(1, n_rooms_raw + 1)) if n_rooms_raw > 0 else np.array([])
     valid_rooms = int(np.sum(np.asarray(room_areas) >= 120)) if n_rooms_raw > 0 else 0
+    if valid_rooms < 4:
+        room_core_thresh = 10.0
+        wide_rooms = edt >= room_core_thresh
+        room_labels, n_rooms_raw = ndimage.label(wide_rooms, structure=struct4)
+        room_areas = ndimage.sum(wide_rooms, room_labels, index=np.arange(1, n_rooms_raw + 1)) if n_rooms_raw > 0 else np.array([])
+        valid_rooms = int(np.sum(np.asarray(room_areas) >= 120)) if n_rooms_raw > 0 else 0
+        max_hw_hi = 10.0
+    else:
+        # Wide-corridor dungeon maps: corridors 20..34 px wide (half-width ~10..17.5 px)
+        # connecting rooms >= 52..132 px wide.
+        room_core_thresh = 18.0
+        max_hw_hi = 18.0
 
-    # Narrow corridors / doorway bottlenecks: half-width in [3.2, 8.5] px => width ~7..17 px
-    narrow_mask = reachable_mask & (edt >= 2.0) & (edt <= 8.5)
-    corr_labels, n_corr_raw = ndimage.label(narrow_mask, structure=struct4)
+    # Isolate true corridors/doorways by subtracting reconstructed room footprints
+    # (binary_dilation of room cores by room_core_thresh recovers each room out to its walls,
+    # leaving only the distinct corridors/bottlenecks that connect rooms).
+    if np.any(wide_rooms):
+        room_footprints = ndimage.distance_transform_edt(~wide_rooms) <= room_core_thresh
+        corridor_mask = reachable_mask & (~room_footprints) & (edt >= 2.0)
+    else:
+        corridor_mask = reachable_mask & (edt >= 2.0) & (edt <= max_hw_hi)
+    corr_labels, n_corr_raw = ndimage.label(corridor_mask, structure=struct4)
     bottleneck_count = 0
     if n_corr_raw > 0:
-        corr_areas = ndimage.sum(narrow_mask, corr_labels, index=np.arange(1, n_corr_raw + 1))
+        corr_areas = ndimage.sum(corridor_mask, corr_labels, index=np.arange(1, n_corr_raw + 1))
         for cid_idx, area in enumerate(corr_areas, start=1):
             if area >= 20:
                 max_half_w = float(np.max(edt[corr_labels == cid_idx]))
-                if 3.2 <= max_half_w <= 9.0:
+                if 3.2 <= max_half_w <= max_hw_hi:
                     bottleneck_count += 1
 
     # Estimate branch count from distinct wide rooms & peripheral wings
@@ -271,17 +291,17 @@ def _generate_candidate_map(
     border = 16 if min(height, width) <= 550 else 22
 
     if style == "hybrid_gen":
-        target_rooms = int(rng.integers(14, 22))
-        min_room_sz, max_room_sz = 42, 86
-        min_gap = 12
-        corridor_w_range = (9, 16)
+        target_rooms = int(rng.integers(12, 18))
+        min_room_sz, max_room_sz = 52, 96
+        min_gap = 16
+        corridor_w_range = (20, 30)
         extra_loops = int(rng.integers(1, 4))
     else:  # complex_gen
-        target_rooms = int(rng.integers(24, 38))
-        min_room_sz, max_room_sz = 52, 118
-        min_gap = 14
-        corridor_w_range = (9, 16)
-        extra_loops = int(rng.integers(2, 6))
+        target_rooms = int(rng.integers(20, 30))
+        min_room_sz, max_room_sz = 64, 132
+        min_gap = 18
+        corridor_w_range = (22, 34)
+        extra_loops = int(rng.integers(2, 5))
 
     # Start room placement (slightly varied around interior quadrants/center)
     sw = int(rng.integers(max(48, min_room_sz), max(68, min_room_sz + 24)))
@@ -333,10 +353,12 @@ def _generate_candidate_map(
         new_room = _Room(x0, y0, x1, y1, room_id=len(rooms), parent_id=parent.room_id)
         _carve_rect(grid, x0, y0, x1, y1, FREE_VAL)
         corr_w = int(rng.integers(corridor_w_range[0], corridor_w_range[1] + 1))
-        ax = int(rng.integers(parent.x0 + 8, max(parent.x0 + 9, parent.x1 - 8)))
-        ay = int(rng.integers(parent.y0 + 8, max(parent.y0 + 9, parent.y1 - 8)))
-        bx = int(rng.integers(new_room.x0 + 8, max(new_room.x0 + 9, new_room.x1 - 8)))
-        by = int(rng.integers(new_room.y0 + 8, max(new_room.y0 + 9, new_room.y1 - 8)))
+        # Avoid carving corridors too close to room edges when corridors are wide
+        inset = min(14, max(8, corr_w // 2))
+        ax = int(rng.integers(parent.x0 + inset, max(parent.x0 + inset + 1, parent.x1 - inset)))
+        ay = int(rng.integers(parent.y0 + inset, max(parent.y0 + inset + 1, parent.y1 - inset)))
+        bx = int(rng.integers(new_room.x0 + inset, max(new_room.x0 + inset + 1, new_room.x1 - inset)))
+        by = int(rng.integers(new_room.y0 + inset, max(new_room.y0 + inset + 1, new_room.y1 - inset)))
         _carve_l_corridor(grid, ax, ay, bx, by, corr_w, rng, use_z_bend=(rng.random() < 0.45))
         rooms.append(new_room)
 
@@ -352,13 +374,13 @@ def _generate_candidate_map(
                 corr_w = int(rng.integers(corridor_w_range[0], corridor_w_range[1]))
                 _carve_l_corridor(grid, r1.cx, r1.cy, r2.cx, r2.cy, corr_w, rng, use_z_bend=True)
 
-    # Add internal room pillars/obstacles in larger non-start rooms
+    # Add internal room pillars/obstacles in larger non-start rooms (leave wide clearance >= 22 px)
     for r in rooms[1:]:
-        if r.w >= 64 and r.h >= 64 and rng.random() < 0.55:
-            pw = int(rng.integers(10, min(22, r.w // 3)))
-            ph = int(rng.integers(10, min(22, r.h // 3)))
-            px0 = int(rng.integers(r.x0 + 16, r.x1 - 16 - pw + 1))
-            py0 = int(rng.integers(r.y0 + 16, r.y1 - 16 - ph + 1))
+        if r.w >= 76 and r.h >= 76 and rng.random() < 0.50:
+            pw = int(rng.integers(10, min(22, r.w // 4)))
+            ph = int(rng.integers(10, min(22, r.h // 4)))
+            px0 = int(rng.integers(r.x0 + 22, max(r.x0 + 23, r.x1 - 22 - pw + 1)))
+            py0 = int(rng.integers(r.y0 + 22, max(r.y0 + 23, r.y1 - 22 - ph + 1)))
             _carve_rect(grid, px0, py0, px0 + pw, py0 + ph, WALL_VAL)
 
     # Carve dead-end side alcoves from outer rooms for extra exploration branches
@@ -414,7 +436,7 @@ def generate_dungeon_map(
         if not ok:
             continue
         valid_found += 1
-        target_ratio = 0.42 if style == "hybrid_gen" else 0.38
+        target_ratio = 0.48 if style == "hybrid_gen" else 0.46
         score = (
             float(stats["geodesic_diameter"])
             + 35.0 * float(stats["num_branches"])

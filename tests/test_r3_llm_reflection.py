@@ -92,8 +92,11 @@ def _make_synthetic_community_graph(n_comm: int) -> CommunityGraph:
 # 1. Live vLLM Endpoint & LLMSlowPlanner Contract
 # ---------------------------------------------------------------------------
 
+VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+
+
 def test_vllm_endpoint_healthy():
-    with urllib.request.urlopen("http://127.0.0.1:8000/v1/models", timeout=5.0) as resp:
+    with urllib.request.urlopen(f"{VLLM_BASE_URL}/models", timeout=5.0) as resp:
         assert resp.status == 200
         payload = json.loads(resp.read().decode("utf-8"))
     model_ids = [item.get("id") for item in payload.get("data", [])]
@@ -102,9 +105,9 @@ def test_vllm_endpoint_healthy():
 
 def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
     planner = LLMSlowPlanner(
-        base_url="http://127.0.0.1:8000/v1",
+        base_url=VLLM_BASE_URL,
         model_name="Qwen/Qwen2.5-7B-Instruct",
-        timeout_sec=15.0,
+        timeout_sec=30.0,
         use_guided_json=True,
     )
     try:
@@ -188,7 +191,7 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
 
 
 def test_llm_slow_planner_non_blocking_async_execution():
-    planner = LLMSlowPlanner(timeout_sec=15.0, use_guided_json=True)
+    planner = LLMSlowPlanner(base_url=VLLM_BASE_URL, timeout_sec=30.0, use_guided_json=True)
     cg = _make_synthetic_community_graph(12)
     self_state = {
         "robot_id": 0,
@@ -208,7 +211,7 @@ def test_llm_slow_planner_non_blocking_async_execution():
 
         fast_ticks = 0
         res = None
-        deadline = time.perf_counter() + 15.0
+        deadline = time.perf_counter() + 30.0
         while time.perf_counter() < deadline:
             res = planner.poll_completed_plan(robot_id=0)
             if res is not None:
@@ -391,9 +394,9 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
     net.eval()
 
     llm = LLMSlowPlanner(
-        base_url="http://127.0.0.1:8000/v1",
+        base_url=VLLM_BASE_URL,
         model_name="Qwen/Qwen2.5-7B-Instruct",
-        timeout_sec=15.0,
+        timeout_sec=30.0,
         use_guided_json=True,
     )
     rm_ad = ReflectionManagerEnvAdapter(enable_event_a=True, enable_event_b=True)
