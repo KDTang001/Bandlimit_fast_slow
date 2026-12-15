@@ -21,10 +21,12 @@ from dataclasses import dataclass, field
 import heapq
 import json
 import math
+import os
 import re
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from urllib.parse import urlparse
 
 import aiohttp
 import numpy as np
@@ -75,21 +77,34 @@ class RobotPlanRuntimeState:
 
 
 _SYSTEM_PROMPT = (
-    "Strategic Slow Planner for one decentralized robot in a bandwidth-limited exploration team. "
-    "Observe only local community graph G_g (<=25 regions), 24-bit teammate packets, and FIFO memories.\n"
-    "Fields: self_state{robot_id,curr_cid,mode,unsynced_gain,delta_m_min,gain_ratio,steps_since_sync,rdv_signal,rdv_hub_hint,step}; "
-    "communities:[cid,dist,frontiers,vis,clm,adj] (dist=geodesic px, vis=0..1, clm=teammates targeting cid); "
-    "teammate_beliefs{rid,mode,cid,gain_lvl,eta,age}; reflection_memories(<=5).\n"
-    "Rules:\n"
-    "1. ToM: Infer predicted_teammate_cleared from teammate_beliefs and reflection_memories (never assume 'unclr' cids are done).\n"
-    "2. EXPLORE: Pick 2..3 cids (1 if only 1 exists) starting from top free_frontier_cids (unclaimed reachable frontiers "
-    "with low dist, high frontiers, and separated from teammates' branches), chaining nearby adj regions to cut travel and overlap.\n"
-    "3. RENDEZVOUS: Follow rdv_signal: 'IMMEDIATE_RDV'->mode='RENDEZVOUS', rendezvous_hub=rdv_hub_hint; "
-    "'SWITCH_ON_COMM'->mode='EXPLORE', switch_to_rdv_after_first_comm=true, rendezvous_hub=rdv_hub_hint; "
-    "'EXPLORE_ONLY'->mode='EXPLORE', switch_to_rdv_after_first_comm=false, rendezvous_hub=null.\n"
-    "4. All cids in target_sequence (1..3) and rendezvous_hub MUST exist in communities. "
-    "Keep reason_summary ultra-brief (<=35 chars). Output SlowPlanSchema JSON only."
+    "Decentralized Strategic Slow Planner for one bandwidth-limited robot using local G_g (<=25 regions), 24-bit packets, and FIFO memories.\n"
+    "communities:[cid,dist,frontiers,vis,clm,adj]; teammate_beliefs{rid,mode,cid,gain_lvl,eta,age}.\n"
+    "1. ToM: infer predicted_teammate_cleared from teammate_beliefs & reflection_memories (never mark 'unclr' cids done).\n"
+    "2. EXPLORE: chain 2..3 cids (1 if only 1) from top free_frontier_cids (unclaimed, low dist, high frontiers, away from teammate branches).\n"
+    "3. RDV: follow rdv_signal ('IMMEDIATE_RDV'->mode='RENDEZVOUS',hub=rdv_hub_hint; 'SWITCH_ON_COMM'->mode='EXPLORE',switch_to_rdv_after_first_comm=true,hub=rdv_hub_hint; 'EXPLORE_ONLY'->mode='EXPLORE',switch=false,hub=null).\n"
+    '4. All cids must exist in communities; reason_summary<=35 chars. Output strict JSON only: '
+    '{"predicted_teammate_cleared":[int],"mode":"EXPLORE"|"RENDEZVOUS","target_sequence":[int],"rendezvous_hub":int|null,"switch_to_rdv_after_first_comm":bool,"reason_summary":"str"}.'
 )
+
+
+def _is_local_base_url(base_url: str) -> bool:
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except Exception:
+        return True
+    return host in ("", "localhost", "127.0.0.1", "0.0.0.0", "::1")
+
+
+def _coerce_int_cid(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, float):
+        return int(round(val))
+    s = str(val).strip()
+    m = re.search(r"-?\d+", s)
+    return int(m.group(0)) if m else None
 
 _RECLAIM_RE = re.compile(r"C(\d+)\s+unclr", re.IGNORECASE)
 _CONFIRMED_CLR_RE = re.compile(r"C(\d+)\s+clr\b", re.IGNORECASE)
@@ -479,6 +494,8 @@ class LLMSlowPlanner:
         use_guided_json: bool = True,
         or_tools_time_limit_ms: int = 5,
         config: Optional[Any] = None,
+        api_key: Optional[str] = None,
+        enable_tom_packet: bool = True,
     ) -> None:
         if config is not None:
             base_url = str(getattr(config, "vllm_base_url", base_url))
@@ -494,9 +511,21 @@ class LLMSlowPlanner:
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.allow_rendezvous = bool(allow_rendezvous)
+        self.enable_tom_packet = bool(enable_tom_packet)
         self.token_budget_min = int(token_budget_min)
         self.token_budget_max = int(token_budget_max)
-        self.use_guided_json = bool(use_guided_json)
+        self._is_local = _is_local_base_url(self.base_url)
+        self.use_guided_json = bool(use_guided_json) and self._is_local
+        if api_key is not None:
+            self.api_key = str(api_key).strip()
+        elif not self._is_local:
+            self.api_key = (
+                os.environ.get("LLM_API_KEY")
+                or os.environ.get("DEEPSEEK_API_KEY")
+                or ""
+            ).strip()
+        else:
+            self.api_key = ""
         self.or_tools_time_limit_ms = int(or_tools_time_limit_ms)
 
         self._schema = SlowPlanSchema.model_json_schema()
@@ -652,7 +681,10 @@ class LLMSlowPlanner:
 
         rdv_hub_hint: Optional[int] = None
         if best_mate_cid is not None:
-            if curr_cid is not None and curr_cid in comms:
+            if best_mate_rdv:
+                # Teammate is already in RENDEZVOUS mode broadcasting the agreed hub H in its 24-bit packet
+                rdv_hub_hint = best_mate_cid
+            elif curr_cid is not None and curr_cid in comms:
                 hop_path = _shortest_community_path(curr_cid, best_mate_cid, comms, adj)
                 if len(hop_path) >= 3:
                     mid_idx = len(hop_path) // 2
@@ -677,28 +709,37 @@ class LLMSlowPlanner:
             rdv_signal = "EXPLORE_ONLY"
             rdv_hub_hint = None
         elif (
+            # Bilateral RDV responder: meet a nearby teammate already broadcasting mode=RENDEZVOUS at its hub H
             best_mate_cid is not None
-            and best_mate_age <= 18
-            and (
-                (best_mate_rdv and steps_since_sync >= 16 and gain_ratio >= 1.2 and best_mate_dist <= 190.0)
-                or (
-                    steps_since_sync >= 30
-                    and gain_ratio >= 2.4
-                    and best_mate_dist <= 165.0
-                    and min_unclaimed_fr_dist >= 110.0
-                )
-            )
+            and best_mate_rdv
+            and best_mate_age <= 12
+            and steps_since_sync >= 10
+            and unsynced_val >= 2500
+            and gain_ratio >= 0.75
+            and best_mate_dist <= 250.0
         ):
             rdv_signal = "IMMEDIATE_RDV"
         elif (
-            # Opportunistic low-detour sync: only arm switch_to_rdv_after_first_comm when a fresh
-            # 24-bit packet shows a nearby teammate (<=195 px) and meaningful unsynced gain (>=1.0x),
-            # avoiding costly blind cross-map detours during blackout.
+            best_mate_cid is not None
+            and best_mate_age <= 18
+            and best_mate_gain >= 2
+            and unsynced_val >= 8500
+            and steps_since_sync >= 28
+            and gain_ratio >= 2.2
+            and best_mate_dist <= 190.0
+            and min_unclaimed_fr_dist >= 110.0
+        ):
+            rdv_signal = "IMMEDIATE_RDV"
+        elif (
+            # Large-scale mutual opportunistic sync: require meaningful physical unsynced area
+            # (>=10000 cells, ~2+ rooms rather than 1 sensor disk) on self and gain_lvl>=2 on peer.
             best_mate_cid is not None
             and best_mate_age <= 22
-            and steps_since_sync >= 14
-            and gain_ratio >= 1.0
-            and best_mate_dist <= 195.0
+            and best_mate_gain >= 2
+            and steps_since_sync >= 16
+            and gain_ratio >= 1.2
+            and unsynced_val >= 10000
+            and best_mate_dist <= 210.0
         ):
             rdv_signal = "SWITCH_ON_COMM"
         else:
@@ -731,13 +772,11 @@ class LLMSlowPlanner:
         def _branch_score(cid: int) -> float:
             d_own = _comm_dist(cid)
             base = float(comms[cid]["frontier_count"] + 1.0) / (d_own + 80.0)
-            if cid in reclaim_cids:
-                base *= 1.35
             if cid in lower_id_claims:
                 base *= 0.15
             elif claim_counts.get(cid, 0) > 0:
                 base *= 0.30
-            if mate_branch_anchors and cid != curr_cid:
+            if mate_branch_anchors and cid != curr_cid and d_own >= 90.0:
                 cx, cy = comms[cid]["centroid"]
                 rep_mult = 1.0
                 if cid in mate_1hop_nbrs and len(cand_pool) > 1:
@@ -753,8 +792,8 @@ class LLMSlowPlanner:
             return base
 
         cand_pool.sort(key=_branch_score, reverse=True)
-        # Break initial launch symmetry from shared start room at step 0..2
-        if len(cand_pool) >= 2 and step_val <= 2 and not claim_counts:
+        # Break initial launch symmetry from shared start room only when team ToM coordination is enabled
+        if self.enable_tom_packet and len(cand_pool) >= 2 and step_val <= 2 and not claim_counts:
             shift = rid_int % min(len(cand_pool), 5)
             top_k = cand_pool[: min(len(cand_pool), 5)]
             cand_pool = top_k[shift:] + top_k[:shift] + cand_pool[len(top_k):]
@@ -828,21 +867,22 @@ class LLMSlowPlanner:
         ]
         est = self.estimate_prompt_tokens(messages)
 
-        # Trim gracefully if above upper budget (using a 45-token safety margin)
-        if est > self.token_budget_max - 45 and include_hint:
+        # Trim gracefully if above upper budget (extra safety margin for both Qwen2.5 and DeepSeek tokenizers)
+        upper_trim_margin = 165 if not self._is_local else 75
+        if est > self.token_budget_max - (upper_trim_margin - 20) and include_hint:
             include_hint = False
             user_msg = _render_user(max_comms=max_comms, include_hint=False, adj_cap=3)
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
-        while est > self.token_budget_max - 65 and max_comms > 10:
+        while est > self.token_budget_max - upper_trim_margin and max_comms > 8:
             max_comms -= 1
             user_msg = _render_user(max_comms=max_comms, include_hint=False, adj_cap=2)
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
         # Pad concisely if below lower budget (e.g. step=0 with 1-8 communities & 0 memories)
-        if est < self.token_budget_min + 40:
+        if est < self.token_budget_min + 35:
             pad_clauses = [
                 "Protocol notes: (a) target_sequence length must be 1..3 valid reachable cids from communities;",
                 "(b) if teammate packet age is large or blackout suspected, hedge predicted_teammate_cleared conservatively;",
@@ -853,7 +893,7 @@ class LLMSlowPlanner:
             ]
             extra = ""
             for clause in pad_clauses:
-                if self.estimate_prompt_tokens(messages) >= self.token_budget_min + 60:
+                if self.estimate_prompt_tokens(messages) >= self.token_budget_min + 45:
                     break
                 extra = f"{extra} {clause}".strip()
                 messages[1]["content"] = f"{user_msg}\n{extra}"
@@ -978,13 +1018,11 @@ class LLMSlowPlanner:
 
             def _score_rep(c: int) -> float:
                 base = (comms[c]["frontier_count"] + 1.0) / (_rep_dist(c) + 80.0)
-                if c in reclaim_cids:
-                    base *= 1.35
                 if c in lower_id_fresh_claims:
                     base *= 0.15
                 elif c in teammate_targets:
                     base *= 0.35
-                if mate_anchors_rep and c != curr_cid:
+                if mate_anchors_rep and c != curr_cid and _rep_dist(c) >= 90.0:
                     cx, cy = comms[c]["centroid"]
                     rep_mult = 0.72 if c in mate_1hop_rep else 1.0
                     for wx, wy, fw, m_rid in mate_anchors_rep:
@@ -1265,71 +1303,111 @@ class LLMSlowPlanner:
         if self.use_guided_json:
             payload["guided_json"] = self._guided_schema
         else:
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "SlowPlanSchema",
-                    "strict": True,
-                    "schema": self._guided_schema,
-                },
-            }
+            # OpenAI / DeepSeek compatible strict JSON object output mode
+            payload["response_format"] = {"type": "json_object"}
+
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
         session = await self._loop_thread._get_session()
         timeout = aiohttp.ClientTimeout(total=self.timeout_sec)
-        try:
-            async with session.post(url, json=payload, timeout=timeout) as resp:
-                resp.raise_for_status()
-                data = await resp.json()
-            latency = time.perf_counter() - t0
-            content = data["choices"][0]["message"]["content"]
-            usage = data.get("usage", {})
-            prompt_tokens = int(usage.get("prompt_tokens", self.estimate_prompt_tokens(messages)))
-            completion_tokens = int(usage.get("completion_tokens", 0))
-            parsed_dict = json.loads(content)
-            if isinstance(parsed_dict, dict):
-                if not isinstance(parsed_dict.get("reason_summary"), str) or not parsed_dict["reason_summary"].strip():
-                    parsed_dict["reason_summary"] = "Planned by LLM."
-                else:
-                    parsed_dict["reason_summary"] = parsed_dict["reason_summary"][:160]
-                if parsed_dict.get("predicted_teammate_cleared") is None:
-                    parsed_dict["predicted_teammate_cleared"] = []
-                t_seq = parsed_dict.get("target_sequence")
-                if not isinstance(t_seq, list) or len(t_seq) == 0:
-                    rdv_h = parsed_dict.get("rendezvous_hub")
-                    fallback_cid = (
-                        int(rdv_h)
-                        if isinstance(rdv_h, int)
-                        else int(self_state.get("curr_cid") or 0)
+        max_attempts = 5 if not self._is_local else 1
+        last_exc: Optional[Exception] = None
+        for attempt in range(max_attempts):
+            try:
+                async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+                    if resp.status in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+                        await asyncio.sleep(min(5.0, 0.8 * (2 ** attempt)))
+                        continue
+                    resp.raise_for_status()
+                    data = await resp.json()
+                latency = time.perf_counter() - t0
+                content = str(data["choices"][0]["message"]["content"]).strip()
+                if content.startswith("```"):
+                    content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
+                    content = re.sub(r"\s*```$", "", content).strip()
+                usage = data.get("usage", {})
+                prompt_tokens = int(usage.get("prompt_tokens", self.estimate_prompt_tokens(messages)))
+                completion_tokens = int(usage.get("completion_tokens", 0))
+                parsed_dict = json.loads(content)
+                if isinstance(parsed_dict, dict):
+                    if not isinstance(parsed_dict.get("reason_summary"), str) or not parsed_dict["reason_summary"].strip():
+                        parsed_dict["reason_summary"] = "Planned by LLM."
+                    else:
+                        parsed_dict["reason_summary"] = parsed_dict["reason_summary"][:160]
+                    raw_pred = parsed_dict.get("predicted_teammate_cleared")
+                    if isinstance(raw_pred, dict):
+                        flat_pred: List[int] = []
+                        for vals in raw_pred.values():
+                            if isinstance(vals, (list, tuple)):
+                                for v in vals:
+                                    ci = _coerce_int_cid(v)
+                                    if ci is not None:
+                                        flat_pred.append(ci)
+                            else:
+                                ci = _coerce_int_cid(vals)
+                                if ci is not None:
+                                    flat_pred.append(ci)
+                        parsed_dict["predicted_teammate_cleared"] = flat_pred
+                    elif isinstance(raw_pred, (list, tuple)):
+                        parsed_dict["predicted_teammate_cleared"] = [
+                            ci for ci in (_coerce_int_cid(v) for v in raw_pred) if ci is not None
+                        ]
+                    else:
+                        parsed_dict["predicted_teammate_cleared"] = []
+
+                    parsed_dict["rendezvous_hub"] = _coerce_int_cid(parsed_dict.get("rendezvous_hub"))
+                    mode_str = str(parsed_dict.get("mode", "EXPLORE")).strip().upper()
+                    parsed_dict["mode"] = "RENDEZVOUS" if mode_str == "RENDEZVOUS" else "EXPLORE"
+                    parsed_dict["switch_to_rdv_after_first_comm"] = bool(
+                        parsed_dict.get("switch_to_rdv_after_first_comm", False)
                     )
-                    parsed_dict["target_sequence"] = [fallback_cid]
-                elif len(t_seq) > 3:
-                    parsed_dict["target_sequence"] = t_seq[:3]
-            raw_plan = SlowPlanSchema.model_validate(parsed_dict)
-            return {
-                "raw_plan": raw_plan,
-                "latency": latency,
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "used_fallback": False,
-                "error_message": "",
-                "raw_response_text": content,
-            }
-        except Exception as exc:
-            latency = time.perf_counter() - t0
-            fb_plan = self._fallback_heuristic_plan(
-                self_state=self_state,
-                community_graph=community_graph,
-                teammate_beliefs=teammate_beliefs,
-            )
-            return {
-                "raw_plan": fb_plan,
-                "latency": latency,
-                "prompt_tokens": self.estimate_prompt_tokens(messages),
-                "completion_tokens": 0,
-                "used_fallback": True,
-                "error_message": repr(exc),
-                "raw_response_text": "",
-            }
+
+                    t_seq_raw = parsed_dict.get("target_sequence")
+                    t_seq: List[int] = []
+                    if isinstance(t_seq_raw, (list, tuple)):
+                        t_seq = [ci for ci in (_coerce_int_cid(v) for v in t_seq_raw) if ci is not None]
+                    if not t_seq:
+                        rdv_h = parsed_dict.get("rendezvous_hub")
+                        fallback_cid = (
+                            int(rdv_h)
+                            if isinstance(rdv_h, int)
+                            else int(self_state.get("curr_cid") or 0)
+                        )
+                        parsed_dict["target_sequence"] = [fallback_cid]
+                    else:
+                        parsed_dict["target_sequence"] = t_seq[:3]
+                raw_plan = SlowPlanSchema.model_validate(parsed_dict)
+                return {
+                    "raw_plan": raw_plan,
+                    "latency": latency,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "used_fallback": False,
+                    "error_message": "",
+                    "raw_response_text": content,
+                }
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    await asyncio.sleep(min(5.0, 0.8 * (2 ** attempt)))
+                    continue
+        latency = time.perf_counter() - t0
+        fb_plan = self._fallback_heuristic_plan(
+            self_state=self_state,
+            community_graph=community_graph,
+            teammate_beliefs=teammate_beliefs,
+        )
+        return {
+            "raw_plan": fb_plan,
+            "latency": latency,
+            "prompt_tokens": self.estimate_prompt_tokens(messages),
+            "completion_tokens": 0,
+            "used_fallback": True,
+            "error_message": repr(last_exc),
+            "raw_response_text": "",
+        }
 
     def submit_plan_request(
         self,

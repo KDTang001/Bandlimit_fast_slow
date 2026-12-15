@@ -501,18 +501,28 @@ class FastSlowEnv:
             cg.nodes.keys(),
             key=lambda c: math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]),
         )
+        lower_id_cids = {
+            int(tb["matched_cid"])
+            for tid, tb in self.teammate_intent_beliefs[robot_id].items()
+            if self.enable_tom_packet
+            and int(tid) < robot_id
+            and tb.get("matched_cid") is not None
+            and (self.step_count - int(tb.get("last_comm_step", -999))) <= 20
+        }
         teammate_cids = {
             int(tb["matched_cid"])
             for tb in self.teammate_intent_beliefs[robot_id].values()
-            if tb.get("matched_cid") is not None
+            if self.enable_tom_packet
+            and tb.get("matched_cid") is not None
+            and (self.step_count - int(tb.get("last_comm_step", -999))) <= 20
         }
         fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
         if fr_cids:
             best_cid = max(
                 fr_cids,
-                key=lambda c: (0.5 if c in teammate_cids else 1.0)
+                key=lambda c: (0.15 if c in lower_id_cids else (0.35 if c in teammate_cids else 1.0))
                 * (float(cg.nodes[c].frontier_count) + 1.0)
-                / (math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]) + 50.0),
+                / (math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]) + 80.0),
             )
         else:
             best_cid = curr_cid
@@ -1312,71 +1322,69 @@ class FastSlowEnv:
                     else self._check_event_a_trigger(i, cg, pos_xy, in_flight=in_flight_i)
                 )
 
-                # Packet-driven target deconfliction (strictly decentralized via 24-bit packets):
-                # After initial start-room dispersion (step >= 12), if a lower-ID teammate's fresh
-                # intent packet claims our exact non-current target community and an unclaimed
-                # frontier exists in G_{g,i}, trigger adaptive replanning.
-                conflict_replan = False
-                cur_p = self.current_plans[i]
-                if (
-                    not periodic_only
-                    and not in_flight_i
-                    and self.enable_tom_packet
-                    and self.step_count >= 12
-                    and cur_p is not None
-                    and cur_p.mode == "EXPLORE"
-                    and cur_p.target_sequence
-                    and (self.step_count - self.last_conflict_replan_step[i]) >= 18
-                    and getattr(cg, "nodes", None)
-                ):
-                    my_t0 = int(cur_p.target_sequence[0])
-                    curr_cid_i = min(
-                        cg.nodes.keys(),
-                        key=lambda c: math.hypot(
-                            float(cg.nodes[c].centroid[0]) - pos_xy[0],
-                            float(cg.nodes[c].centroid[1]) - pos_xy[1],
-                        ),
-                    )
-                    lower_id_conflict = (my_t0 != int(curr_cid_i)) and any(
-                        int(tid) < i
-                        and tb.get("matched_cid") is not None
-                        and int(tb["matched_cid"]) == my_t0
-                        and (self.step_count - int(tb.get("last_comm_step", -999))) <= 15
-                        for tid, tb in self.teammate_intent_beliefs[i].items()
-                    )
-                    if lower_id_conflict:
-                        claimed_set = {
-                            int(tb["matched_cid"])
-                            for tid, tb in self.teammate_intent_beliefs[i].items()
-                            if tb.get("matched_cid") is not None
-                            and (self.step_count - int(tb.get("last_comm_step", -999))) <= 15
-                        }
-                        has_unclaimed_alt = any(
-                            cid != my_t0 and cid not in claimed_set and cn.frontier_count > 0
-                            for cid, cn in cg.nodes.items()
+                # Decentralized asynchronous phase staggering for initial multi-community LLM plan:
+                # avoids wasting 5 lockstep LLM calls on a 1-community step-0 room and eliminates
+                # simultaneous step-6 blind races so each robot observes prior robots' 24-bit packets.
+                init_phase = 5 + 2 * i
+                has_submitted_llm = self.last_replan_step[i] >= 0
+
+                # Deterministic decentralized bootstrap plan before first async LLM plan arrives
+                need_bootstrap = (
+                    self.current_plans[i] is None
+                    or (
+                        not has_submitted_llm
+                        and not self._planner_is_in_flight(i)
+                        and (
+                            target_cleared
+                            or (
+                                self.step_count == 5
+                                and getattr(cg, "nodes", None)
+                                and len(cg.nodes) >= 2
+                            )
                         )
-                        if has_unclaimed_alt:
-                            conflict_replan = True
-                            self.last_conflict_replan_step[i] = int(self.step_count)
+                    )
+                )
+                if need_bootstrap:
+                    b_plan = self._build_bootstrap_plan(i, cg, pos_xy)
+                    self.adopt_plan(i, b_plan, step=self.step_count)
 
                 if periodic_only:
-                    periodic_due = (
-                        self.current_plans[i] is None
-                        or (self.step_count - self.last_replan_step[i]) >= int(self.fs_config.llm.plan_interval_max)
-                    )
-                    should_submit = (self.step_count == 0 or periodic_due)
+                    if not has_submitted_llm:
+                        should_submit = self.step_count >= init_phase
+                    else:
+                        periodic_due = (
+                            self.current_plans[i] is None
+                            or (self.step_count - self.last_replan_step[i]) >= int(self.fs_config.llm.plan_interval_max)
+                        )
+                        should_submit = periodic_due
                 else:
-                    periodic_due = (
-                        self.current_plans[i] is None
-                        or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 3)
-                    )
-                    should_submit = (
-                        self.step_count == 0
-                        or event_a_trigger
-                        or conflict_replan
-                        or periodic_due
-                        or target_cleared
-                    )
+                    if not has_submitted_llm:
+                        should_submit = self.step_count >= init_phase
+                    else:
+                        min_gap_ok = (self.step_count - self.last_replan_step[i]) >= 14
+                        plan_exhausted = (
+                            self.current_plans[i] is None
+                            or not self.current_plans[i].target_sequence
+                            or (
+                                self.current_plans[i].mode == "EXPLORE"
+                                and all(
+                                    (int(c) not in getattr(cg, "nodes", {}))
+                                    or int(cg.nodes[int(c)].frontier_count) == 0
+                                    for c in self.current_plans[i].target_sequence
+                                )
+                            )
+                        )
+                        periodic_due = (
+                            self.current_plans[i] is None
+                            or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 2)
+                        )
+                        # Only interrupt an active multi-stop tour on genuine stall (after >=14 steps)
+                        # or complete tour exhaustion — prevents false mid-corridor aborts.
+                        should_submit = (
+                            periodic_due
+                            or (plan_exhausted and (self.step_count - self.last_replan_step[i]) >= 8)
+                            or (min_gap_ok and (event_a_trigger or target_cleared))
+                        )
                 if should_submit and not self._planner_is_in_flight(i):
                     memories = self._get_reflection_memories(i)
                     self._submit_async_plan_request(
@@ -1386,11 +1394,6 @@ class FastSlowEnv:
                         memories=memories,
                         force=False,
                     )
-
-                # Deterministic decentralized bootstrap plan while initial LLM request is in flight at step 0
-                if self.current_plans[i] is None:
-                    b_plan = self._build_bootstrap_plan(i, cg, pos_xy)
-                    self.adopt_plan(i, b_plan, step=self.step_count)
             else:
                 try:
                     new_plan = self.slow_planner.update(
@@ -1712,11 +1715,54 @@ class FastSlowEnv:
                         or int(cur_p_b.target_sequence[0]) not in cg_post.nodes
                         or int(cg_post.nodes[int(cur_p_b.target_sequence[0])].frontier_count) == 0
                     )
+                    # Immediate 0-step local pruning on reconnect: if high-BW merge invalidated
+                    # robot i's EXPLORE target, immediately drop cleared stops and pivot to the
+                    # nearest unclaimed frontier locally while async Event-B LLM replans in parallel.
+                    if (
+                        cur_p_b is not None
+                        and cur_p_b.mode == "EXPLORE"
+                        and target_invalidated
+                        and getattr(cg_post, "nodes", None)
+                    ):
+                        pos_xy_b = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
+                        valid_rem = [
+                            int(c) for c in cur_p_b.target_sequence
+                            if int(c) in cg_post.nodes and int(cg_post.nodes[int(c)].frontier_count) > 0
+                        ]
+                        if valid_rem:
+                            c_now_b = min(
+                                cg_post.nodes.keys(),
+                                key=lambda c: math.hypot(
+                                    float(cg_post.nodes[c].centroid[0]) - pos_xy_b[0],
+                                    float(cg_post.nodes[c].centroid[1]) - pos_xy_b[1],
+                                ),
+                            )
+                            comm_db = {
+                                cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+                                for cid, cn in cg_post.nodes.items()
+                            }
+                            new_mp_b: List[Tuple[float, float]] = []
+                            prev_cb = c_now_b
+                            for dst_cb in valid_rem:
+                                for hcb in _astar_community_path(prev_cb, dst_cb, comm_db, cg_post.adj):
+                                    ptb = comm_db[hcb]["centroid"]
+                                    if not new_mp_b or math.hypot(ptb[0] - new_mp_b[-1][0], ptb[1] - new_mp_b[-1][1]) > 1e-3:
+                                        new_mp_b.append(ptb)
+                                prev_cb = dst_cb
+                            cur_p_b.target_sequence = valid_rem
+                            if new_mp_b:
+                                cur_p_b.macro_path = new_mp_b
+                        else:
+                            fb_seq, fb_mp = self._pick_explore_fallback(i, cg_post, pos_xy_b)
+                            if fb_seq:
+                                cur_p_b.target_sequence = fb_seq
+                                cur_p_b.macro_path = fb_mp
                     if (
                         force_replan
                         and hasattr(self.slow_planner, "submit_plan_request")
-                        and (target_invalidated or delta_sum >= 12000)
+                        and (target_invalidated or delta_sum >= 16000)
                         and (self.step_count - self.last_event_b_force_step[i]) >= 22
+                        and (self.step_count - self.last_replan_step[i]) >= 10
                     ):
                         self.last_event_b_force_step[i] = int(self.step_count)
                         memories = self._get_reflection_memories(i)
@@ -1726,7 +1772,7 @@ class FastSlowEnv:
                             cg=cg_post,
                             pos_xy=pos_xy,
                             memories=memories,
-                            force=True,
+                            force=False,
                         )
 
             # Exit RENDEZVOUS -> EXPLORE if high-BW sync completed or max 15 RDV steps reached

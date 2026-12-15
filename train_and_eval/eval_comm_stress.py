@@ -152,38 +152,49 @@ def _list_sorted_maps(rel_dir: str) -> List[str]:
 
 
 def build_eval_scenarios(n_seeds: int = 6, base_seed: int = 4200) -> List[Dict[str, Any]]:
-    """Build deterministic multi-seed wide-corridor evaluation scenarios across test/hybrid, hybrid_gen, and complex_gen."""
+    """Build deterministic multi-seed wide-corridor evaluation scenarios emphasizing large multi-branch dungeons.
+
+    Default 6-seed suite:
+      - 4 large 800x800 wide-corridor generated/complex_gen dungeons (5 robots, 22-34 px corridors)
+      - 1 widest native 500x500 test/hybrid map (343.png, 4 robots)
+      - 1 wide 500x500 generated/hybrid_gen map (003.png, 4 robots, 20-30 px corridors)
+    """
     hybrid_maps_raw = _list_sorted_maps(os.path.join("DungeonMaps", "test", "hybrid"))
     hybrid_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "hybrid_gen"))
     complex_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "complex_gen"))
 
-    # Prioritize widest-corridor native hybrid maps (p25=12.0..12.6 px, med=25.5..26.0 px) first
     preferred_hybrid = ("343.png", "318.png", "340.png", "339.png", "338.png")
     by_name = {os.path.basename(p): p for p in hybrid_maps_raw}
     hybrid_maps: List[str] = [by_name[n] for n in preferred_hybrid if n in by_name]
     seen_h = set(hybrid_maps)
     hybrid_maps.extend(p for p in hybrid_maps_raw if p not in seen_h)
 
-    pools: List[Tuple[str, List[str], int, int, bool]] = []
-    if hybrid_maps:
-        pools.append(("test/hybrid", hybrid_maps, 4, 196, True))
-    if hybrid_gen_maps:
-        pools.append(("generated/hybrid_gen", hybrid_gen_maps, 4, 196, False))
+    # Weighted pool schedule: 2/3 large 800x800 complex_gen, 1/6 test/hybrid, 1/6 hybrid_gen
+    pool_specs: List[Tuple[str, List[str], int, int, bool]] = []
     if complex_gen_maps:
-        pools.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
-    if not pools:
+        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
+    if hybrid_maps:
+        pool_specs.append(("test/hybrid", hybrid_maps, 4, 196, True))
+    if complex_gen_maps:
+        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
+    if hybrid_gen_maps:
+        pool_specs.append(("generated/hybrid_gen", hybrid_gen_maps, 4, 196, False))
+    if complex_gen_maps:
+        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
+        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
+    if not pool_specs:
         raise FileNotFoundError("No evaluation maps found under DungeonMaps/test or DungeonMaps/generated.")
 
-    pool_counters = {name: 0 for name, _, _, _, _ in pools}
+    pool_counters: Dict[str, int] = {}
     scenarios: List[Dict[str, Any]] = []
     for seed_idx in range(n_seeds):
-        pool_name, paths, n_agent, max_steps, use_head_order = pools[seed_idx % len(pools)]
-        k = pool_counters[pool_name]
-        pool_counters[pool_name] += 1
+        pool_name, paths, n_agent, max_steps, use_head_order = pool_specs[seed_idx % len(pool_specs)]
+        k = pool_counters.get(pool_name, 0)
+        pool_counters[pool_name] = k + 1
         if use_head_order:
             map_pos = k % len(paths)
         else:
-            stride = max(1, len(paths) // max(1, (n_seeds // len(pools)) + 2))
+            stride = max(1, len(paths) // max(4, n_seeds))
             map_pos = (k * stride + 3) % len(paths)
         m_path = paths[map_pos]
         scenarios.append(
@@ -1135,6 +1146,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     ir2_ckpt = worker_cfg["ir2_checkpoint"]
     vllm_url = worker_cfg["vllm_url"]
     vllm_model = worker_cfg["vllm_model"]
+    api_key = worker_cfg.get("api_key") or ""
+    use_guided_json = bool(worker_cfg.get("use_guided_json", True))
     greedy = bool(worker_cfg["greedy"])
     showcase_targets = worker_cfg.get("showcase_targets")  # set of (regime, seed_idx)
     if showcase_targets is None and worker_cfg.get("showcase_target") is not None:
@@ -1160,7 +1173,9 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             temperature=0.0,
             max_tokens=136,
             allow_rendezvous=allow_rdv,
-            use_guided_json=True,
+            use_guided_json=use_guided_json,
+            api_key=api_key or None,
+            enable_tom_packet=(config_name != "w/o ToM & Packet"),
         )
         llm_adapter = LLMSlowPlannerEnvAdapter(
             planner=llm_planner,
@@ -1234,8 +1249,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     enable_narrowband=(config_name != "w/o ToM & Packet"),
                     enable_ddcl=(config_name != "w/o ToM & Packet"),
                 )
-                # Table 5.1 Ablation C: fixed periodic replanning (every 11 steps) vs adaptive Event A/B (22-step heartbeat)
-                fs_cfg.llm.plan_interval_max = 11 if config_name == "w/o Reconnect-Refl" else 22
+                # Table 5.1 Ablation C: fixed periodic replanning (every 12 steps) vs adaptive Event A/B (18-step heartbeat)
+                fs_cfg.llm.plan_interval_max = 12 if config_name == "w/o Reconnect-Refl" else 18
                 assert llm_adapter is not None and refl_adapter is not None
                 llm_adapter.reset()
                 refl_adapter.reset()
@@ -1459,15 +1474,20 @@ def aggregate_summary(
     return summary_rows, summary_json
 
 
-def _check_vllm_health(vllm_url: str, fallback_model: str) -> str:
+def _check_vllm_health(vllm_url: str, fallback_model: str, api_key: str = "") -> str:
     url = vllm_url.rstrip("/") + "/models"
-    req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=5.0) as resp:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"vLLM healthcheck failed with HTTP {resp.status}")
+            raise RuntimeError(f"LLM endpoint healthcheck failed with HTTP {resp.status}")
         payload = json.loads(resp.read().decode("utf-8"))
     models = payload.get("data", [])
     if not models:
+        return fallback_model
+    model_ids = [str(m.get("id", "")) for m in models]
+    # Keep explicitly requested model alias (e.g. deepseek-chat) on external APIs
+    if fallback_model in model_ids or api_key:
         return fallback_model
     return str(models[0].get("id", fallback_model))
 
@@ -1499,13 +1519,18 @@ def run_benchmark(args: argparse.Namespace) -> None:
     if not os.path.isfile(args.ir2_checkpoint):
         raise FileNotFoundError(f"IR2 checkpoint not found: {args.ir2_checkpoint}")
 
-    # Check live vLLM server if any LLM config is requested
+    # Check live LLM server / API if any LLM config is requested
     llm_configs = {"w/o ToM & Packet", "w/o Slow-RDV", "w/o Reconnect-Refl", "Ours"}
     needs_llm = any(c in llm_configs for c in configs)
+    api_key = (
+        os.environ.get(args.api_key_env, "")
+        or os.environ.get("LLM_API_KEY", "")
+        or os.environ.get("DEEPSEEK_API_KEY", "")
+    ).strip()
     served_model = args.vllm_model
     if needs_llm and not args.skip_llm_healthcheck:
-        served_model = _check_vllm_health(args.vllm_url, args.vllm_model)
-        print(f"[eval_comm_stress] Live vLLM healthy at {args.vllm_url} (model={served_model})", flush=True)
+        served_model = _check_vllm_health(args.vllm_url, args.vllm_model, api_key=api_key)
+        print(f"[eval_comm_stress] Live LLM endpoint healthy at {args.vllm_url} (model={served_model})", flush=True)
 
     print(
         f"[eval_comm_stress] Running {len(configs)} configs x {len(regimes)} regimes x {len(scenarios)} seeds "
@@ -1567,6 +1592,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 "ir2_checkpoint": args.ir2_checkpoint,
                 "vllm_url": args.vllm_url,
                 "vllm_model": served_model,
+                "api_key": api_key,
+                "use_guided_json": (not args.no_guided_json),
                 "greedy": args.greedy,
                 "showcase_targets": showcase_targets,
             }
@@ -1729,6 +1756,8 @@ def main() -> None:
     parser.add_argument("--regimes", nargs="+", default=list(ALL_REGIMES))
     parser.add_argument("--vllm-url", type=str, default="http://127.0.0.1:8000/v1")
     parser.add_argument("--vllm-model", type=str, default="Qwen/Qwen2.5-7B-Instruct")
+    parser.add_argument("--api-key-env", type=str, default="DEEPSEEK_API_KEY")
+    parser.add_argument("--no-guided-json", action="store_true", help="Use OpenAI/DeepSeek json_object response_format.")
     parser.add_argument(
         "--checkpoint",
         type=str,

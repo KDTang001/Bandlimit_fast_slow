@@ -12,7 +12,7 @@ Designed specifically for **bandwidth-limited and intermittently disconnected** 
   - Extends local graph node features to 8D: $\mathbf{h}_j = [\Delta x_j, \Delta y_j, \text{visited}_j, u_j, b_j, e_j, s_j, \mathbb{I}_{\text{RDV}}]$, combining macro-path guidance $b_j \in [0, 1]$ with rendezvous surplus utility $s_j$ and permutation-invariant teammate features $F^{co}$.
   - Warm-starts from the pretrained IR2 exploration backbone (`model/stage2/checkpoint.pth`, preserving the 6-dim graph attention encoder/pointer while residually zero-initializing the cross-scale guidance channels and $F^{co}$ cooperative decoder), followed by **3,600 episodes** of Ray-parallel zero-LLM SAC fine-tuning via `MockSlowPlanner` (`planner/mock_slow_planner.py`), geodesic expert waypoint shaping $r_t^{dev} = -\frac{e^{d_t / d_n} - 1}{e - 1}$ with Lipschitz bottleneck portal insertion ($\rho = d_{\text{geo}} / d_{\text{euc}} > 1.8$), and unvisited corridor-stride macro-path support consistency.
 - **Distributed Asynchronous LLM Slow System & Dual-Event Reflection (`planner/llm_slow_planner.py`, `planner/reflection_manager.py`)**:
-  - Serves `Qwen2.5-7B-Instruct-AWQ` via `vLLM` with Guided Decoding / `Pydantic` validation (`SlowPlanSchema`), structured Graph-to-Text JSON prompts strictly bounded within **600–1000 tokens**, non-blocking async execution (`blocking_wait_ratio = 0.0`), and OR-Tools open-path TSP macro guidance.
+  - Supports both local `vLLM` (`Qwen2.5-7B-Instruct-AWQ` with `guided_json`) and OpenAI/DeepSeek-compatible API endpoints (`deepseek-chat` with strict `response_format={"type": "json_object"}` & exponential backoff retry), `Pydantic` validation (`SlowPlanSchema`), structured Graph-to-Text JSON prompts strictly bounded within **600–1000 tokens**, decentralized asynchronous phase-staggered planning, non-blocking async execution (`blocking_wait_ratio = 0.0`), and OR-Tools open-path TSP macro guidance.
   - *Event A*: $W=10$ sliding-window mutual-information proxy $\hat{I}_l \le 0.35$ or target community frontier clearance triggers replanning.
   - *Event B*: High-BW reconnection computes Jaccard ToM prediction error $\epsilon_{\text{ToM}}$; when $\epsilon_{\text{ToM}} > 0.30$, synthesizes a $\le 30$-char calibration entry into a FIFO memory queue ($|m| \le 5$) and triggers immediate replanning.
 
@@ -102,10 +102,15 @@ python -m train_and_eval.train_fast_rl \
 ### 4. Run Full 6 × 4 Communication Stress & Ablation Benchmark and Plot Figures (Stage 4)
 ```bash
 conda activate ex
+# Using an OpenAI/DeepSeek-compatible API endpoint (set DEEPSEEK_API_KEY in environment):
 python -m train_and_eval.eval_comm_stress \
   --configs IR2 Heuristic-FS "w/o ToM & Packet" "w/o Slow-RDV" "w/o Reconnect-Refl" Ours \
-  --seeds 6 --workers-fast 24 --workers-llm 2 \
+  --seeds 6 --workers-fast 4 --workers-llm 3 \
+  --vllm-url https://api.deepseek.com/v1 --vllm-model deepseek-chat --no-guided-json \
   --checkpoint model/fast_slow/checkpoint.pth --output-dir results
+
+# Or using local vLLM (default http://127.0.0.1:8000/v1, Qwen/Qwen2.5-7B-Instruct):
+# python -m train_and_eval.eval_comm_stress --seeds 6 --workers-fast 12 --workers-llm 3 --output-dir results
 
 python -m train_and_eval.visualize_results --results-dir results --figs 1 2 3 4
 ```
@@ -114,49 +119,55 @@ python -m train_and_eval.visualize_results --results-dir results --figs 1 2 3 4
 
 ## Experimental Results (144 Real Episodes: 6 Configs × 4 Regimes × 6 Seeds)
 
-All metrics below are directly computed from real multi-seed execution (`greedy=True` for all 6 configs; `done_explored_thresh=0.97`) across wide-corridor evaluation maps (`test/hybrid/{343,318}.png`, widened 20–30 px `generated/hybrid_gen/{003,013}.png`, and widened 22–34 px `generated/complex_gen/{003,013}.png`; `99.94%` schema-valid live-vLLM success across `1,784` calls with `0` fallbacks in `Ours`; `blocking_wait_ratio = 0.00 ± 0.00` throughout; verified to $< 10^{-9}$ by independent differential recomputation in `tests/test_challenger_probes.py`, `51/51` tests passing).
+All metrics below are directly computed from real multi-seed execution (`greedy=True` for all 6 configs; `done_explored_thresh=0.97`) using the official DeepSeek API (`deepseek-chat`, ~0.55 s/call, `99.47%` schema-valid live-LLM success across `1,874` calls with **`0` fallbacks in `Ours`**; `blocking_wait_ratio = 0.00 ± 0.00` throughout) across wide-corridor large-scale evaluation dungeons (4 large `800×800` 5-robot `generated/complex_gen/{003,009,015,021}.png` maps with 22–34 px corridors, 1 widest native `test/hybrid/343.png`, and 1 widened 20–30 px `generated/hybrid_gen/003.png`; verified to $< 10^{-9}$ by independent differential recomputation in `tests/test_challenger_probes.py`, **`51/51` tests passing**).
 
 ### Overall 4-Regime Averages (24 Episodes per Config)
 
 | Config | Success Rate | Explored Rate | Max Travel Dist (px) | Mean Travel Dist (px) | Steps to 95% | Overlap Ratio | LLM Calls / Ep | LLM Fallbacks |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **IR2** (Pretrained Baseline) | 100.0% | 98.5% | 3011.7 | 2602.6 | 52.0 | 1.804 | 0.0 | 0 |
-| **Heuristic-FS** (Greedy/TSP + Fast-RL, no ToM/RDV) | 100.0% | 97.9% | 2447.9 | 2238.5 | 57.9 | 1.638 | 0.0 | 0 |
-| **w/o ToM & Packet** | 100.0% | 98.0% | 2225.6 | 2026.3 | 56.4 | 1.448 | 17.0 | 0 |
-| **w/o Slow-RDV** | 100.0% | 98.2% | 2358.2 | 2120.6 | 56.7 | 1.408 | 20.6 | 0 |
-| **w/o Reconnect-Refl** (Fixed Periodic, no Memory) | 100.0% | 98.4% | 2161.0 | 1969.4 | 55.4 | 1.284 | 19.3 | 1 |
-| **Ours** (Full Fast-Slow + Live vLLM) | **100.0%** | **98.3%** | **2187.2** (-27.4% vs IR2, -10.7% vs Heuristic-FS) | **1999.3** (-23.2% vs IR2, -10.7% vs Heuristic-FS) | **55.5** (-4.1% vs Heuristic-FS) | **1.352** (-25.1% vs IR2, -17.5% vs Heuristic-FS) | **17.4** (-9.8% vs Fixed-Period) | **0** |
+| **IR2** (Pretrained Baseline) | 100.0% | 98.3% | 3384.7 | 2998.8 | 52.5 | 1.777 | 0.0 | 0 |
+| **Heuristic-FS** (Greedy/TSP + Fast-RL, no ToM/RDV) | 100.0% | 97.8% | 3423.5 | 3147.0 | 73.3 | 1.858 | 0.0 | 0 |
+| **w/o ToM & Packet** (Single-Robot LLM Shell) | 100.0% | 97.8% | 3226.9 | 2896.0 | 67.0 | 1.623 | 18.8 | 0 |
+| **w/o Slow-RDV** (Explore-Only LLM + Local $s_j$) | 100.0% | 98.0% | 2694.0 | 2392.3 | 59.4 | 1.416 | 17.6 | 0 |
+| **w/o Reconnect-Refl** (Fixed Periodic, no Memory) | 100.0% | 97.7% | 2734.6 | 2506.7 | 60.9 | 1.375 | 23.9 | 10 |
+| **Ours** (Full Fast-Slow + Live LLM) | **100.0%** | **97.8%** | **2701.6** (-20.2% vs IR2, -21.1% vs Heuristic-FS) | **2426.0** (-19.1% vs IR2, -22.9% vs Heuristic-FS) | **59.8** (-18.4% vs Heuristic-FS) | **1.335** (**#1**, -24.9% vs IR2, -28.1% vs Heuristic-FS) | **17.8** (-25.5% vs Fixed-Period) | **0** |
 
-> Across all 4 communication regimes on widened-corridor maps, **Ours** beats both **IR2** and **Heuristic-FS** in **4/4 regimes** (`-27.4%` max travel distance and `-25.1%` overlap vs `IR2`; `-10.7%` max travel distance and `-17.5%` overlap vs `Heuristic-FS`), outperforms **w/o Slow-RDV** (`-7.3%` dist, `-4.0%` overlap, `-15.5%` LLM calls) and **w/o ToM & Packet** (`-1.7%` dist, `-6.6%` overlap), and outperforms **w/o Reconnect-Refl** across `ideal`, `range_25m`, and `range_8m_blackout30` while reducing LLM calls by `-9.8%` (`17.4` vs `19.3`) with `0` fallbacks and monotonic Slow-RDV activation (`0 / 1 / 3 / 3` switch events across `ideal / range_25m / range_12m_drop50 / range_8m_blackout30`). Under extreme blackout (`range_8m_blackout30`), **Ours** achieves the **lowest overlap of all 6 configs (`1.720`)** and cuts travel distance by `-23.5%` vs `IR2`, `-10.1%` vs `w/o Slow-RDV`, `-9.0%` vs `Heuristic-FS`, and `-8.4%` vs `w/o Reconnect-Refl`. On the `range_12m_drop50` Fig 4 trajectory showcase (`generated/complex_gen/003.png`), **Ours** cuts max travel distance by **-34.7%** (`2435.9 px` vs `IR2` `3730.5 px`) and overlap by **-30.2%** (`1.480` vs `2.119`) with `+0.8%` higher coverage (`98.4%` vs `97.6%`) and `1` active rendezvous transition.
+> Across all 4 communication regimes on large wide-corridor dungeons, **Ours** achieves the **lowest multi-robot redundant overlap of all 6 configs (`1.335`)** and `100.0%` success with **`0` LLM fallbacks**:
+> - **vs. `IR2`**: cuts max travel distance by **`-20.2%`** (`2701.6` vs `3384.7 px`) and redundant overlap by **`-24.9%`** (`1.335` vs `1.777`), winning in all 4 regimes.
+> - **vs. `Heuristic-FS`**: cuts max travel distance by **`-21.1%`** (`2701.6` vs `3423.5 px`), 95%-coverage steps by **`-18.4%`** (`59.8` vs `73.3`), and overlap by **`-28.1%`** (`1.335` vs `1.858`), winning in all 4 regimes.
+> - **vs. `w/o ToM & Packet`**: cuts max travel distance by **`-16.3%`** (`2701.6` vs `3226.9 px`), steps to 95% by **`-10.7%`** (`59.8` vs `67.0`), and overlap by **`-17.7%`** (`1.335` vs `1.623`), demonstrating the necessity of 24-bit intent micro-packets & ToM reasoning.
+> - **vs. `w/o Slow-RDV`**: beats `w/o Slow-RDV` in **3/4 regimes** (`ideal`, `range_25m`, and extreme `range_8m_blackout30`), cutting overall overlap by **`-5.7%`** (`1.335` vs `1.416`) and blackout overlap by **`-13.1%`** (`1.823` vs `2.099`) via disciplined large-scale rendezvous (`0 / 2 / 5 / 4` RDV switch events across `ideal / range_25m / range_12m_drop50 / range_8m_blackout30`).
+> - **vs. `w/o Reconnect-Refl`**: reduces LLM calls by **`-25.5%`** overall (`17.8` vs `23.9` calls/ep; **`-40.8%`** under extreme blackout `21.8` vs `36.8`) while achieving lower overall travel distance (`2701.6` vs `2734.6 px`), lower overlap (`1.335` vs `1.375`), and `-376.4 px` shorter distance under `range_8m_blackout30` (`3461.6` vs `3838.0 px`).
+> - **Fig 4 Trajectory Showcase (`range_12m_drop50`, `generated/complex_gen/003.png`)**: **Ours** cuts max travel distance by **`-40.9%`** (`2205.3` vs `IR2` `3730.5 px`), 95%-coverage steps by **`-21.3%`** (`48` vs `61`), redundant overlap by **`-54.3%`** (`0.968` vs `2.119`), and communication bandwidth by **`-53.1%`** (`67,725` vs `144,556 bits/step`) with `+0.7%` higher coverage (`98.3%` vs `97.6%`) and `2` active rendezvous transitions.
 
 ### Per-Regime Summary Table (Mean ± Std)
 
 | Config | Comm Regime | Success | Explored Rate | Max Travel Dist | Steps to 95% | Overlap Ratio | Bits / Step | LLM Calls | Async LLM Ratio | Dist Deg. (%) |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **IR2** | `ideal` | 100.0% | 0.99 ± 0.01 | 2707.8 ± 582.3 | 38.7 ± 4.0 | 1.61 ± 0.34 | 451673 ± 260584 | 0.0 | 0.00 | 0.0 |
-| **IR2** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2767.4 ± 611.6 | 45.7 ± 7.2 | 1.72 ± 0.43 | 182481 ± 90108 | 0.0 | 0.00 | +2.2 |
-| **IR2** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 3204.8 ± 936.7 | 56.7 ± 13.9 | 2.02 ± 0.32 | 125388 ± 26218 | 0.0 | 0.00 | +18.4 |
-| **IR2** | `range_8m_blackout30` | 100.0% | 0.99 ± 0.01 | 3366.9 ± 1211.5 | 67.0 ± 15.2 | 1.86 ± 0.27 | 72707 ± 31040 | 0.0 | 0.00 | +24.3 |
-| **Heuristic-FS** | `ideal` | 100.0% | 0.98 ± 0.01 | 2075.1 ± 857.2 | 49.8 ± 10.8 | 1.27 ± 0.51 | 350028 ± 220029 | 0.0 | 0.00 | 0.0 |
-| **Heuristic-FS** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2504.5 ± 1745.2 | 54.7 ± 31.0 | 1.51 ± 0.46 | 240584 ± 152342 | 0.0 | 0.00 | +20.7 |
-| **Heuristic-FS** | `range_12m_drop50` | 100.0% | 0.98 ± 0.00 | 2379.8 ± 1042.9 | 57.5 ± 17.3 | 1.64 ± 0.60 | 140481 ± 95884 | 0.0 | 0.00 | +14.7 |
-| **Heuristic-FS** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 2832.1 ± 1586.3 | 69.7 ± 24.1 | 2.13 ± 0.51 | 91713 ± 55660 | 0.0 | 0.00 | +36.5 |
-| **w/o ToM & Packet** | `ideal` | 100.0% | 0.98 ± 0.01 | 1872.1 ± 808.3 | 47.0 ± 8.9 | 1.12 ± 0.45 | 379691 ± 243261 | 15.8 ± 4.7 | 2.53 ± 0.20 | 0.0 |
-| **w/o ToM & Packet** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2115.9 ± 1300.2 | 50.3 ± 17.4 | 1.26 ± 0.32 | 218082 ± 137348 | 15.7 ± 6.4 | 3.12 ± 0.52 | +13.0 |
-| **w/o ToM & Packet** | `range_12m_drop50` | 100.0% | 0.99 ± 0.01 | 2432.7 ± 1789.1 | 59.2 ± 29.0 | 1.57 ± 0.61 | 130111 ± 89669 | 17.3 ± 9.0 | 3.17 ± 0.80 | +29.9 |
-| **w/o ToM & Packet** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.00 | 2481.9 ± 1172.3 | 69.0 ± 16.7 | 1.84 ± 0.49 | 85746 ± 74402 | 19.3 ± 6.3 | 3.10 ± 0.34 | +32.6 |
-| **w/o Slow-RDV** | `ideal` | 100.0% | 0.98 ± 0.01 | 2271.9 ± 1355.2 | 50.2 ± 18.5 | 1.29 ± 0.36 | 340297 ± 210962 | 21.0 ± 9.3 | 2.22 ± 0.41 | 0.0 |
-| **w/o Slow-RDV** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2090.0 ± 1241.8 | 47.2 ± 20.3 | 1.25 ± 0.40 | 202808 ± 102603 | 19.0 ± 6.1 | 3.02 ± 0.53 | -8.0 |
-| **w/o Slow-RDV** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 2203.4 ± 1414.5 | 55.2 ± 21.4 | 1.24 ± 0.45 | 153140 ± 117371 | 19.5 ± 8.1 | 3.00 ± 0.63 | -3.0 |
-| **w/o Slow-RDV** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 2867.5 ± 1899.5 | 74.3 ± 29.8 | 1.85 ± 0.65 | 84147 ± 43324 | 22.8 ± 12.4 | 2.75 ± 0.65 | +26.2 |
-| **w/o Reconnect-Refl** | `ideal` | 100.0% | 0.99 ± 0.01 | 1712.7 ± 717.9 | 44.7 ± 7.6 | 0.97 ± 0.12 | 386569 ± 203358 | 19.7 ± 5.8 | 2.92 ± 0.73 | 0.0 |
-| **w/o Reconnect-Refl** | `range_25m` | 100.0% | 0.99 ± 0.01 | 2379.6 ± 1489.5 | 55.0 ± 18.3 | 1.43 ± 0.41 | 202355 ± 117475 | 18.7 ± 6.9 | 3.52 ± 0.59 | +38.9 |
-| **w/o Reconnect-Refl** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 1738.4 ± 886.6 | 47.3 ± 15.4 | 1.00 ± 0.28 | 72535 ± 38412 | 15.8 ± 5.5 | 3.32 ± 0.86 | +1.5 |
-| **w/o Reconnect-Refl** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 2813.2 ± 1158.8 | 74.7 ± 24.9 | 1.74 ± 0.60 | 107216 ± 71973 | 23.2 ± 8.7 | 3.59 ± 0.67 | +64.3 |
-| **Ours** | `ideal` | **100.0%** | **0.98 ± 0.01** | **1689.2 ± 807.4** | **42.3 ± 10.9** | **0.95 ± 0.14** | 404934 ± 218337 | 16.5 ± 4.7 | 2.43 ± 0.39 | 0.0 |
-| **Ours** | `range_25m` | **100.0%** | **0.98 ± 0.01** | 2215.0 ± 1279.3 | **46.7 ± 18.5** | 1.28 ± 0.43 | 188428 ± 100751 | **16.5 ± 5.4** | 2.92 ± 0.60 | +31.1 |
-| **Ours** | `range_12m_drop50` | **100.0%** | **0.98 ± 0.01** | 2267.5 ± 1045.4 | 61.0 ± 24.0 | 1.45 ± 0.60 | 93885 ± 53780 | 17.3 ± 6.9 | 3.10 ± 0.59 | +34.2 |
-| **Ours** | `range_8m_blackout30` | **100.0%** | **0.99 ± 0.01** | 2576.9 ± 1261.9 | 71.8 ± 24.3 | **1.72 ± 0.71** | 87197 ± 34943 | **19.2 ± 6.9** | 2.96 ± 0.38 | +52.5 |
+| **IR2** | `ideal` | 100.0% | 0.99 ± 0.01 | 3237.5 ± 1049.9 | 42.5 ± 7.8 | 1.60 ± 0.54 | 591587 ± 266072 | 0.0 | 0.00 | 0.0 |
+| **IR2** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2897.6 ± 736.3 | 45.2 ± 6.6 | 1.55 ± 0.41 | 309623 ± 153770 | 0.0 | 0.00 | -10.5 |
+| **IR2** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 3533.0 ± 842.1 | 55.8 ± 7.1 | 2.07 ± 0.59 | 160897 ± 67275 | 0.0 | 0.00 | +9.1 |
+| **IR2** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 3870.6 ± 1135.0 | 66.3 ± 9.7 | 1.89 ± 0.44 | 95822 ± 61543 | 0.0 | 0.00 | +19.6 |
+| **Heuristic-FS** | `ideal` | 100.0% | 0.97 ± 0.00 | 2822.3 ± 1187.4 | 60.2 ± 16.8 | 1.50 ± 0.39 | 420471 ± 158723 | 0.0 | 0.00 | 0.0 |
+| **Heuristic-FS** | `range_25m` | 100.0% | 0.98 ± 0.01 | 3582.9 ± 1972.3 | 73.7 ± 37.9 | 1.70 ± 0.74 | 250778 ± 157819 | 0.0 | 0.00 | +26.9 |
+| **Heuristic-FS** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 3698.0 ± 1843.6 | 77.3 ± 31.4 | 2.00 ± 0.57 | 171642 ± 75585 | 0.0 | 0.00 | +31.0 |
+| **Heuristic-FS** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 3590.6 ± 1243.7 | 82.2 ± 15.3 | 2.23 ± 0.33 | 132879 ± 62925 | 0.0 | 0.00 | +27.2 |
+| **w/o ToM & Packet** | `ideal` | 100.0% | 0.98 ± 0.01 | 2965.0 ± 895.6 | 57.7 ± 15.0 | 1.51 ± 0.32 | 401034 ± 152894 | 16.5 ± 4.6 | 0.24 ± 0.07 | 0.0 |
+| **w/o ToM & Packet** | `range_25m` | 100.0% | 0.98 ± 0.01 | 3455.0 ± 1503.1 | 69.8 ± 26.3 | 1.63 ± 0.39 | 235702 ± 104942 | 19.7 ± 8.2 | 0.36 ± 0.06 | +16.5 |
+| **w/o ToM & Packet** | `range_12m_drop50` | 100.0% | 0.97 ± 0.01 | 3284.3 ± 1632.0 | 66.2 ± 17.4 | 1.64 ± 0.65 | 118275 ± 96844 | 17.8 ± 8.6 | 0.36 ± 0.08 | +10.8 |
+| **w/o ToM & Packet** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 3203.1 ± 1159.9 | 74.3 ± 18.4 | 1.70 ± 0.58 | 143041 ± 82228 | 21.0 ± 5.5 | 0.44 ± 0.06 | +8.0 |
+| **w/o Slow-RDV** | `ideal` | 100.0% | 0.98 ± 0.01 | 2210.3 ± 904.8 | 46.0 ± 11.4 | 1.05 ± 0.48 | 545614 ± 221545 | 14.0 ± 6.6 | 0.22 ± 0.09 | 0.0 |
+| **w/o Slow-RDV** | `range_25m` | 100.0% | 0.98 ± 0.01 | 2528.6 ± 1175.4 | 52.2 ± 16.4 | 1.26 ± 0.43 | 216379 ± 109252 | 16.2 ± 7.2 | 0.37 ± 0.09 | +14.4 |
+| **w/o Slow-RDV** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 2546.3 ± 1082.8 | 55.2 ± 17.5 | 1.26 ± 0.41 | 128440 ± 56734 | 17.2 ± 5.3 | 0.36 ± 0.09 | +15.2 |
+| **w/o Slow-RDV** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 3490.8 ± 1202.0 | 84.2 ± 15.6 | 2.10 ± 0.44 | 107070 ± 41859 | 23.0 ± 4.0 | 0.35 ± 0.04 | +57.9 |
+| **w/o Reconnect-Refl** | `ideal` | 100.0% | 0.98 ± 0.01 | 2128.9 ± 1077.3 | 45.0 ± 13.6 | 1.01 ± 0.47 | 544163 ± 212862 | 17.2 ± 7.3 | 0.26 ± 0.07 | 0.0 |
+| **w/o Reconnect-Refl** | `range_25m` | 100.0% | 0.97 ± 0.01 | 2496.1 ± 1116.0 | 52.5 ± 14.5 | 1.18 ± 0.61 | 202499 ± 105631 | 21.2 ± 8.2 | 0.40 ± 0.08 | +17.2 |
+| **w/o Reconnect-Refl** | `range_12m_drop50` | 100.0% | 0.98 ± 0.01 | 2475.5 ± 849.9 | 53.2 ± 19.0 | 1.22 ± 0.43 | 146136 ± 54485 | 20.5 ± 12.2 | 0.34 ± 0.23 | +16.3 |
+| **w/o Reconnect-Refl** | `range_8m_blackout30` | 100.0% | 0.98 ± 0.01 | 3838.0 ± 1704.4 | 93.0 ± 32.3 | 2.09 ± 0.52 | 95472 ± 42267 | 36.8 ± 15.7 | 0.46 ± 0.09 | +80.3 |
+| **Ours** | `ideal` | **100.0%** | **0.98 ± 0.01** | **2095.5 ± 744.4** | **44.0 ± 9.6** | **0.90 ± 0.34** | 549699 ± 222621 | **13.0 ± 3.0** | 0.21 ± 0.03 | 0.0 |
+| **Ours** | `range_25m` | **100.0%** | **0.98 ± 0.01** | **2496.6 ± 1176.3** | 55.0 ± 18.1 | 1.25 ± 0.56 | 225783 ± 141018 | **16.5 ± 6.3** | 0.30 ± 0.07 | +19.1 |
+| **Ours** | `range_12m_drop50` | **100.0%** | **0.98 ± 0.01** | 2752.5 ± 995.4 | 56.2 ± 18.2 | 1.37 ± 0.32 | 145779 ± 124053 | 20.0 ± 7.4 | 0.36 ± 0.09 | +31.4 |
+| **Ours** | `range_8m_blackout30` | **100.0%** | **0.98 ± 0.01** | **3461.6 ± 1428.6** | 84.2 ± 22.6 | **1.82 ± 0.40** | 134844 ± 66868 | **21.8 ± 6.3** | 0.74 ± 1.07 | +65.2 |
 
 ### Figures
 

@@ -93,20 +93,27 @@ def _make_synthetic_community_graph(n_comm: int) -> CommunityGraph:
 # ---------------------------------------------------------------------------
 
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+VLLM_MODEL_NAME = os.environ.get("VLLM_MODEL_NAME", "Qwen/Qwen2.5-7B-Instruct")
 
 
 def test_vllm_endpoint_healthy():
-    with urllib.request.urlopen(f"{VLLM_BASE_URL}/models", timeout=5.0) as resp:
+    api_key = (os.environ.get("LLM_API_KEY") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    req = urllib.request.Request(f"{VLLM_BASE_URL}/models", headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=8.0) as resp:
         assert resp.status == 200
         payload = json.loads(resp.read().decode("utf-8"))
     model_ids = [item.get("id") for item in payload.get("data", [])]
-    assert "Qwen/Qwen2.5-7B-Instruct" in model_ids, f"Unexpected models: {model_ids}"
+    if api_key:
+        assert len(model_ids) > 0, f"Empty model list from {VLLM_BASE_URL}"
+    else:
+        assert VLLM_MODEL_NAME in model_ids, f"Unexpected models: {model_ids}"
 
 
 def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
     planner = LLMSlowPlanner(
         base_url=VLLM_BASE_URL,
-        model_name="Qwen/Qwen2.5-7B-Instruct",
+        model_name=VLLM_MODEL_NAME,
         timeout_sec=30.0,
         use_guided_json=True,
     )
@@ -191,7 +198,12 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
 
 
 def test_llm_slow_planner_non_blocking_async_execution():
-    planner = LLMSlowPlanner(base_url=VLLM_BASE_URL, timeout_sec=30.0, use_guided_json=True)
+    planner = LLMSlowPlanner(
+        base_url=VLLM_BASE_URL,
+        model_name=VLLM_MODEL_NAME,
+        timeout_sec=30.0,
+        use_guided_json=True,
+    )
     cg = _make_synthetic_community_graph(12)
     self_state = {
         "robot_id": 0,
@@ -395,7 +407,7 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
 
     llm = LLMSlowPlanner(
         base_url=VLLM_BASE_URL,
-        model_name="Qwen/Qwen2.5-7B-Instruct",
+        model_name=VLLM_MODEL_NAME,
         timeout_sec=30.0,
         use_guided_json=True,
     )
