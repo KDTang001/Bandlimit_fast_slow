@@ -13,12 +13,16 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
+os.environ.setdefault("RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO", "0")
 
 import argparse
 import csv
 import math
 import random
+import shutil
 import sys
+import tempfile
 import time
 from collections import deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -42,8 +46,12 @@ from config.fs_config import (  # noqa: E402
     K_SIZE,
     MAX_TEAMMATES,
     NODE_INPUT_DIM,
+    SCENARIO_DIRECTIVES,
+    ScenarioDirective,
+    get_default_team_roles,
 )
 from env.fs_env import FastSlowEnv  # noqa: E402
+from maps.procthor_adapter import ProcTHORBuilding, load_procthor_pool  # noqa: E402
 from model.attention_net import (  # noqa: E402
     AttentionPolicyNet,
     AttentionQNet,
@@ -52,20 +60,103 @@ from model.attention_net import (  # noqa: E402
 from planner.mock_slow_planner import (  # noqa: E402
     MockSlowPlanner,
     SlowPlan,
+    _accessible_and_blocked,
     _astar_community_path,
     _dijkstra_all,
     _extract_communities_and_adj,
     _nearest_community,
+    _parse_teammate_beliefs,
+    _select_bridge_hub,
 )
 from train_and_eval.reward_shaper import RewardShaper  # noqa: E402
 
 
-class _CurriculumSlowPlanner(MockSlowPlanner):
-    """Training-only MockSlowPlanner variant injecting distant-target corridor traversals."""
+def _resolve_directive(
+    mission_directive: Optional[Union[str, ScenarioDirective]],
+) -> Optional[ScenarioDirective]:
+    if isinstance(mission_directive, ScenarioDirective):
+        return mission_directive
+    if isinstance(mission_directive, str) and mission_directive.strip():
+        key = mission_directive.strip().upper()
+        if key in SCENARIO_DIRECTIVES:
+            return SCENARIO_DIRECTIVES[key]
+    return None
 
-    def __init__(self, rng_seed: int = 0, distant_prob: float = 0.35, **kwargs: Any) -> None:
+
+class _CurriculumSlowPlanner(MockSlowPlanner):
+    """Training-only MockSlowPlanner variant for ProcTHOR & Dungeon curriculum.
+
+    Exercises heterogeneous clearance safety, ScenarioDirective (A/B/C), all 3 fast
+    behaviors (BACKBONE_FAST/BALANCED_SWEEP/THOROUGH_CLOSURE), confidence variation
+    [0.55, 1.0], bilateral RENDEZVOUS, CLOSURE_RDV, and distant-target traversals
+    with strictly zero LLM calls.
+    """
+
+    def __init__(
+        self,
+        rng_seed: int = 0,
+        distant_prob: float = 0.35,
+        bilateral_rdv_prob: float = 0.50,
+        mission_directive: Optional[Union[str, ScenarioDirective]] = None,
+        team_roles: Optional[Sequence[str]] = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(rng_seed=rng_seed, **kwargs)
         self.distant_prob = float(distant_prob)
+        self.bilateral_rdv_prob = float(bilateral_rdv_prob)
+        self.directive: Optional[ScenarioDirective] = _resolve_directive(mission_directive)
+        self.team_roles: List[str] = list(team_roles) if team_roles is not None else []
+
+    def _sample_curriculum_behavior(
+        self,
+        mode: str,
+        selected_cids: Sequence[int],
+        communities: Dict[int, Dict[str, Any]],
+    ) -> str:
+        if mode == "CLOSURE_RDV":
+            return "THOROUGH_CLOSURE"
+        if mode == "RENDEZVOUS":
+            return "BACKBONE_FAST" if float(self.rng.random()) < 0.7 else "BALANCED_SWEEP"
+        if self.directive is not None:
+            did = str(self.directive.directive_id).upper()
+            if did == "A":
+                probs = [0.55, 0.25, 0.20]
+            elif did == "C":
+                probs = [0.20, 0.35, 0.45]
+            else:
+                probs = [0.35, 0.35, 0.30]
+            if selected_cids and selected_cids[0] in communities:
+                lead = communities[selected_cids[0]]
+                rt = str(lead.get("dominant_room_type", "UNKNOWN"))
+                exits = int(lead.get("exit_degree", 0))
+                if rt in ("CORRIDOR", "LIVING_HALL") or exits >= 3:
+                    probs = [min(0.70, probs[0] + 0.10), max(0.15, probs[1] - 0.05), max(0.15, probs[2] - 0.05)]
+                elif rt in ("BEDROOM", "BATHROOM", "UTILITY_STORAGE"):
+                    probs = [max(0.15, probs[0] - 0.10), probs[1], min(0.60, probs[2] + 0.10)]
+            total = sum(probs)
+            probs = [p / total for p in probs]
+            return str(self.rng.choice(["BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"], p=probs))
+        return super()._sample_curriculum_behavior(mode, selected_cids, communities)
+
+    def _compute_priority_cids(
+        self,
+        accessible_cids: Sequence[int],
+        communities: Dict[int, Dict[str, Any]],
+    ) -> List[int]:
+        if self.directive is None or not self.directive.priority_room_types:
+            return []
+        prio_types = {str(r).upper() for r in self.directive.priority_room_types}
+        return [
+            int(c)
+            for c in accessible_cids
+            if str(communities[c].get("dominant_room_type", "")).upper() in prio_types
+        ][:4]
+
+    def _cache_plan(self, robot_id: int, plan: SlowPlan, step: int, prio_cids: List[int]) -> SlowPlan:
+        setattr(plan, "zone_priority_cids", list(prio_cids))
+        t_plan = int(self.rng.integers(self.replan_interval_range[0], self.replan_interval_range[1] + 1))
+        self._robot_state[robot_id] = {"plan": plan, "next_replan_step": int(step) + t_plan}
+        return plan
 
     def plan(
         self,
@@ -75,7 +166,14 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
         step: int,
         teammate_beliefs: Optional[Any] = None,
         frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
+        known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+        robot_clearance: str = "heavy",
+        allow_rendezvous: bool = True,
+        is_ideal_comm: bool = False,
+        local_frontier_cnt: Optional[int] = None,
+        **kwargs: Any,
     ) -> SlowPlan:
+        del kwargs
         plan = super().plan(
             robot_id=robot_id,
             community_graph=community_graph,
@@ -83,44 +181,145 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
             step=step,
             teammate_beliefs=teammate_beliefs,
             frontier_sub_clusters=frontier_sub_clusters,
+            known_teammate_positions=known_teammate_positions,
+            robot_clearance=robot_clearance,
+            allow_rendezvous=allow_rendezvous,
+            is_ideal_comm=is_ideal_comm,
+            local_frontier_cnt=local_frontier_cnt,
         )
-        if plan.mode != "EXPLORE" or float(self.rng.random()) >= self.distant_prob:
+        communities, adj = _extract_communities_and_adj(community_graph)
+        if not communities:
             return plan
 
-        communities, adj = _extract_communities_and_adj(community_graph)
-        if len(communities) < 4:
-            return plan
         pos_xy = (float(own_pos[0]), float(own_pos[1]))
         curr_cid = _nearest_community(pos_xy, communities)
-        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
-        far_frontiers = [
-            cid
-            for cid, info in communities.items()
-            if info["frontier_count"] > 0 and geo_dists.get(cid, 0.0) >= 180.0
-        ]
-        if not far_frontiers:
-            return plan
-
-        far_frontiers.sort(key=lambda c: geo_dists.get(c, 0.0), reverse=True)
-        chosen_cid = int(far_frontiers[int(self.rng.integers(0, min(3, len(far_frontiers))))])
-        cid_path = _astar_community_path(curr_cid, chosen_cid, communities, adj)
-        macro_path = [communities[c]["centroid"] for c in cid_path if c in communities]
-        if not macro_path:
-            return plan
-
-        distant_plan = SlowPlan(
-            mode="EXPLORE",
-            target_sequence=[chosen_cid],
-            rendezvous_hub=None,
-            predicted_teammate_cleared=plan.predicted_teammate_cleared,
-            switch_to_rdv_after_first_comm=False,
-            reason_summary=f"curriculum_distant: cid={chosen_cid}",
-            macro_path=macro_path,
-            created_step=int(step),
+        accessible_cids, blocked_cids = _accessible_and_blocked(
+            communities, robot_clearance, curr_cid=curr_cid, adj=adj
         )
-        t_plan = int(self.rng.integers(self.replan_interval_range[0], self.replan_interval_range[1] + 1))
-        self._robot_state[robot_id] = {"plan": distant_plan, "next_replan_step": int(step) + t_plan}
-        return distant_plan
+        accessible_set = set(accessible_cids)
+        prio_cids = self._compute_priority_cids(accessible_cids, communities)
+
+        if plan.mode != "EXPLORE":
+            return self._cache_plan(robot_id, plan, step, prio_cids)
+
+        rdv_allowed = bool(allow_rendezvous and not is_ideal_comm)
+        teammate_list, _, _ = _parse_teammate_beliefs(
+            teammate_beliefs, robot_id=robot_id, communities=communities, step=step
+        )
+
+        # 1) Closure RDV fallback if local_frontier_cnt == 0 (even before next topo refresh)
+        if rdv_allowed and local_frontier_cnt is not None and int(local_frontier_cnt) == 0 and teammate_list:
+            best_tm = max(
+                teammate_list,
+                key=lambda tb: (
+                    1.0 if tb.get("mode_norm") in ("CLOSURE_RDV", "RENDEZVOUS") else 0.0,
+                    float(tb.get("unsynced_gain_lvl", 0)),
+                    -float(tb.get("age_steps", 0)),
+                ),
+            )
+            hub_cid = int(
+                _select_bridge_hub(
+                    curr_cid, best_tm.get("matched_cid"), communities, adj, blocked_cids, accessible_cids=accessible_cids
+                )
+            )
+            cid_path = _astar_community_path(curr_cid, hub_cid, communities, adj, blocked_cids=blocked_cids)
+            macro_path = [communities[c]["centroid"] for c in cid_path if c in communities] or [
+                communities[hub_cid]["centroid"]
+            ]
+            cls_plan = SlowPlan(
+                mode="CLOSURE_RDV",
+                target_sequence=[hub_cid],
+                rendezvous_hub=hub_cid,
+                predicted_teammate_cleared=plan.predicted_teammate_cleared,
+                switch_to_rdv_after_first_comm=False,
+                reason_summary=f"curriculum_closure_rdv: hub={hub_cid}",
+                macro_path=macro_path,
+                created_step=int(step),
+                fast_behavior="THOROUGH_CLOSURE",
+                guidance_confidence=float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0)),
+            )
+            return self._cache_plan(robot_id, cls_plan, step, prio_cids)
+
+        # 2) Bilateral active RENDEZVOUS response when a peer is actively seeking sync
+        if rdv_allowed and teammate_list:
+            rdv_peers = [
+                tb
+                for tb in teammate_list
+                if tb.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV") and int(tb.get("age_steps", 0)) <= 12
+            ]
+            if rdv_peers and float(self.rng.random()) < self.bilateral_rdv_prob:
+                best_peer = max(
+                    rdv_peers,
+                    key=lambda tb: (
+                        float(tb.get("unsynced_gain_lvl", 0)),
+                        -float(tb.get("age_steps", 0)),
+                    ),
+                )
+                tm_cid = best_peer.get("matched_cid")
+                if tm_cid is not None and int(tm_cid) in accessible_set:
+                    hub_cid = int(tm_cid)
+                else:
+                    hub_cid = int(
+                        _select_bridge_hub(
+                            curr_cid, tm_cid, communities, adj, blocked_cids, accessible_cids=accessible_cids
+                        )
+                    )
+                cid_path = _astar_community_path(curr_cid, hub_cid, communities, adj, blocked_cids=blocked_cids)
+                macro_path = [communities[c]["centroid"] for c in cid_path if c in communities] or [
+                    communities[hub_cid]["centroid"]
+                ]
+                rdv_plan = SlowPlan(
+                    mode="RENDEZVOUS",
+                    target_sequence=[hub_cid],
+                    rendezvous_hub=hub_cid,
+                    predicted_teammate_cleared=plan.predicted_teammate_cleared,
+                    switch_to_rdv_after_first_comm=False,
+                    reason_summary=f"curriculum_bilateral_rdv: hub={hub_cid}",
+                    macro_path=macro_path,
+                    created_step=int(step),
+                    fast_behavior=self._sample_curriculum_behavior("RENDEZVOUS", [hub_cid], communities),
+                    guidance_confidence=float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0)),
+                )
+                return self._cache_plan(robot_id, rdv_plan, step, prio_cids)
+
+        # 3) Clearance-safe distant-target corridor traversal (never routes light robots into heavy_only)
+        if float(self.rng.random()) < self.distant_prob and len(accessible_cids) >= 3:
+            geo_dists, _ = _dijkstra_all(curr_cid, communities, adj, blocked_cids=blocked_cids)
+            far_frontiers = [
+                cid
+                for cid in accessible_cids
+                if communities[cid]["frontier_count"] > 0 and geo_dists.get(cid, 0.0) >= 180.0
+            ]
+            if far_frontiers:
+                if self.directive is not None and self.directive.priority_room_types:
+                    prio_types = {str(r).upper() for r in self.directive.priority_room_types}
+                    prio_far = [
+                        c
+                        for c in far_frontiers
+                        if str(communities[c].get("dominant_room_type", "")).upper() in prio_types
+                    ]
+                    if prio_far and float(self.rng.random()) < 0.60:
+                        far_frontiers = prio_far
+                far_frontiers.sort(key=lambda c: geo_dists.get(c, 0.0), reverse=True)
+                chosen_cid = int(far_frontiers[int(self.rng.integers(0, min(3, len(far_frontiers))))])
+                cid_path = _astar_community_path(curr_cid, chosen_cid, communities, adj, blocked_cids=blocked_cids)
+                macro_path = [communities[c]["centroid"] for c in cid_path if c in communities]
+                if macro_path:
+                    distant_plan = SlowPlan(
+                        mode="EXPLORE",
+                        target_sequence=[chosen_cid],
+                        rendezvous_hub=None,
+                        predicted_teammate_cleared=plan.predicted_teammate_cleared,
+                        switch_to_rdv_after_first_comm=False,
+                        reason_summary=f"curriculum_distant: cid={chosen_cid}",
+                        macro_path=macro_path,
+                        created_step=int(step),
+                        fast_behavior=self._sample_curriculum_behavior("EXPLORE", [chosen_cid], communities),
+                        guidance_confidence=float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0)),
+                    )
+                    return self._cache_plan(robot_id, distant_plan, step, prio_cids)
+
+        return self._cache_plan(robot_id, plan, step, prio_cids)
 
 
 CSV_FIELDS = [
@@ -133,12 +332,14 @@ CSV_FIELDS = [
     "steps",
     "explored_rate",
     "mean_ind_explored_rate",
+    "min_ind_explored_rate",
     "reward",
     "max_travel_dist",
     "mean_travel_dist",
     "overlap_ratio",
     "steps_to_95_coverage",
     "bits_per_step",
+    "llm_calls",
     "policy_loss",
     "q_loss",
     "entropy",
@@ -164,26 +365,73 @@ def _select_curriculum_spec(
     total_episodes: int,
     stage_a_frac: float,
     rng: random.Random,
-    stage_a_pools: Sequence[Tuple[str, List[str]]],
-    stage_b_pools: Sequence[Tuple[str, List[str]]],
+    stage_a_pools: Optional[Sequence[Tuple[str, List[str]]]] = None,
+    stage_b_pools: Optional[Sequence[Tuple[str, List[str]]]] = None,
+    dataset: str = "procthor",
+    procthor_meta: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Choose curriculum stage, map path, robot count, max_steps, and comm regime."""
+    """Choose curriculum stage, map/house index, robot roles/directive, max_steps, and comm regime."""
     stage_a_end = int(round(total_episodes * stage_a_frac))
-    if episode_idx <= stage_a_end:
-        stage = "stage_a"
-        pools = [(name, paths) for name, paths in stage_a_pools if paths]
+    is_stage_a = episode_idx <= stage_a_end
+    stage = "stage_a" if is_stage_a else "stage_b"
+
+    if dataset == "procthor":
+        if not procthor_meta:
+            raise ValueError("procthor_meta must be non-empty when dataset='procthor'")
+        small_pool = [m for m in procthor_meta if int(m["num_rooms"]) <= 6 and int(m["map_w"]) <= 550]
+        if is_stage_a:
+            chosen = rng.choice(small_pool if small_pool else procthor_meta)
+            n_agent = rng.choice([3, 4])
+            max_steps = 200
+            regime = "ideal" if rng.random() < 0.70 else "range_25m"
+            team_roles = list(get_default_team_roles(n_agent))
+        else:
+            chosen = rng.choice(procthor_meta)
+            n_agent = rng.choice([4, 5])
+            max_steps = 260 if int(chosen["map_w"]) <= 550 else 360
+            u = rng.random()
+            if u < 0.25:
+                regime = "ideal"
+            elif u < 0.55:
+                regime = "range_25m"
+            elif u < 0.80:
+                regime = "range_12m_drop50"
+            else:
+                regime = "range_8m_blackout30"
+            team_roles = list(get_default_team_roles(n_agent))
+            if rng.random() < 0.50:
+                rng.shuffle(team_roles)
+
+        directive = rng.choice(["A", "B", "C"])
+        return {
+            "dataset": "procthor",
+            "stage": stage,
+            "pool_name": f"procthor/rooms_{int(chosen['num_rooms'])}_{int(chosen['map_w'])}",
+            "pool_idx": int(chosen["pool_idx"]),
+            "house_id": str(chosen["house_id"]),
+            "n_agent": n_agent,
+            "max_steps": max_steps,
+            "regime": regime,
+            "team_roles": team_roles,
+            "mission_directive": directive,
+        }
+
+    # Backward-compatible DungeonMaps curriculum
+    a_pools = list(stage_a_pools or ())
+    b_pools = list(stage_b_pools or ())
+    if is_stage_a:
+        pools = [(name, paths) for name, paths in a_pools if paths]
         if not pools:
-            pools = [(name, paths) for name, paths in stage_b_pools if paths]
+            pools = [(name, paths) for name, paths in b_pools if paths]
         pool_name, paths = rng.choice(pools)
         map_path = rng.choice(paths)
         n_agent = rng.choice([3, 4])
         max_steps = 160
         regime = "ideal" if rng.random() < 0.70 else "range_25m"
     else:
-        stage = "stage_b"
-        pools = [(name, paths) for name, paths in stage_b_pools if paths]
+        pools = [(name, paths) for name, paths in b_pools if paths]
         if not pools:
-            pools = [(name, paths) for name, paths in stage_a_pools if paths]
+            pools = [(name, paths) for name, paths in a_pools if paths]
         pool_name, paths = rng.choice(pools)
         map_path = rng.choice(paths)
         n_agent = rng.choice([4, 5])
@@ -199,6 +447,7 @@ def _select_curriculum_spec(
             regime = "range_8m_blackout30"
 
     return {
+        "dataset": "dungeon",
         "stage": stage,
         "pool_name": pool_name,
         "map_path": map_path,
@@ -208,7 +457,7 @@ def _select_curriculum_spec(
     }
 
 
-@ray.remote(num_cpus=1, num_gpus=0)
+@ray.remote(num_cpus=1, num_gpus=0, max_restarts=3, max_task_retries=2)
 class FastRLRolloutWorker:
     """CPU-only Ray actor running decentralized FastSlowEnv rollouts."""
 
@@ -217,7 +466,11 @@ class FastRLRolloutWorker:
         worker_id: int,
         base_seed: int = 2026,
         distant_prob: float = 0.35,
-        done_explored_thresh: float = 0.97,
+        done_explored_thresh: float = 0.95,
+        dataset: str = "procthor",
+        procthor_split: str = "train",
+        procthor_min_rooms: int = 4,
+        procthor_limit: int = 120,
     ) -> None:
         os.environ["OMP_NUM_THREADS"] = "1"
         os.environ["MKL_NUM_THREADS"] = "1"
@@ -228,6 +481,7 @@ class FastRLRolloutWorker:
         self.base_seed = int(base_seed)
         self.distant_prob = float(distant_prob)
         self.done_explored_thresh = float(done_explored_thresh)
+        self.dataset = str(dataset)
         self.policy_net = AttentionPolicyNet(
             node_input_dim=NODE_INPUT_DIM,
             embedding_dim=EMBEDDING_DIM,
@@ -238,6 +492,15 @@ class FastRLRolloutWorker:
         self.policy_net.eval()
         self.fs_config = FSConfig()
         self.reward_shaper = RewardShaper(config=self.fs_config.reward)
+        self.procthor_pool: List[ProcTHORBuilding] = (
+            load_procthor_pool(
+                split=procthor_split,
+                min_rooms=procthor_min_rooms,
+                limit=procthor_limit,
+            )
+            if self.dataset == "procthor"
+            else []
+        )
 
     def rollout(
         self,
@@ -250,25 +513,47 @@ class FastRLRolloutWorker:
         self.policy_net.eval()
 
         ep_seed = self.base_seed + episode_idx * 31 + self.worker_id
-        slow_planner = _CurriculumSlowPlanner(rng_seed=ep_seed, distant_prob=self.distant_prob, d0=120.0)
-        env = FastSlowEnv(
-            n_agent=int(episode_spec["n_agent"]),
-            map_path=str(episode_spec["map_path"]),
-            regime=str(episode_spec["regime"]),
-            fs_config=self.fs_config,
-            max_steps=int(episode_spec["max_steps"]),
-            seed=ep_seed,
-            slow_planner=slow_planner,
-            reward_shaper=self.reward_shaper,
-            enable_reward_shaping=True,
-            enable_tom_packet=True,
-            enable_slow_rdv=True,
-            enable_reconnect_refl=True,
-            enable_lipschitz_portal=True,
-            done_explored_thresh=self.done_explored_thresh,
-            topo_update_interval=5,
-            record_history=False,
+        directive = episode_spec.get("mission_directive")
+        team_roles = episode_spec.get("team_roles")
+        slow_planner = _CurriculumSlowPlanner(
+            rng_seed=ep_seed,
+            distant_prob=self.distant_prob,
+            d0=120.0,
+            mission_directive=directive,
+            team_roles=team_roles,
         )
+        env_kwargs: Dict[str, Any] = {
+            "n_agent": int(episode_spec["n_agent"]),
+            "regime": str(episode_spec["regime"]),
+            "fs_config": self.fs_config,
+            "max_steps": int(episode_spec["max_steps"]),
+            "seed": ep_seed,
+            "slow_planner": slow_planner,
+            "reward_shaper": self.reward_shaper,
+            "enable_reward_shaping": True,
+            "enable_tom_packet": True,
+            "enable_slow_rdv": True,
+            "enable_reconnect_refl": True,
+            "enable_lipschitz_portal": True,
+            "done_explored_thresh": self.done_explored_thresh,
+            "topo_update_interval": 5,
+            "record_history": False,
+        }
+        if episode_spec.get("dataset", self.dataset) == "procthor":
+            building = self.procthor_pool[int(episode_spec["pool_idx"])]
+            env_kwargs.update(
+                {
+                    "building": building,
+                    "team_roles": team_roles,
+                    "mission_directive": directive,
+                    "enable_surprise_comm": True,
+                    "packet_bits": 32,
+                }
+            )
+        else:
+            env_kwargs["map_path"] = str(episode_spec["map_path"])
+
+        env = FastSlowEnv(**env_kwargs)
         res = env.run_episode(
             policy_net=self.policy_net,
             greedy=False,
@@ -277,6 +562,7 @@ class FastRLRolloutWorker:
             explore_eps=float(explore_eps),
         )
         metrics = res["metrics"]
+        assert int(metrics.get("llm_calls", 0)) == 0, f"Unexpected LLM calls in RL rollout: {metrics.get('llm_calls')}"
         metrics["stage"] = episode_spec["stage"]
         metrics["map_dir"] = episode_spec["pool_name"]
         metrics["comm_regime"] = episode_spec["regime"]
@@ -333,6 +619,7 @@ def _sac_update_step(
     update_policy: bool = True,
     old_col_lr_ratio: float = 1.0,
     guide_reg_weight: float = 0.0,
+    old_cols: Tuple[int, ...] = (0, 1, 2, 3, 5),
 ) -> Tuple[float, float, float]:
     (
         node_inputs,
@@ -446,8 +733,8 @@ def _sac_update_step(
     q1_loss = mse(q1_act, target_q.detach())
     q2_loss = mse(q2_act, target_q.detach())
 
-    old_cols = (0, 1, 2, 3, 5)
-    damp_old = old_col_lr_ratio < 0.999
+    old_cols = tuple(int(c) for c in old_cols)
+    damp_old = (old_col_lr_ratio < 0.999) and (len(old_cols) > 0)
     if damp_old:
         q1_w_old = q_net1.graph_encoder.initial_embedding.weight.data[:, old_cols].clone()
         q1_b_old = q_net1.graph_encoder.initial_embedding.bias.data.clone()
@@ -655,22 +942,31 @@ def train_fast_rl(
     updates_per_episode: int = 12,
     stage_a_frac: float = 0.50,
     seed: int = 2026,
-    checkpoint_path: str = os.path.join(_PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth"),
-    log_csv_path: str = os.path.join(_PROJECT_ROOT, "results", "rl_training_log.csv"),
+    checkpoint_path: str = os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth"),
+    log_csv_path: str = os.path.join(_PROJECT_ROOT, "results_v2", "rl_training_log.csv"),
     resume_checkpoint: Optional[str] = None,
     append_log: bool = False,
     distant_prob: float = 0.35,
     reset_alpha: Optional[float] = None,
     warm_start_ir2: Optional[str] = None,
+    warm_start_fs: Optional[str] = None,
     critic_warmup_eps: int = 0,
     backbone_lr_scale: float = 1.0,
     old_col_lr_ratio: float = 1.0,
     warmup_explore_eps: float = 0.22,
     save_interval: int = 80,
-    done_explored_thresh: float = 0.97,
+    done_explored_thresh: float = 0.95,
     guide_reg_weight: float = 0.0,
+    dataset: str = "procthor",
+    procthor_split: str = "train",
+    procthor_min_rooms: int = 4,
+    procthor_limit: int = 120,
 ) -> Dict[str, Any]:
-    """Run Ray + SAC multi-stage curriculum Fast-RL training (with optional IR2 warm-start)."""
+    """Run Ray + SAC multi-stage curriculum Fast-RL training on ProcTHOR-10K or DungeonMaps."""
+    dataset = str(dataset).strip().lower()
+    if dataset not in ("procthor", "dungeon"):
+        raise ValueError(f"Unsupported dataset '{dataset}'. Expected 'procthor' or 'dungeon'.")
+
     torch.set_num_threads(4)
     random.seed(seed)
     np.random.seed(seed)
@@ -680,14 +976,38 @@ def train_fast_rl(
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
     os.makedirs(os.path.dirname(log_csv_path), exist_ok=True)
 
-    stage_a_pools = [
-        ("train/easy", _list_maps(os.path.join("DungeonMaps", "train", "easy"))),
-        ("generated/hybrid_gen", _list_maps(os.path.join("DungeonMaps", "generated", "hybrid_gen"))),
-    ]
-    stage_b_pools = [
-        ("train/difficult", _list_maps(os.path.join("DungeonMaps", "train", "difficult"))),
-        ("generated/complex_gen", _list_maps(os.path.join("DungeonMaps", "generated", "complex_gen"))),
-    ]
+    procthor_meta: List[Dict[str, Any]] = []
+    stage_a_pools: List[Tuple[str, List[str]]] = []
+    stage_b_pools: List[Tuple[str, List[str]]] = []
+    if dataset == "procthor":
+        # Load pool once to ensure .npz cache exists and extract lightweight metadata ONLY
+        _pool = load_procthor_pool(
+            split=procthor_split,
+            min_rooms=procthor_min_rooms,
+            limit=procthor_limit,
+        )
+        procthor_meta = [
+            {
+                "pool_idx": idx,
+                "house_id": str(b.house_id),
+                "num_rooms": int(b.num_rooms),
+                "map_h": int(b.map_h),
+                "map_w": int(b.map_w),
+            }
+            for idx, b in enumerate(_pool)
+        ]
+        del _pool
+        if not procthor_meta:
+            raise RuntimeError("Empty ProcTHOR training pool.")
+    else:
+        stage_a_pools = [
+            ("train/easy", _list_maps(os.path.join("DungeonMaps", "train", "easy"))),
+            ("generated/hybrid_gen", _list_maps(os.path.join("DungeonMaps", "generated", "hybrid_gen"))),
+        ]
+        stage_b_pools = [
+            ("train/difficult", _list_maps(os.path.join("DungeonMaps", "train", "difficult"))),
+            ("generated/complex_gen", _list_maps(os.path.join("DungeonMaps", "generated", "complex_gen"))),
+        ]
 
     policy_net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,
@@ -728,6 +1048,8 @@ def train_fast_rl(
     start_ep_offset = 0
     wall_offset_s = 0.0
     log_alpha = torch.tensor([-2.0], dtype=torch.float32, device=device, requires_grad=True)
+    old_cols: Tuple[int, ...] = tuple(range(8)) if dataset == "procthor" else (0, 1, 2, 3, 5)
+    warm_start_src_dim = NODE_INPUT_DIM
 
     if resume_checkpoint and os.path.exists(resume_checkpoint):
         ckpt = torch.load(resume_checkpoint, map_location=device, weights_only=False)
@@ -741,22 +1063,33 @@ def train_fast_rl(
             with torch.no_grad():
                 log_alpha.copy_(ckpt["log_alpha"].to(device))
         start_ep_offset = int(ckpt.get("episode", 0)) if append_log else 0
-    elif warm_start_ir2 and os.path.exists(warm_start_ir2):
+        if "old_cols" in ckpt:
+            old_cols = tuple(int(c) for c in ckpt["old_cols"])
+        elif "warm_start_src_dim" in ckpt:
+            old_cols = tuple(range(8)) if int(ckpt["warm_start_src_dim"]) >= 8 else (0, 1, 2, 3, 5)
+        warm_start_src_dim = int(ckpt.get("warm_start_src_dim", warm_start_src_dim))
+    elif warm_start_fs or warm_start_ir2:
+        ws_path = warm_start_fs if warm_start_fs else warm_start_ir2
+        if not os.path.exists(ws_path):
+            raise FileNotFoundError(f"Warm-start checkpoint not found: {ws_path}")
         ws_stats = warm_start_from_ir2_checkpoint(
             policy_net=policy_net,
             q_net1=q_net1,
             q_net2=q_net2,
-            ir2_checkpoint_path=warm_start_ir2,
+            ir2_checkpoint_path=ws_path,
             map_location=device,
             map_surplus_col=False,
         )
+        warm_start_src_dim = int(ws_stats["src_input_dim"])
+        old_cols = tuple(range(8)) if warm_start_src_dim >= 8 else (0, 1, 2, 3, 5)
         init_alpha = -3.0 if reset_alpha is None else float(reset_alpha)
         with torch.no_grad():
             log_alpha.fill_(init_alpha)
+        ws_tag = "FS" if (warm_start_fs or warm_start_src_dim >= 8) else "IR2"
         print(
-            f"[train_fast_rl] Plan-A IR2 warm-start loaded from {warm_start_ir2} "
-            f"(src_ep={ws_stats['source_episode']}, policy={ws_stats['policy']}, "
-            f"critic_warmup_eps={critic_warmup_eps}, backbone_lr_scale={backbone_lr_scale})",
+            f"[train_fast_rl] {ws_tag} warm-start loaded from {ws_path} "
+            f"(src_dim={warm_start_src_dim}->{NODE_INPUT_DIM}, src_ep={ws_stats['source_episode']}, "
+            f"old_cols={old_cols}, critic_warmup_eps={critic_warmup_eps}, backbone_lr_scale={backbone_lr_scale})",
             flush=True,
         )
     elif reset_alpha is not None:
@@ -793,30 +1126,44 @@ def train_fast_rl(
 
     entropy_target = 0.05 * (-math.log(1.0 / float(K_SIZE)))
 
+    n_workers = max(1, min(int(workers), int(episodes)))
+    ray_tmp_dir: Optional[str] = None
     if not ray.is_initialized():
+        ray_tmp_dir = tempfile.mkdtemp(prefix="ray_fast_slow_")
         ray.init(
+            address="local",
+            num_cpus=n_workers,
+            num_gpus=0,
             ignore_reinit_error=True,
             include_dashboard=False,
+            object_store_memory=4 * 1024 * 1024 * 1024,
+            _node_ip_address="127.0.0.1",
+            _temp_dir=ray_tmp_dir,
             runtime_env={
                 "env_vars": {
                     "OMP_NUM_THREADS": "1",
                     "MKL_NUM_THREADS": "1",
                     "OPENBLAS_NUM_THREADS": "1",
                     "NUMEXPR_NUM_THREADS": "1",
+                    "RAY_USAGE_STATS_ENABLED": "0",
+                    "RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO": "0",
                 }
             },
         )
 
-    n_workers = max(1, min(int(workers), int(episodes)))
-    rollout_workers = [
-        FastRLRolloutWorker.remote(
-            i,
+    def _spawn_worker(wid_idx: int):
+        return FastRLRolloutWorker.remote(
+            wid_idx,
             base_seed=seed,
             distant_prob=distant_prob,
             done_explored_thresh=done_explored_thresh,
+            dataset=dataset,
+            procthor_split=procthor_split,
+            procthor_min_rooms=procthor_min_rooms,
+            procthor_limit=procthor_limit,
         )
-        for i in range(n_workers)
-    ]
+
+    rollout_workers = [_spawn_worker(i) for i in range(n_workers)]
 
     def _cpu_policy_weights() -> Dict[str, torch.Tensor]:
         return {k: v.detach().cpu() for k, v in policy_net.state_dict().items()}
@@ -828,7 +1175,7 @@ def train_fast_rl(
     buf_len = 0
 
     weights_ref = ray.put(_cpu_policy_weights())
-    pending = {}
+    pending: Dict[Any, Tuple[int, Dict[str, Any], int, int]] = {}
     next_ep_to_launch = 1
 
     def _ep_explore_eps(ep_num: int) -> float:
@@ -839,12 +1186,19 @@ def train_fast_rl(
     for wid in range(n_workers):
         if next_ep_to_launch <= episodes:
             spec = _select_curriculum_spec(
-                next_ep_to_launch, episodes, stage_a_frac, rng_sched, stage_a_pools, stage_b_pools
+                next_ep_to_launch,
+                episodes,
+                stage_a_frac,
+                rng_sched,
+                stage_a_pools=stage_a_pools,
+                stage_b_pools=stage_b_pools,
+                dataset=dataset,
+                procthor_meta=procthor_meta,
             )
             fut = rollout_workers[wid].rollout.remote(
                 weights_ref, spec, next_ep_to_launch, _ep_explore_eps(next_ep_to_launch)
             )
-            pending[fut] = wid
+            pending[fut] = (wid, spec, next_ep_to_launch, 0)
             next_ep_to_launch += 1
 
     t0_wall = time.perf_counter()
@@ -873,8 +1227,26 @@ def train_fast_rl(
             while pending and completed < episodes:
                 done_refs, _ = ray.wait(list(pending.keys()), num_returns=1)
                 done_ref = done_refs[0]
-                wid = pending.pop(done_ref)
-                res = ray.get(done_ref)
+                wid, spec_cur, ep_idx_cur, retries = pending.pop(done_ref)
+                try:
+                    res = ray.get(done_ref)
+                except ray.exceptions.RayError as exc:
+                    print(
+                        f"[train_fast_rl] Worker {wid} RayError on ep {ep_idx_cur} (retry={retries}): {exc!r}; respawning",
+                        flush=True,
+                    )
+                    try:
+                        ray.kill(rollout_workers[wid], no_restart=True)
+                    except Exception:
+                        pass
+                    rollout_workers[wid] = _spawn_worker(wid)
+                    if retries >= 4:
+                        raise
+                    re_fut = rollout_workers[wid].rollout.remote(
+                        weights_ref, spec_cur, ep_idx_cur, _ep_explore_eps(ep_idx_cur)
+                    )
+                    pending[re_fut] = (wid, spec_cur, ep_idx_cur, retries + 1)
+                    continue
                 completed += 1
 
                 packed_buf = res.get("packed_buffer")
@@ -917,6 +1289,7 @@ def train_fast_rl(
                             update_policy=do_policy_update,
                             old_col_lr_ratio=old_col_lr_ratio,
                             guide_reg_weight=guide_reg_weight,
+                            old_cols=old_cols,
                         )
                         p_losses.append(pl)
                         q_losses.append(ql)
@@ -948,18 +1321,21 @@ def train_fast_rl(
                         episodes,
                         stage_a_frac,
                         rng_sched,
-                        stage_a_pools,
-                        stage_b_pools,
+                        stage_a_pools=stage_a_pools,
+                        stage_b_pools=stage_b_pools,
+                        dataset=dataset,
+                        procthor_meta=procthor_meta,
                     )
                     fut = rollout_workers[wid].rollout.remote(
                         weights_ref, spec, next_ep_to_launch, _ep_explore_eps(next_ep_to_launch)
                     )
-                    pending[fut] = wid
+                    pending[fut] = (wid, spec, next_ep_to_launch, 0)
                     next_ep_to_launch += 1
 
                 m = res["metrics"]
                 elapsed_s = wall_offset_s + (time.perf_counter() - t0_wall)
                 global_ep = start_ep_offset + completed
+                min_ind_val = float(m.get("min_ind_explored_rate", m["mean_ind_explored_rate"]))
                 row = {
                     "episode": global_ep,
                     "stage": m["stage"],
@@ -970,12 +1346,14 @@ def train_fast_rl(
                     "steps": m["steps"],
                     "explored_rate": round(float(m["explored_rate"]), 5),
                     "mean_ind_explored_rate": round(float(m["mean_ind_explored_rate"]), 5),
+                    "min_ind_explored_rate": round(min_ind_val, 5),
                     "reward": round(float(m["reward"]), 4),
                     "max_travel_dist": round(float(m["max_travel_dist"]), 2),
                     "mean_travel_dist": round(float(m["mean_travel_dist"]), 2),
                     "overlap_ratio": round(float(m["overlap_ratio"]), 5),
                     "steps_to_95_coverage": int(m["steps_to_95_coverage"]),
                     "bits_per_step": round(float(m["bits_per_step"]), 2),
+                    "llm_calls": int(m.get("llm_calls", 0)),
                     "policy_loss": round(p_loss_val, 5),
                     "q_loss": round(q_loss_val, 5),
                     "entropy": round(ent_val, 5),
@@ -991,13 +1369,14 @@ def train_fast_rl(
                 log_every = 50 if episodes >= 1000 else 25
                 if completed % log_every == 0 or completed == critic_warmup_eps or completed == episodes:
                     mean_exp = float(np.mean([r["explored_rate"] for r in recent_metrics]))
+                    mean_min_ind = float(np.mean([r["min_ind_explored_rate"] for r in recent_metrics]))
                     mean_rew = float(np.mean([r["reward"] for r in recent_metrics]))
                     mean_dist = float(np.mean([r["max_travel_dist"] for r in recent_metrics]))
                     mean_s95 = float(np.mean([r["steps_to_95_coverage"] for r in recent_metrics]))
                     phase = "warmup" if not do_policy_update else m["stage"]
                     print(
                         f"[Ep {global_ep}/{start_ep_offset + episodes} | {phase} | {elapsed_s:.1f}s] "
-                        f"buf={buf_len} exp={mean_exp:.3f} rew={mean_rew:.2f} "
+                        f"buf={buf_len} exp={mean_exp:.3f} min_ind={mean_min_ind:.3f} rew={mean_rew:.2f} "
                         f"max_dist={mean_dist:.1f} s95={mean_s95:.1f} "
                         f"p_loss={p_loss_val:.4f} q_loss={q_loss_val:.4f} "
                         f"ent={ent_val:.3f} alpha={math.exp(float(log_alpha.item())):.4f}",
@@ -1005,10 +1384,11 @@ def train_fast_rl(
                     )
 
                 if completed % save_interval == 0 or completed == episodes:
+                    mean_min_ind = float(np.mean([r["min_ind_explored_rate"] for r in recent_metrics]))
                     mean_exp = float(np.mean([r["explored_rate"] for r in recent_metrics]))
                     mean_rew = float(np.mean([r["reward"] for r in recent_metrics]))
                     mean_dist = float(np.mean([r["max_travel_dist"] for r in recent_metrics]))
-                    score = mean_exp * 100.0 + mean_rew * 0.1 - mean_dist * 0.001
+                    score = mean_min_ind * 120.0 + mean_exp * 80.0 + mean_rew * 0.1 - mean_dist * 0.001
                     ckpt_payload = {
                         "policy_model": policy_net.state_dict(),
                         "q_net1_model": q_net1.state_dict(),
@@ -1020,8 +1400,13 @@ def train_fast_rl(
                         "log_alpha_optimizer": alpha_opt.state_dict(),
                         "episode": global_ep,
                         "stage": m["stage"],
+                        "dataset": dataset,
+                        "old_cols": list(old_cols),
+                        "warm_start_src_dim": warm_start_src_dim,
                         "mean_explored_rate_25": mean_exp,
+                        "mean_min_ind_explored_rate_25": mean_min_ind,
                         "mean_reward_25": mean_rew,
+                        "best_score": score,
                     }
                     torch.save(ckpt_payload, checkpoint_path)
                     if (completed >= min_best_ep and score > best_eval_score) or (
@@ -1036,6 +1421,8 @@ def train_fast_rl(
                 except Exception:
                     pass
             ray.shutdown()
+            if ray_tmp_dir:
+                shutil.rmtree(ray_tmp_dir, ignore_errors=True)
 
     total_wall_s = time.perf_counter() - t0_wall
     init_window = all_rows[: min(25, len(all_rows))]
@@ -1045,6 +1432,12 @@ def train_fast_rl(
         "wall_time_s": round(total_wall_s, 2),
         "init_explored_rate": float(np.mean([r["explored_rate"] for r in init_window])) if init_window else 0.0,
         "final_explored_rate": float(np.mean([r["explored_rate"] for r in final_window])) if final_window else 0.0,
+        "init_min_ind_explored_rate": (
+            float(np.mean([r["min_ind_explored_rate"] for r in init_window])) if init_window else 0.0
+        ),
+        "final_min_ind_explored_rate": (
+            float(np.mean([r["min_ind_explored_rate"] for r in final_window])) if final_window else 0.0
+        ),
         "init_reward": float(np.mean([r["reward"] for r in init_window])) if init_window else 0.0,
         "final_reward": float(np.mean([r["reward"] for r in final_window])) if final_window else 0.0,
         "init_max_travel_dist": float(np.mean([r["max_travel_dist"] for r in init_window])) if init_window else 0.0,
@@ -1055,8 +1448,12 @@ def train_fast_rl(
     return summary
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train Fast-RL policy for Bandlimit_fast_slow.")
+    parser.add_argument("--dataset", type=str, default="procthor", choices=["procthor", "dungeon"])
+    parser.add_argument("--procthor-split", type=str, default="train")
+    parser.add_argument("--procthor-min-rooms", type=int, default=4)
+    parser.add_argument("--procthor-limit", type=int, default=120)
     parser.add_argument("--episodes", type=int, default=300)
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -1070,26 +1467,31 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint-path",
         type=str,
-        default=os.path.join(_PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth"),
+        default=os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth"),
     )
     parser.add_argument(
         "--log-csv-path",
         type=str,
-        default=os.path.join(_PROJECT_ROOT, "results", "rl_training_log.csv"),
+        default=os.path.join(_PROJECT_ROOT, "results_v2", "rl_training_log.csv"),
     )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--append-log", action="store_true")
     parser.add_argument("--distant-prob", type=float, default=0.35)
     parser.add_argument("--reset-alpha", type=float, default=None)
     parser.add_argument("--warm-start-ir2", type=str, default=None)
+    parser.add_argument("--warm-start-fs", type=str, default=None)
     parser.add_argument("--critic-warmup-eps", type=int, default=0)
     parser.add_argument("--backbone-lr-scale", type=float, default=1.0)
     parser.add_argument("--old-col-lr-ratio", type=float, default=1.0)
     parser.add_argument("--warmup-explore-eps", type=float, default=0.22)
     parser.add_argument("--save-interval", type=int, default=80)
-    parser.add_argument("--done-thresh", type=float, default=0.97)
+    parser.add_argument("--done-thresh", type=float, default=0.95)
     parser.add_argument("--guide-reg-weight", type=float, default=0.0)
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     summary = train_fast_rl(
         episodes=args.episodes,
@@ -1109,6 +1511,7 @@ def main() -> None:
         distant_prob=args.distant_prob,
         reset_alpha=args.reset_alpha,
         warm_start_ir2=args.warm_start_ir2,
+        warm_start_fs=args.warm_start_fs,
         critic_warmup_eps=args.critic_warmup_eps,
         backbone_lr_scale=args.backbone_lr_scale,
         old_col_lr_ratio=args.old_col_lr_ratio,
@@ -1116,6 +1519,10 @@ def main() -> None:
         save_interval=args.save_interval,
         done_explored_thresh=args.done_thresh,
         guide_reg_weight=args.guide_reg_weight,
+        dataset=args.dataset,
+        procthor_split=args.procthor_split,
+        procthor_min_rooms=args.procthor_min_rooms,
+        procthor_limit=args.procthor_limit,
     )
     print("Training Summary:", summary)
 

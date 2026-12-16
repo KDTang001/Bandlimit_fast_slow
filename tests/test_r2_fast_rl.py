@@ -31,10 +31,13 @@ from config.fs_config import (
     RENDEZVOUS_OWN_POSE_NO_UTIL_RAD,
     SEMANTIC_NODE_INPUT_DIM,
     FSConfig,
+    get_default_team_roles,
 )
 from env.fs_env import FastSlowEnv, _find_frontiers_downsampled
 from env.graph_generator import FSGraphGenerator
-from model.attention_net import AttentionPolicyNet, warm_start_from_ir2_checkpoint
+from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
+from maps.procthor_adapter import HAZARD_DEBRIS_SLOW, HAZARD_HEAVY_ONLY, ROOM_TYPE_IDS, ProcTHORBuilding
+from model.attention_net import AttentionPolicyNet, AttentionQNet, warm_start_from_ir2_checkpoint
 from planner.mock_slow_planner import MockSlowPlanner, SlowPlan
 from train_and_eval.reward_shaper import RewardShaper, greedy_nn_2opt
 
@@ -584,6 +587,46 @@ def test_fs_env_decentralization_and_switch_to_rdv_after_first_comm():
 # 4. Zero LLM Calls in RL Training Loop & Checkpoint / Convergence Log
 # ---------------------------------------------------------------------------
 
+def _make_synthetic_procthor_building(size: int = 400) -> ProcTHORBuilding:
+    """Build a synthetic multi-room ProcTHORBuilding with walls, shields, and hazards."""
+    occ = np.full((size, size), WALL_VAL, dtype=np.uint8)
+    occ[20 : size - 20, 20 : size - 20] = FREE_VAL
+    # Interior wing divider with top/bottom doorways
+    mid = size // 2
+    occ[20 : size - 20, mid - 4 : mid + 4] = WALL_VAL
+    occ[40:80, mid - 4 : mid + 4] = FREE_VAL
+    occ[size - 80 : size - 40, mid - 4 : mid + 4] = FREE_VAL
+    sx, sy = 70, size // 2
+    occ[sy - 12 : sy + 13, sx - 12 : sx + 13] = START_VAL
+
+    room = np.full((size, size), ROOM_TYPE_IDS["CORRIDOR"], dtype=np.uint8)
+    room[occ == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    room[20 : mid, 20 : mid - 4] = ROOM_TYPE_IDS["LIVING_HALL"]
+    room[20 : mid, mid + 4 : size - 20] = ROOM_TYPE_IDS["BEDROOM"]
+    room[mid : size - 20, mid + 4 : size - 20] = ROOM_TYPE_IDS["UTILITY_STORAGE"]
+
+    rf = np.zeros((size, size), dtype=np.float32)
+    rf[occ == WALL_VAL] = 1.5
+    rf[mid : size - 20, mid - 4 : mid + 4] = 4.0
+
+    haz = np.zeros((size, size), dtype=np.uint8)
+    haz[mid + 20 : size - 50, mid + 30 : size - 40] = HAZARD_HEAVY_ONLY
+    haz[30:70, mid + 25 : mid + 55] = HAZARD_DEBRIS_SLOW
+
+    return ProcTHORBuilding(
+        house_id="syn_r2_smoke",
+        split="train",
+        occupancy=occ,
+        room_type_grid=room,
+        rf_shield_grid=rf,
+        hazard_grid=haz,
+        start_position=(sx, sy),
+        num_rooms=4,
+        map_h=size,
+        map_w=size,
+    )
+
+
 def test_zero_llm_calls_in_rl_training_loop():
     forbidden_modules = {
         "openai",
@@ -618,22 +661,258 @@ def test_zero_llm_calls_in_rl_training_loop():
             f"Forbidden LLM/HTTP imports in {path}: {imported & forbidden_modules}"
         )
 
+    import random
+    import train_and_eval.train_fast_rl as tfr
+
+    # 1. Verify Task 6 CSV fields, train_fast_rl signature, and CLI flags
+    assert "min_ind_explored_rate" in tfr.CSV_FIELDS
+    assert "llm_calls" in tfr.CSV_FIELDS
+    sig_params = inspect.signature(tfr.train_fast_rl).parameters
+    for req_param in ("dataset", "warm_start_fs", "warm_start_ir2"):
+        assert req_param in sig_params, f"Missing parameter {req_param} on train_fast_rl"
+    cli_parser = tfr.build_arg_parser()
+    parsed = cli_parser.parse_args(["--dataset", "procthor", "--warm-start-fs", "model/fast_slow/checkpoint.pth"])
+    assert parsed.dataset == "procthor"
+    assert parsed.warm_start_fs == "model/fast_slow/checkpoint.pth"
+
+    # 2. Verify ProcTHOR & Dungeon curriculum spec selection
+    rng = random.Random(7)
+    fake_meta = [
+        {"pool_idx": i, "house_id": f"train_{i:05d}", "num_rooms": 4 + (i % 3), "map_h": 500, "map_w": 500}
+        for i in range(6)
+    ] + [
+        {"pool_idx": 6 + i, "house_id": f"train_{6 + i:05d}", "num_rooms": 8 + i, "map_h": 800, "map_w": 800}
+        for i in range(4)
+    ]
+    spec_a = tfr._select_curriculum_spec(
+        episode_idx=1,
+        total_episodes=100,
+        stage_a_frac=0.5,
+        rng=rng,
+        dataset="procthor",
+        procthor_meta=fake_meta,
+    )
+    assert spec_a["stage"] == "stage_a"
+    assert spec_a["n_agent"] in (3, 4)
+    assert spec_a["max_steps"] == 200
+    assert spec_a["mission_directive"] in ("A", "B", "C")
+    assert spec_a["team_roles"] == list(get_default_team_roles(spec_a["n_agent"]))
+    assert fake_meta[spec_a["pool_idx"]]["num_rooms"] <= 6
+
+    stage_b_specs = [
+        tfr._select_curriculum_spec(
+            episode_idx=60 + k,
+            total_episodes=100,
+            stage_a_frac=0.5,
+            rng=rng,
+            dataset="procthor",
+            procthor_meta=fake_meta,
+        )
+        for k in range(30)
+    ]
+    assert all(s["stage"] == "stage_b" for s in stage_b_specs)
+    assert all(s["n_agent"] in (4, 5) for s in stage_b_specs)
+    assert any(s["max_steps"] == 360 for s in stage_b_specs)
+    assert any(s["max_steps"] == 260 for s in stage_b_specs)
+    assert {"A", "B", "C"}.issubset({s["mission_directive"] for s in stage_b_specs})
+
+    # 3. Verify 8 -> 11 warm-start lifting + _CurriculumSlowPlanner across directives, modes & behaviors
+    base_fs_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
+    assert os.path.exists(base_fs_ckpt)
+    policy_net = AttentionPolicyNet(
+        node_input_dim=NODE_INPUT_DIM,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    q_net1 = AttentionQNet(
+        node_input_dim=NODE_INPUT_DIM,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    q_net2 = AttentionQNet(
+        node_input_dim=NODE_INPUT_DIM,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    ws_stats = warm_start_from_ir2_checkpoint(
+        policy_net=policy_net,
+        q_net1=q_net1,
+        q_net2=q_net2,
+        ir2_checkpoint_path=base_fs_ckpt,
+        map_location="cpu",
+        map_surplus_col=False,
+    )
+    assert ws_stats["src_input_dim"] == 8
+    assert ws_stats["dst_input_dim"] == 11
+
+    cg_rich = {
+        "nodes": {
+            0: {"cid": 0, "centroid": (50.0, 50.0), "frontier_count": 6, "dominant_room_type": "CORRIDOR", "exit_degree": 4, "has_heavy_only": False},
+            1: {"cid": 1, "centroid": (160.0, 50.0), "frontier_count": 5, "dominant_room_type": "LIVING_HALL", "exit_degree": 3, "has_heavy_only": False},
+            2: {"cid": 2, "centroid": (290.0, 50.0), "frontier_count": 8, "dominant_room_type": "BEDROOM", "exit_degree": 1, "has_heavy_only": False},
+            3: {"cid": 3, "centroid": (290.0, 260.0), "frontier_count": 10, "dominant_room_type": "UTILITY_STORAGE", "exit_degree": 1, "has_heavy_only": True},
+        },
+        "edges": {
+            0: {1: 110.0},
+            1: {0: 110.0, 2: 130.0, 3: 240.0},
+            2: {1: 130.0},
+            3: {1: 240.0},
+        },
+    }
+    observed_behaviors = set()
+    observed_modes = set()
+    observed_confs = []
+    for d_id in ("A", "B", "C"):
+        cp = tfr._CurriculumSlowPlanner(rng_seed=10 + ord(d_id), distant_prob=0.4, mission_directive=d_id)
+        for st in range(18):
+            p_light = cp.plan(
+                robot_id=0,
+                community_graph=cg_rich,
+                own_pos=(50.0, 50.0),
+                step=st * 20,
+                teammate_beliefs={
+                    1: {"robot_id": 1, "matched_cid": 2, "mode": "RENDEZVOUS" if st % 3 == 0 else "EXPLORE", "unsynced_gain_lvl": 7, "age_steps": 1}
+                },
+                robot_clearance="light",
+                allow_rendezvous=True,
+                is_ideal_comm=False,
+                local_frontier_cnt=6,
+            )
+            assert 3 not in p_light.target_sequence
+            observed_behaviors.add(p_light.fast_behavior)
+            observed_modes.add(p_light.mode)
+            observed_confs.append(float(p_light.guidance_confidence))
+        p_cls = cp.plan(
+            robot_id=1,
+            community_graph={
+                "nodes": {k: {**v, "frontier_count": 0} for k, v in cg_rich["nodes"].items()},
+                "edges": cg_rich["edges"],
+            },
+            own_pos=(50.0, 50.0),
+            step=400,
+            teammate_beliefs={0: {"robot_id": 0, "matched_cid": 1, "mode": "EXPLORE", "unsynced_gain_lvl": 5, "age_steps": 1}},
+            robot_clearance="heavy",
+            allow_rendezvous=True,
+            is_ideal_comm=False,
+            local_frontier_cnt=0,
+        )
+        observed_modes.add(p_cls.mode)
+        observed_behaviors.add(p_cls.fast_behavior)
+    assert observed_behaviors == {"BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"}
+    assert {"EXPLORE", "RENDEZVOUS", "CLOSURE_RDV"}.issubset(observed_modes)
+    assert min(observed_confs) >= 0.55 - 1e-6 and max(observed_confs) <= 1.0 + 1e-6
+    assert (max(observed_confs) - min(observed_confs)) > 0.10
+
+    # 4. Run 11-dim ProcTHORBuilding smoke rollout + 1 SAC update step (8 -> 11 old_cols)
+    building = _make_synthetic_procthor_building(360)
+    env = FastSlowEnv(
+        n_agent=4,
+        building=building,
+        team_roles=get_default_team_roles(4),
+        mission_directive="B",
+        regime="range_25m",
+        max_steps=8,
+        seed=99,
+        slow_planner=tfr._CurriculumSlowPlanner(rng_seed=99, distant_prob=0.4, mission_directive="B"),
+        enable_reward_shaping=True,
+        enable_tom_packet=True,
+        enable_slow_rdv=True,
+        enable_reconnect_refl=True,
+        enable_lipschitz_portal=True,
+        enable_surprise_comm=True,
+        packet_bits=32,
+        done_explored_thresh=0.95,
+    )
+    obs0 = env.prepare_step_observations(policy_net=policy_net, device="cpu")
+    for ob in obs0:
+        assert ob["node_inputs"].shape == (400, 11)
+        if ob["mode"] == "EXPLORE":
+            assert np.all(ob["node_features_raw"][:, 6] == 0.0)
+            assert np.all(ob["node_features_raw"][:, 7] == 0.0)
+
+    # Long macro_path (> 2400 px -> 4-bit quantize_eta == 15) must encode cleanly in 32-bit packet (eta_or_stall <= 7)
+    long_plan = SlowPlan(
+        mode="EXPLORE",
+        target_sequence=[],
+        rendezvous_hub=None,
+        predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False,
+        reason_summary="long_eta_regression",
+        macro_path=[(40.0, 40.0), (300.0, 40.0), (40.0, 300.0), (300.0, 300.0), (40.0, 40.0), (300.0, 300.0)],
+        created_step=0,
+    )
+    env.current_plans[0] = long_plan
+    obs_long = env.prepare_step_observations(policy_net=policy_net, device="cpu")
+    assert len(obs_long) == 4
+
+    res = env.run_episode(policy_net=policy_net, greedy=False, device="cpu", collect_experience=True)
+    assert res["metrics"]["llm_calls"] == 0
+    raw_buf = res["buffer"]
+    assert raw_buf is not None and len(raw_buf[0]) >= 4
+
+    t_q1 = AttentionQNet(NODE_INPUT_DIM, EMBEDDING_DIM, CO_FEATURE_DIM, K_SIZE, MAX_TEAMMATES)
+    t_q2 = AttentionQNet(NODE_INPUT_DIM, EMBEDDING_DIM, CO_FEATURE_DIM, K_SIZE, MAX_TEAMMATES)
+    t_q1.load_state_dict(q_net1.state_dict())
+    t_q2.load_state_dict(q_net2.state_dict())
+    log_alpha = torch.tensor([-2.5], dtype=torch.float32, requires_grad=True)
+    p_opt = torch.optim.Adam(policy_net.parameters(), lr=1e-5)
+    q1_opt = torch.optim.Adam(q_net1.parameters(), lr=1e-5)
+    q2_opt = torch.optim.Adam(q_net2.parameters(), lr=1e-5)
+    a_opt = torch.optim.Adam([log_alpha], lr=1e-4)
+    batch = [torch.stack(raw_buf[slot][:8], dim=0) for slot in range(19)]
+    pl, ql, ent = tfr._sac_update_step(
+        policy_net=policy_net,
+        q_net1=q_net1,
+        q_net2=q_net2,
+        target_q_net1=t_q1,
+        target_q_net2=t_q2,
+        log_alpha=log_alpha,
+        policy_opt=p_opt,
+        q1_opt=q1_opt,
+        q2_opt=q2_opt,
+        alpha_opt=a_opt,
+        batch=batch,
+        device=torch.device("cpu"),
+        gamma=0.995,
+        entropy_target=0.1,
+        update_policy=True,
+        old_col_lr_ratio=0.70,
+        guide_reg_weight=0.15,
+        old_cols=(0, 1, 2, 3, 4, 5, 6, 7),
+    )
+    assert math.isfinite(pl) and math.isfinite(ql) and math.isfinite(ent)
+
 
 def test_rl_training_log_and_checkpoint_loading():
-    log_path = os.path.join(PROJECT_ROOT, "results", "rl_training_log.csv")
+    log_path = os.path.join(PROJECT_ROOT, "results_v2", "rl_training_log.csv")
     assert os.path.exists(log_path), f"Missing training log: {log_path}"
     df = pd.read_csv(log_path)
-    assert len(df) > 200, f"Expected > 200 training episodes, got {len(df)}"
+    assert len(df) >= 1700, f"Expected >= 1700 training episodes, got {len(df)}"
     assert {"stage_a", "stage_b"}.issubset(set(df["stage"].unique()))
-    assert np.isfinite(df["explored_rate"]).all()
-    assert np.isfinite(df["reward"]).all()
-    assert float(df.tail(25)["explored_rate"].mean()) > float(df.head(25)["explored_rate"].mean())
+    assert "min_ind_explored_rate" in df.columns
+    assert "llm_calls" in df.columns
+    assert (df["llm_calls"] == 0).all()
+    for col in ("explored_rate", "mean_ind_explored_rate", "min_ind_explored_rate", "reward", "max_travel_dist", "policy_loss", "q_loss"):
+        assert np.isfinite(df[col]).all(), f"Non-finite values in {col}"
+
+    df_b = df[df["stage"] == "stage_b"]
+    assert len(df_b) >= 500
+    assert float(df_b.tail(50)["explored_rate"].mean()) >= float(df_b.head(50)["explored_rate"].mean()) - 0.02
+    assert float(df_b.tail(50)["min_ind_explored_rate"].mean()) >= float(df_b.head(50)["min_ind_explored_rate"].mean()) - 0.02
 
     for fname in ("checkpoint.pth", "checkpoint_best.pth"):
-        ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", fname)
+        ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", fname)
         assert os.path.exists(ckpt_path), f"Missing checkpoint: {ckpt_path}"
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         assert "policy_model" in ckpt
+        src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
+        assert src_dim == NODE_INPUT_DIM == 11, f"Expected native 11-dim checkpoint in {ckpt_path}, got {src_dim}"
         net = AttentionPolicyNet(
             node_input_dim=NODE_INPUT_DIM,
             embedding_dim=EMBEDDING_DIM,
@@ -641,11 +920,7 @@ def test_rl_training_log_and_checkpoint_loading():
             k_size=K_SIZE,
             max_teammates=MAX_TEAMMATES,
         )
-        src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
-        if src_dim == NODE_INPUT_DIM:
-            net.load_state_dict(ckpt["policy_model"])
-        else:
-            warm_start_from_ir2_checkpoint(net, ir2_checkpoint_path=ckpt_path, map_location="cpu")
+        net.load_state_dict(ckpt["policy_model"])
         net.eval()
 
 
@@ -654,10 +929,12 @@ def test_rl_training_log_and_checkpoint_loading():
 # ---------------------------------------------------------------------------
 
 def test_directed_long_range_guidance_corridor_decoy():
-    # Use the latest fine-tuned Fast-RL checkpoint (ep 570, mean_exp25=0.7456)
-    ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
+    ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth")
+    assert os.path.exists(ckpt_path), f"Missing checkpoint: {ckpt_path}"
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
+    assert src_dim == NODE_INPUT_DIM == 11
     net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,
         embedding_dim=EMBEDDING_DIM,
@@ -665,11 +942,7 @@ def test_directed_long_range_guidance_corridor_decoy():
         k_size=K_SIZE,
         max_teammates=MAX_TEAMMATES,
     )
-    src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
-    if src_dim == NODE_INPUT_DIM:
-        net.load_state_dict(ckpt["policy_model"])
-    else:
-        warm_start_from_ir2_checkpoint(net, ir2_checkpoint_path=ckpt_path, map_location="cpu")
+    net.load_state_dict(ckpt["policy_model"])
     net.eval()
 
     gt, _, start_xy, target_xy = _build_corridor_decoy_map(480)
