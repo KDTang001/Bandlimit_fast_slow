@@ -154,9 +154,41 @@ def _extract_communities_and_adj(
     return communities, adj
 
 
+def _bfs_reachable(
+    start_cid: Optional[int],
+    communities: Dict[int, Dict[str, Any]],
+    adj: Dict[int, Dict[int, float]],
+    blocked_cids: Optional[Set[int]] = None,
+) -> Set[int]:
+    if not communities:
+        return set()
+    blocked = set(blocked_cids or ())
+    if start_cid is None or start_cid not in communities:
+        safe = {c for c in communities if c not in blocked}
+        return safe if safe else set(communities.keys())
+    if not any(adj.get(c) for c in communities):
+        safe = {c for c in communities if c not in blocked}
+        return safe if safe else set(communities.keys())
+    visited: Set[int] = {start_cid}
+    queue: List[int] = [start_cid]
+    head = 0
+    while head < len(queue):
+        u = queue[head]
+        head += 1
+        for v in adj.get(u, {}):
+            if v in communities and v not in visited and v not in blocked:
+                visited.add(v)
+                queue.append(v)
+    return visited
+
+
 def _dijkstra_all(
-    start_cid: int, communities: Dict[int, Dict[str, Any]], adj: Dict[int, Dict[int, float]]
+    start_cid: int,
+    communities: Dict[int, Dict[str, Any]],
+    adj: Dict[int, Dict[int, float]],
+    blocked_cids: Optional[Set[int]] = None,
 ) -> Tuple[Dict[int, float], Dict[int, Optional[int]]]:
+    blocked = set(blocked_cids or ())
     dist: Dict[int, float] = {start_cid: 0.0}
     prev: Dict[int, Optional[int]] = {start_cid: None}
     pq: List[Tuple[float, int]] = [(0.0, start_cid)]
@@ -165,6 +197,8 @@ def _dijkstra_all(
         if d > dist.get(u, float("inf")):
             continue
         for v, w in adj.get(u, {}).items():
+            if v not in communities or v in blocked:
+                continue
             nd = d + max(float(w), 1e-3)
             if nd < dist.get(v, float("inf")):
                 dist[v] = nd
@@ -182,8 +216,11 @@ def _astar_community_path(
 ) -> List[int]:
     if src_cid == dst_cid:
         return [src_cid]
+    blocked = set(blocked_cids or ())
     if src_cid not in communities or dst_cid not in communities:
-        return [dst_cid] if dst_cid in communities else []
+        return [dst_cid] if (dst_cid in communities and dst_cid not in blocked) else []
+    if dst_cid in blocked:
+        return [src_cid]
     dst_xy = communities[dst_cid]["centroid"]
     g_score: Dict[int, float] = {src_cid: 0.0}
     came_from: Dict[int, int] = {}
@@ -197,7 +234,6 @@ def _astar_community_path(
         )
     ]
     closed: Set[int] = set()
-    blocked = blocked_cids or set()
     while pq:
         _, u = heapq.heappop(pq)
         if u == dst_cid:
@@ -211,9 +247,9 @@ def _astar_community_path(
             continue
         closed.add(u)
         for v, w in adj.get(u, {}).items():
-            if v in closed:
+            if v in closed or v not in communities:
                 continue
-            if v in blocked and v != dst_cid and v != src_cid:
+            if v in blocked and v != src_cid:
                 continue
             tentative_g = g_score[u] + max(float(w), 1e-3)
             if tentative_g < g_score.get(v, float("inf")):
@@ -225,7 +261,7 @@ def _astar_community_path(
                 )
                 heapq.heappush(pq, (tentative_g + h, v))
     if blocked:
-        return _astar_community_path(src_cid, dst_cid, communities, adj, blocked_cids=None)
+        return [src_cid]
     return [src_cid, dst_cid]
 
 
@@ -397,16 +433,47 @@ def _parse_teammate_beliefs(
 def _accessible_and_blocked(
     communities: Dict[int, Dict[str, Any]],
     robot_clearance: str,
+    curr_cid: Optional[int] = None,
+    adj: Optional[Dict[int, Dict[int, float]]] = None,
 ) -> Tuple[List[int], Set[int]]:
-    """Split communities into accessible list and heavy_only blocked set for light clearance."""
+    """Split communities into safely reachable accessible list and heavy_only blocked set."""
+    if not communities:
+        return [], set()
     clr = str(robot_clearance or "heavy").strip().lower()
     if clr != "light":
+        if curr_cid is not None and adj is not None and curr_cid in communities:
+            reach = _bfs_reachable(curr_cid, communities, adj)
+            return (sorted(reach) if reach else list(communities.keys())), set()
         return list(communities.keys()), set()
-    blocked = {cid for cid, info in communities.items() if info.get("has_heavy_only", False)}
-    accessible = [cid for cid in communities if cid not in blocked]
-    if not accessible:
-        return list(communities.keys()), set()
-    return accessible, blocked
+
+    blocked = {
+        cid
+        for cid, info in communities.items()
+        if info.get("has_heavy_only", False) and cid != curr_cid
+    }
+    if curr_cid is not None and adj is not None and curr_cid in communities:
+        reachable = _bfs_reachable(curr_cid, communities, adj, blocked_cids=blocked)
+    else:
+        reachable = {c for c in communities if c not in blocked}
+
+    safe_pool = [cid for cid in sorted(reachable) if not communities[cid].get("has_heavy_only", False)]
+    if safe_pool:
+        return safe_pool, blocked
+
+    if curr_cid is not None and curr_cid in communities and not communities[curr_cid].get("has_heavy_only", False):
+        return [curr_cid], blocked
+
+    safe_all = [cid for cid in sorted(communities) if not communities[cid].get("has_heavy_only", False)]
+    if safe_all:
+        if curr_cid is not None and curr_cid in communities:
+            cx0, cy0 = communities[curr_cid]["centroid"]
+            nearest = min(
+                safe_all,
+                key=lambda c: math.hypot(communities[c]["centroid"][0] - cx0, communities[c]["centroid"][1] - cy0),
+            )
+            return [nearest], set()
+        return safe_all, set()
+    return (sorted(reachable) if reachable else list(communities.keys())), set()
 
 
 def _select_bridge_hub(
@@ -415,29 +482,38 @@ def _select_bridge_hub(
     communities: Dict[int, Dict[str, Any]],
     adj: Dict[int, Dict[int, float]],
     blocked_cids: Set[int],
+    accessible_cids: Optional[Sequence[int]] = None,
 ) -> int:
-    """Pick an accessible bridge hub (preferring high exit_degree near geodesic midpoint)."""
-    accessible = [c for c in communities if c not in blocked_cids] or list(communities.keys())
-    if tm_cid is None or tm_cid not in communities:
-        return curr_cid if curr_cid not in blocked_cids else accessible[0]
-    path = _astar_community_path(curr_cid, tm_cid, communities, adj, blocked_cids=blocked_cids)
-    safe_path = [c for c in path if c not in blocked_cids]
-    if len(safe_path) >= 3:
-        mid = len(safe_path) // 2
-        cands = safe_path[max(1, mid - 1) : min(len(safe_path), mid + 2)]
-        return int(
-            max(
-                cands,
-                key=lambda c: (
-                    int(communities[c].get("exit_degree", len(adj.get(c, {})))),
-                    -abs(safe_path.index(c) - mid),
-                ),
-            )
+    """Pick a safely reachable bridge hub (preferring high exit_degree near geodesic midpoint)."""
+    if accessible_cids:
+        accessible = list(accessible_cids)
+    else:
+        accessible, _ = _accessible_and_blocked(
+            communities,
+            "light" if blocked_cids else "heavy",
+            curr_cid=curr_cid,
+            adj=adj,
         )
-    if safe_path:
-        return int(safe_path[len(safe_path) // 2])
-    if tm_cid not in blocked_cids:
-        return int(tm_cid)
+    accessible_set = set(accessible)
+    if tm_cid is None or tm_cid not in communities:
+        return curr_cid if curr_cid in accessible_set else accessible[0]
+    if tm_cid in accessible_set:
+        path = _astar_community_path(curr_cid, tm_cid, communities, adj, blocked_cids=blocked_cids)
+        safe_path = [c for c in path if c in accessible_set]
+        if len(safe_path) >= 3:
+            mid = len(safe_path) // 2
+            cands = safe_path[max(1, mid - 1) : min(len(safe_path), mid + 2)]
+            return int(
+                max(
+                    cands,
+                    key=lambda c: (
+                        int(communities[c].get("exit_degree", len(adj.get(c, {})))),
+                        -abs(safe_path.index(c) - mid),
+                    ),
+                )
+            )
+        if safe_path:
+            return int(safe_path[len(safe_path) // 2])
     tx, ty = communities[tm_cid]["centroid"]
     return int(
         min(
@@ -466,7 +542,9 @@ def _order_and_expand_macro_path(
     if order_tsp and len(ordered) >= 2:
         cid_dijk_cache: Dict[int, Dict[int, float]] = {curr_cid: geo_dists}
         for cid in ordered:
-            cid_dijk_cache[cid], _ = _dijkstra_all(cid, communities, adj)
+            cid_dijk_cache[cid], _ = _dijkstra_all(
+                cid, communities, adj, blocked_cids=blocked_cids
+            )
 
         def _pair_dist(i: int, j: int, pt_i: Tuple[float, float], pt_j: Tuple[float, float]) -> float:
             src_c = curr_cid if i == 0 else ordered[i - 1]
@@ -497,7 +575,7 @@ def _order_and_expand_macro_path(
             for pt in sub_pts:
                 if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
                     macro_path.append(pt)
-        cur_node = target_cid
+        cur_node = seg[-1] if seg else cur_node
 
     if not macro_path:
         macro_path = [communities[ordered[0]]["centroid"]] if ordered else [pos_xy]
@@ -641,8 +719,11 @@ class MockSlowPlanner:
             return empty_plan
 
         curr_cid = _nearest_community(pos_xy, communities)
-        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
-        accessible_cids, blocked_cids = _accessible_and_blocked(communities, robot_clearance)
+        accessible_cids, blocked_cids = _accessible_and_blocked(
+            communities, robot_clearance, curr_cid=curr_cid, adj=adj
+        )
+        accessible_set = set(accessible_cids)
+        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj, blocked_cids=blocked_cids)
         teammate_list, teammate_target_cids, _ = _parse_teammate_beliefs(
             teammate_beliefs, robot_id=robot_id, communities=communities, step=step
         )
@@ -672,7 +753,9 @@ class MockSlowPlanner:
                 ),
             )
             tm_cid = best_tm.get("matched_cid")
-            hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+            hub_cid = _select_bridge_hub(
+                curr_cid, tm_cid, communities, adj, blocked_cids, accessible_cids=accessible_cids
+            )
             mode = "CLOSURE_RDV"
             rendezvous_hub = int(hub_cid)
             selected_cids = [rendezvous_hub]
@@ -691,10 +774,12 @@ class MockSlowPlanner:
                 tm_cid = best_tm.get("matched_cid")
                 if tm_cid is not None:
                     mode = "RENDEZVOUS"
-                    hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+                    hub_cid = _select_bridge_hub(
+                        curr_cid, tm_cid, communities, adj, blocked_cids, accessible_cids=accessible_cids
+                    )
                     rendezvous_hub = int(hub_cid)
                     selected_cids = [rendezvous_hub]
-                    if tm_cid != rendezvous_hub and tm_cid not in blocked_cids and communities[tm_cid]["frontier_count"] > 0:
+                    if tm_cid != rendezvous_hub and tm_cid in accessible_set and communities[tm_cid]["frontier_count"] > 0:
                         selected_cids.append(int(tm_cid))
                     reason_summary = (
                         f"active_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')} "
@@ -897,8 +982,11 @@ class HeuristicSlowPlanner:
             return empty_plan
 
         curr_cid = _nearest_community(pos_xy, communities)
-        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
-        accessible_cids, blocked_cids = _accessible_and_blocked(communities, robot_clearance)
+        accessible_cids, blocked_cids = _accessible_and_blocked(
+            communities, robot_clearance, curr_cid=curr_cid, adj=adj
+        )
+        accessible_set = set(accessible_cids)
+        geo_dists, _ = _dijkstra_all(curr_cid, communities, adj, blocked_cids=blocked_cids)
 
         # Combine HIGH_BW visible positions + 32-bit teammate packet intent beliefs
         visible_teammate_cids: Set[int] = set()
@@ -953,7 +1041,9 @@ class HeuristicSlowPlanner:
         reason_summary = ""
 
         if rdv_allowed and eff_local_fr == 0 and has_unsynced_peer and best_tm is not None:
-            hub_cid = _select_bridge_hub(curr_cid, best_tm.get("matched_cid"), communities, adj, blocked_cids)
+            hub_cid = _select_bridge_hub(
+                curr_cid, best_tm.get("matched_cid"), communities, adj, blocked_cids, accessible_cids=accessible_cids
+            )
             mode = "CLOSURE_RDV"
             rendezvous_hub = int(hub_cid)
             selected_cids = [rendezvous_hub]
@@ -974,10 +1064,12 @@ class HeuristicSlowPlanner:
             )
             if local_gain_hit or local_ratio_hit or stale_sync_hit or peer_rdv_hit:
                 tm_cid = best_tm.get("matched_cid")
-                if best_tm.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV") and tm_cid is not None and tm_cid not in blocked_cids:
+                if best_tm.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV") and tm_cid is not None and int(tm_cid) in accessible_set:
                     hub_cid = int(tm_cid)
                 else:
-                    hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+                    hub_cid = _select_bridge_hub(
+                        curr_cid, tm_cid, communities, adj, blocked_cids, accessible_cids=accessible_cids
+                    )
                 mode = "RENDEZVOUS"
                 rendezvous_hub = int(hub_cid)
                 selected_cids = [rendezvous_hub]

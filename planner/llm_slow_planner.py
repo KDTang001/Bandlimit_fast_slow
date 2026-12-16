@@ -78,7 +78,13 @@ def _normalize_forecast_label(val: Any) -> str:
 class SlowPlanSchema(BaseModel):
     unseen_branch_forecast: Dict[str, str] = Field(default_factory=dict)
     predicted_teammate_cleared: List[int] = Field(default_factory=list)
-    divergence_diagnosis: str = Field(default="none")
+    divergence_diagnosis: Literal[
+        "none",
+        "teammate_faster_than_expected",
+        "teammate_stalled_or_blocked",
+        "missed_rdv_timeout",
+        "overlap_risk",
+    ] = Field(default="none")
     mode: Literal["EXPLORE", "RENDEZVOUS", "CLOSURE_RDV"]
     fast_behavior: Literal["BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"] = Field(
         default="BALANCED_SWEEP"
@@ -137,7 +143,7 @@ class SlowPlanSchema(BaseModel):
     @field_validator("mode", mode="before")
     @classmethod
     def _val_mode(cls, v: Any) -> str:
-        s = str(v or "EXPLORE").strip().upper()
+        s = "" if v is None else str(v).strip().upper()
         if s in ("CLOSURE_RDV", "CLOSURE", "MERGE_CLOSURE"):
             return "CLOSURE_RDV"
         if s in ("RENDEZVOUS", "RDV"):
@@ -214,6 +220,7 @@ class SlowPlanResult:
     guidance_confidence: float = 0.8
     unseen_branch_forecast: Dict[str, str] = field(default_factory=dict)
     divergence_diagnosis: str = "none"
+    robot_clearance: str = "heavy"
 
 
 @dataclass
@@ -229,18 +236,23 @@ class RobotPlanRuntimeState:
     plan_version: int = 0
     fast_behavior: str = "BALANCED_SWEEP"
     guidance_confidence: float = 0.8
+    robot_clearance: str = "heavy"
 
 
 _SYSTEM_PROMPT = (
-    "Autonomous Decentralized Slow Planner using local semantic communities (<=25), 32-bit packets, and logs.\n"
-    "1. Branch forecast: use room (CORR/LIV/BED/KIT/BATH/OFF/UTIL), exits, fr, corr_fr to map frontier cids->SHALLOW_DEADEND|DEEP_WING|CORRIDOR_SPINE.\n"
-    "2. Role safety: obey mission.directive. Keep clearance='light' (SCOUT) out of hvy=1 rooms; mind rf.\n"
-    "3. Mode & fast_behavior: EXPLORE chains 1..3 reachable unclaimed frontier cids (BACKBONE_FAST=corridors/transit, BALANCED_SWEEP=normal, THOROUGH_CLOSURE=dead-ends). "
-    "RENDEZVOUS syncs unsynced peers at a reachable hub. CLOSURE_RDV merges maps when local_frontier_cnt==0 (or accessible frontiers=0) & stale_peers_count>0 (unless allow_rendezvous=false).\n"
-    "4. ToM: scale guidance_confidence [0.2,1.0]; infer predicted_teammate_cleared (never mark 'unclr' done); divergence_diagnosis in {none,teammate_faster_than_expected,teammate_stalled_or_blocked,missed_rdv_timeout,overlap_risk}.\n"
-    "5. Strict JSON: {\"unseen_branch_forecast\":{\"C0\":\"CORRIDOR_SPINE\"},\"predicted_teammate_cleared\":{\"1\":[\"C2\"]},\"divergence_diagnosis\":\"none\","
-    "\"mode\":\"EXPLORE\"|\"RENDEZVOUS\"|\"CLOSURE_RDV\",\"fast_behavior\":\"BACKBONE_FAST\"|\"BALANCED_SWEEP\"|\"THOROUGH_CLOSURE\","
-    "\"guidance_confidence\":0.85,\"target_sequence\":[int],\"rendezvous_hub\":int|null,\"switch_to_rdv_after_first_comm\":bool,\"reason_summary\":\"<=50c\"}."
+    "Slow Planner(<=25 comms,32b pkts).\n"
+    "Comms: cid+R(C/L/B/K/T/O/U/?=CORR/LIV/BED/KIT/BATH/OFF/UTIL/UNK) d(10px) f(fr/cfr) e(exits) r(rf>=4) v(vis) HVY DEB c(clm) >adj.\n"
+    "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] [b<bias>] a<age>.\n"
+    "1.Forecast<=3 fr cids->SHALLOW_DEADEND|DEEP_WING|CORRIDOR_SPINE.\n"
+    "2.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
+    "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end); "
+    "RENDEZVOUS=sync@hub; CLOSURE_RDV=merge if local_fr==0&stale_p>0&allow_rdv.\n"
+    "4.conf[0.2,1]; predicted_teammate_cleared=[int](never 'unclr').\n"
+    "JSON:{\"unseen_branch_forecast\":{\"C0\":\"CORRIDOR_SPINE\"},\"predicted_teammate_cleared\":[int],"
+    "\"divergence_diagnosis\":\"none|teammate_faster_than_expected|teammate_stalled_or_blocked|missed_rdv_timeout|overlap_risk\","
+    "\"mode\":\"EXPLORE|RENDEZVOUS|CLOSURE_RDV\",\"fast_behavior\":\"BACKBONE_FAST|BALANCED_SWEEP|THOROUGH_CLOSURE\","
+    "\"guidance_confidence\":0.85,\"target_sequence\":[int],\"rendezvous_hub\":int|null,"
+    "\"switch_to_rdv_after_first_comm\":false,\"reason_summary\":\"<=40c\"}"
 )
 
 
@@ -293,15 +305,20 @@ _STEP0_PROTOCOL_HINT = (
 
 
 def _approx_qwen_tokens(text: str) -> int:
-    """Calibrated Qwen2.5 BPE token estimator (1 token/digit + BPE word/punct estimate)."""
+    """Calibrated Qwen2.5/DeepSeek BPE token estimator (1 token/digit + BPE word/punct estimate)."""
     if not text:
         return 0
     digits = sum(1 for ch in text if ch.isdigit())
     non_digit = re.sub(r"\d", " ", text)
     toks = digits
     for tok in re.findall(r"[A-Za-z_]+|[^\sA-Za-z_]+", non_digit):
-        if tok.replace("_", "").isalpha():
-            toks += max(1, (len(tok) + 5) // 6)
+        if "_" in tok:
+            parts = [p for p in tok.split("_") if p]
+            toks += max(1, sum(max(1, (len(p) + 4) // 5) for p in parts))
+        elif tok.isupper():
+            toks += max(1, (len(tok) + 3) // 4)
+        elif tok.isalpha():
+            toks += max(1, (len(tok) + 4) // 5)
         else:
             toks += max(1, (len(tok) + 2) // 3)
     return toks
@@ -350,6 +367,7 @@ def _extract_graph_structures(
             has_debris = bool(item.get("has_debris", False))
             corr_open_fr = int(item.get("corridor_open_frontiers", 0))
             known_free_m2 = float(item.get("known_free_m2", 0.0))
+            member_coords = item.get("member_coords", [])
         else:
             cid = int(getattr(item, "cid", getattr(item, "id", idx)))
             centroid = getattr(item, "centroid", (0.0, 0.0))
@@ -364,6 +382,7 @@ def _extract_graph_structures(
             has_debris = bool(getattr(item, "has_debris", False))
             corr_open_fr = int(getattr(item, "corridor_open_frontiers", 0))
             known_free_m2 = float(getattr(item, "known_free_m2", 0.0))
+            member_coords = getattr(item, "member_coords", [])
 
         arr = np.asarray(centroid, dtype=np.float64).reshape(-1)
         cx = float(arr[0]) if arr.size >= 1 else 0.0
@@ -381,6 +400,7 @@ def _extract_graph_structures(
             "has_debris": has_debris,
             "corridor_open_frontiers": corr_open_fr,
             "known_free_m2": known_free_m2,
+            "member_coords": list(member_coords or []),
         }
         adj[cid] = [int(n) for n in (neighbors or []) if int(n) != cid]
 
@@ -436,29 +456,105 @@ def _extract_graph_structures(
     return comms, adj
 
 
-def _bfs_reachable(start_cid: Optional[int], comms: Dict[int, Any], adj: Dict[int, List[int]]) -> Set[int]:
+def _bfs_reachable(
+    start_cid: Optional[int],
+    comms: Dict[int, Any],
+    adj: Dict[int, List[int]],
+    blocked_cids: Optional[Set[int]] = None,
+) -> Set[int]:
     if not comms:
         return set()
+    blocked = set(blocked_cids or ())
     if start_cid is None or start_cid not in comms:
-        return set(comms.keys())
-    # If graph has no edges at all yet (early episode), treat all communities as reachable
+        safe = {c for c in comms if c not in blocked}
+        return safe if safe else set(comms.keys())
+    # If graph has no edges at all yet (early episode), treat all non-blocked communities as reachable
     if not any(adj.get(c) for c in comms):
-        return set(comms.keys())
+        safe = {c for c in comms if c not in blocked}
+        return safe if safe else set(comms.keys())
     visited: Set[int] = {start_cid}
     q: deque[int] = deque([start_cid])
     while q:
         cur = q.popleft()
         for nbr in adj.get(cur, []):
-            if nbr in comms and nbr not in visited:
+            if nbr in comms and nbr not in visited and nbr not in blocked:
                 visited.add(nbr)
                 q.append(nbr)
     return visited
+
+
+def _resolve_clearance_reachability(
+    curr_cid: Optional[int],
+    own_pos: Tuple[float, float],
+    comms: Dict[int, Dict[str, Any]],
+    adj: Dict[int, List[int]],
+    robot_clearance: str,
+) -> Tuple[Set[int], Set[int]]:
+    """Compute safely accessible communities and blocked heavy_only communities."""
+    if not comms:
+        return set(), set()
+    clr = str(robot_clearance or "heavy").strip().lower()
+    if clr != "light":
+        reachable = _bfs_reachable(curr_cid, comms, adj) or set(comms.keys())
+        return reachable, set()
+
+    blocked_cids = {
+        c for c, info in comms.items() if info.get("has_heavy_only", False) and c != curr_cid
+    }
+    reachable = _bfs_reachable(curr_cid, comms, adj, blocked_cids=blocked_cids)
+    if not reachable:
+        reachable = {c for c in comms if c not in blocked_cids} or set(comms.keys())
+
+    safe_pool = {c for c in reachable if not comms[c].get("has_heavy_only", False)}
+    if safe_pool:
+        return safe_pool, blocked_cids
+
+    if curr_cid is not None and curr_cid in comms and not comms[curr_cid].get("has_heavy_only", False):
+        return {curr_cid}, blocked_cids
+
+    safe_all = {c for c in comms if not comms[c].get("has_heavy_only", False)}
+    if safe_all:
+        cx0, cy0 = comms[curr_cid]["centroid"] if (curr_cid is not None and curr_cid in comms) else own_pos
+        nearest_safe = min(
+            safe_all,
+            key=lambda c: math.hypot(comms[c]["centroid"][0] - cx0, comms[c]["centroid"][1] - cy0),
+        )
+        return {nearest_safe}, set()
+    return set(reachable), set()
+
+
+def _extract_blocked_global_points(
+    community_graph: Any,
+    comms: Dict[int, Dict[str, Any]],
+    blocked_cids: Set[int],
+) -> Set[Tuple[int, int]]:
+    pts: Set[Tuple[int, int]] = set()
+    if not blocked_cids:
+        return pts
+    for cid in blocked_cids:
+        info = comms.get(cid)
+        if not info:
+            continue
+        for pt in info.get("member_coords", ()):
+            if len(pt) >= 2:
+                pts.add((int(round(pt[0])), int(round(pt[1]))))
+        cx, cy = info["centroid"]
+        pts.add((int(round(cx)), int(round(cy))))
+    n2c = getattr(community_graph, "node_to_cid", None)
+    if isinstance(n2c, dict):
+        for pt, cid in n2c.items():
+            if int(cid) in blocked_cids and len(pt) >= 2:
+                pts.add((int(round(pt[0])), int(round(pt[1]))))
+    return pts
 
 
 def _astar_on_global_graph(
     start_xy: Tuple[float, float],
     goal_xy: Tuple[float, float],
     global_graph: Any,
+    blocked_pts: Optional[Set[Tuple[int, int]]] = None,
+    blocked_cids: Optional[Set[int]] = None,
+    comms: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Optional[List[Tuple[float, float]]]:
     """Run A* on local global_graph (native Graph or networkx.Graph) between nearest nodes."""
     if global_graph is None:
@@ -488,6 +584,25 @@ def _astar_on_global_graph(
     g_idx = int(np.argmin(np.sum((coords[:, :2] - np.asarray(goal_xy)) ** 2, axis=1)))
     s_node = tuple(nodes_list[s_idx])
     g_node = tuple(nodes_list[g_idx])
+
+    def _is_blocked_gnode(node: Tuple[Any, ...]) -> bool:
+        if not blocked_cids and not blocked_pts:
+            return False
+        pt_i = (int(round(float(node[0]))), int(round(float(node[1]))))
+        if blocked_pts and pt_i in blocked_pts:
+            return True
+        if blocked_cids and comms:
+            nx_f, ny_f = float(node[0]), float(node[1])
+            nearest_c = min(
+                comms.keys(),
+                key=lambda c: (comms[c]["centroid"][0] - nx_f) ** 2 + (comms[c]["centroid"][1] - ny_f) ** 2,
+            )
+            if nearest_c in blocked_cids:
+                return True
+        return False
+
+    if (blocked_cids or blocked_pts) and g_node != s_node and _is_blocked_gnode(g_node):
+        return None
 
     if s_node == g_node:
         return [(float(s_node[0]), float(s_node[1]))]
@@ -526,6 +641,8 @@ def _astar_on_global_graph(
         for nxt, w in _neighbors(cur):
             if nxt in closed:
                 continue
+            if nxt != s_node and _is_blocked_gnode(nxt):
+                continue
             cand = g_cost[cur] + w
             if cand < g_cost.get(nxt, float("inf")):
                 g_cost[nxt] = cand
@@ -539,10 +656,12 @@ def _dijkstra_community_dists(
     start_cid: Optional[int],
     comms: Dict[int, Dict[str, Any]],
     adj: Dict[int, List[int]],
+    blocked_cids: Optional[Set[int]] = None,
 ) -> Dict[int, float]:
     """Compute exact shortest geodesic distances on G_{g,i} from start_cid."""
     if start_cid is None or start_cid not in comms:
         return {}
+    blocked = set(blocked_cids or ())
     pq: List[Tuple[float, int]] = [(0.0, start_cid)]
     dist: Dict[int, float] = {start_cid: 0.0}
     while pq:
@@ -551,7 +670,7 @@ def _dijkstra_community_dists(
             continue
         ux, uy = comms[u]["centroid"]
         for v in adj.get(u, []):
-            if v not in comms:
+            if v not in comms or v in blocked:
                 continue
             vx, vy = comms[v]["centroid"]
             w = math.hypot(vx - ux, vy - uy)
@@ -703,7 +822,9 @@ def _shortest_community_path_safe(
     if start_cid == goal_cid:
         return [start_cid]
     if start_cid not in comms or goal_cid not in comms:
-        return [goal_cid] if goal_cid in comms else []
+        return [goal_cid] if (goal_cid in comms and goal_cid not in blocked_cids) else []
+    if goal_cid in blocked_cids:
+        return [start_cid]
     pq: List[Tuple[float, int]] = [(0.0, start_cid)]
     dist: Dict[int, float] = {start_cid: 0.0}
     parent: Dict[int, int] = {start_cid: start_cid}
@@ -724,7 +845,7 @@ def _shortest_community_path_safe(
         for v in adj.get(u, []):
             if v not in comms:
                 continue
-            if v in blocked_cids and v != goal_cid and v != start_cid:
+            if v in blocked_cids and v != start_cid:
                 continue
             vx, vy = comms[v]["centroid"]
             w = math.hypot(vx - ux, vy - uy)
@@ -733,7 +854,7 @@ def _shortest_community_path_safe(
                 dist[v] = nd
                 parent[v] = u
                 heapq.heappush(pq, (nd, v))
-    return _shortest_community_path(start_cid, goal_cid, comms, adj)
+    return [start_cid]
 
 
 class LLMSlowPlanner:
@@ -745,7 +866,7 @@ class LLMSlowPlanner:
         model_name: str = "Qwen/Qwen2.5-7B-Instruct",
         timeout_sec: float = 15.0,
         temperature: float = 0.1,
-        max_tokens: int = 240,
+        max_tokens: int = 420,
         allow_rendezvous: bool = True,
         token_budget_min: int = 700,
         token_budget_max: int = 1200,
@@ -760,7 +881,7 @@ class LLMSlowPlanner:
             model_name = str(getattr(config, "model_name", model_name))
             timeout_sec = float(getattr(config, "request_timeout_s", timeout_sec))
             temperature = float(getattr(config, "temperature", temperature))
-            max_tokens = max(int(getattr(config, "max_tokens", max_tokens)), 200)
+            max_tokens = max(int(getattr(config, "max_tokens", max_tokens)), 400)
             token_budget_min = max(700, int(getattr(config, "prompt_token_min", token_budget_min)))
             token_budget_max = max(1200, int(getattr(config, "prompt_token_max", token_budget_max)))
         self.base_url = base_url.rstrip("/")
@@ -902,8 +1023,17 @@ class LLMSlowPlanner:
                 }
             )
 
-        # Decentralized geodesic distances on G_{g,i} from curr_cid
-        geo_dists = _dijkstra_community_dists(curr_cid, comms, adj)
+        # Decentralized geodesic distances on G_{g,i} from curr_cid (respecting clearance)
+        _, prompt_blocked_cids = _resolve_clearance_reachability(
+            curr_cid=curr_cid,
+            own_pos=own_pos,
+            comms=comms,
+            adj=adj,
+            robot_clearance=clearance_str,
+        )
+        geo_dists = _dijkstra_community_dists(
+            curr_cid, comms, adj, blocked_cids=prompt_blocked_cids
+        )
 
         def _comm_dist(cid: int) -> float:
             if cid in geo_dists:
@@ -916,10 +1046,10 @@ class LLMSlowPlanner:
         if isinstance(raw_div_log, (list, tuple)):
             div_clean = [str(x)[:64] for x in raw_div_log][-5:]
         else:
-            div_clean = [
-                m for m in mems_clean
-                if ("ToM" in m or "MissRDV" in m or "Blk" in m or "RF" in m or "CLOSURE" in m)
-            ]
+            div_clean = []
+        if div_clean:
+            div_seen = set(div_clean)
+            mems_clean = [m for m in mems_clean if m not in div_seen]
 
         step_val = int(self_state.get("step", 0))
         last_sync_val = int(self_state.get("last_sync_step", 0))
@@ -948,28 +1078,48 @@ class LLMSlowPlanner:
         rssi_summary = self_state.get("rssi_summary", {})
 
         compact_mission = {
-            "directive": mission_directive,
+            "dir": mission_directive,
             "role": role_str,
-            "clearance": clearance_str,
-            "allow_rendezvous": bool(self.allow_rendezvous and (not is_ideal_comm)),
+            "clr": clearance_str,
+            "allow_rdv": bool(self.allow_rendezvous and (not is_ideal_comm)),
         }
         compact_self = {
-            "robot_id": int(self_state.get("robot_id", 0)),
-            "curr_cid": curr_cid,
-            "known_free_m2": known_free_m2,
-            "local_frontier_cnt": local_frontier_cnt,
-            "unsynced_gain": unsynced_val,
-            "steps_since_last_high_bw_sync": steps_since_hbw,
-            "stale_peers_count": stale_peers_cnt,
-            "rssi_summary": rssi_summary,
+            "rid": int(self_state.get("robot_id", 0)),
+            "cid": curr_cid,
+            "kf_m2": known_free_m2,
+            "local_fr": local_frontier_cnt,
+            "unsync": unsynced_val,
+            "hbw_ago": steps_since_hbw,
+            "stale_p": stale_peers_cnt,
+            "rssi": rssi_summary,
             "mode": curr_mode,
             "step": step_val,
+        }
+
+        room_abbr = {
+            "CORRIDOR": "C",
+            "LIVING_HALL": "L",
+            "BEDROOM": "B",
+            "KITCHEN": "K",
+            "BATHROOM": "T",
+            "OFFICE_STUDY": "O",
+            "UTILITY_STORAGE": "U",
+            "UNKNOWN": "?",
+        }
+        anom_abbr = {
+            "none": "",
+            "blocked_heavy": "blk_hvy",
+            "deep_wing": "deep",
+            "heavy_rf_shield": "rf_shld",
+            "stall_need_assist": "stall",
+            "local_frontiers_cleared": "fr0",
         }
 
         def _render_user(
             max_comms: int,
             adj_cap: int = 2,
             compact_dir: bool = False,
+            note_cap: Optional[int] = None,
         ) -> str:
             selected = self._select_top_communities(
                 comms=comms,
@@ -979,83 +1129,72 @@ class LLMSlowPlanner:
                 max_count=max_comms,
             )
             kept_ids = {c["cid"] for c in selected}
-            room_abbr = {
-                "CORRIDOR": "CORR",
-                "LIVING_HALL": "LIV",
-                "BEDROOM": "BED",
-                "KITCHEN": "KIT",
-                "BATHROOM": "BATH",
-                "OFFICE_STUDY": "OFF",
-                "UTILITY_STORAGE": "UTIL",
-                "UNKNOWN": "UNK",
-            }
-            comm_rows = []
+            comm_rows: List[str] = []
             for c in selected:
                 cid = c["cid"]
                 nbrs = [n for n in adj.get(cid, []) if n in kept_ids][:adj_cap]
-                cx, cy = c["centroid"]
                 exits = int(c.get("exit_degree", 0)) or len(adj.get(cid, []))
                 rt_raw = str(c.get("dominant_room_type", "UNKNOWN"))
-                rt_str = room_abbr.get(rt_raw, rt_raw[:4])
-                comm_rows.append(
-                    [
-                        cid,
-                        rt_str,
-                        [int(round(cx)), int(round(cy))],
-                        int(round(_comm_dist(cid))),
-                        int(c["frontier_count"]),
-                        int(c.get("corridor_open_frontiers", 0)),
-                        exits,
-                        int(round(float(c.get("mean_rf_shield", 0.0)) * 10.0)),
-                        1 if c.get("has_heavy_only", False) else 0,
-                        1 if c.get("has_debris", False) else 0,
-                        int(round(float(c["visited_ratio"]) * 10.0)),
-                        int(claim_counts.get(cid, 0)),
-                        nbrs,
-                    ]
-                )
-
-            mate_rows = [
-                [
-                    m["rid"],
-                    m["role"][:3],
-                    m["mode"][:3],
-                    m["cid"],
-                    m["gain_lvl"],
-                    m["known_free_lvl"],
-                    m["eta_or_stall"],
-                    m["anomaly"][:12],
-                    m["speed_bias"],
-                    m["age"],
+                rt_str = room_abbr.get(rt_raw, rt_raw[:1] or "?")
+                parts = [
+                    f"{cid}{rt_str}",
+                    f"d{int(round(_comm_dist(cid) / 10.0))}",
                 ]
-                for m in mates_clean
-            ]
+                fr_val = int(c["frontier_count"])
+                cfr_val = int(c.get("corridor_open_frontiers", 0))
+                if fr_val > 0:
+                    parts.append(f"f{fr_val}/{cfr_val}" if cfr_val > 0 else f"f{fr_val}")
+                parts.append(f"e{exits}")
+                rf10 = int(round(float(c.get("mean_rf_shield", 0.0)) * 10.0))
+                if rf10 >= 4:
+                    parts.append(f"r{rf10}")
+                vis10 = int(round(float(c["visited_ratio"]) * 10.0))
+                if vis10 > 0:
+                    parts.append(f"v{vis10}")
+                if c.get("has_heavy_only", False):
+                    parts.append("HVY")
+                if c.get("has_debris", False):
+                    parts.append("DEB")
+                clm_val = int(claim_counts.get(cid, 0))
+                if clm_val > 0:
+                    parts.append(f"c{clm_val}")
+                nbr_str = ",".join(str(n) for n in nbrs)
+                row_s = " ".join(parts) + (f">{nbr_str}" if nbr_str else "")
+                comm_rows.append(row_s)
+
+            mate_rows: List[str] = []
+            for m in mates_clean:
+                cid_tag = f"C{m['cid']}" if m["cid"] is not None else "C?"
+                m_parts = [
+                    f"R{m['rid']}:{m['role'][:3]}",
+                    m["mode"][:3],
+                    cid_tag,
+                    f"g{m['gain_lvl']}",
+                    f"k{m['known_free_lvl']}",
+                    f"e{m['eta_or_stall']}",
+                ]
+                a_tag = anom_abbr.get(m["anomaly"], m["anomaly"][:8])
+                if a_tag:
+                    m_parts.append(a_tag)
+                if abs(m["speed_bias"] - 1.0) >= 0.01:
+                    m_parts.append(f"b{m['speed_bias']:.2f}")
+                m_parts.append(f"a{m['age']}")
+                mate_rows.append(" ".join(m_parts))
+
             mission_payload = dict(compact_mission)
-            if compact_dir and len(mission_payload["directive"]) > 75:
-                mission_payload["directive"] = mission_payload["directive"][:75]
+            if compact_dir and len(mission_payload["dir"]) > 75:
+                mission_payload["dir"] = mission_payload["dir"][:75]
+
+            div_out = [d[:note_cap] for d in div_clean] if note_cap else div_clean
+            mem_out = [m[:note_cap] for m in mems_clean] if note_cap else mems_clean
+
             state_obj: Dict[str, Any] = {
                 "mission": mission_payload,
                 "self_state": compact_self,
-                "semantic_communities_schema": [
-                    "cid",
-                    "room",
-                    "xy",
-                    "dist",
-                    "fr",
-                    "corr_fr",
-                    "exits",
-                    "rf10",
-                    "hvy",
-                    "deb",
-                    "vis10",
-                    "clm",
-                    "adj",
-                ],
                 "semantic_communities": comm_rows,
-                "teammate_schema": ["rid", "role", "mode", "cid", "gain", "kfree", "eta", "anom", "bias", "age"],
                 "teammate_beliefs": mate_rows,
-                "divergence_log": div_clean,
-                "reflection_memories": mems_clean,
+                "divergence_log": div_out,
+                "reflection_memories": mem_out,
             }
             state_json = json.dumps(state_obj, separators=(",", ":"), ensure_ascii=False)
             return f"STATE_JSON:{state_json}"
@@ -1068,15 +1207,26 @@ class LLMSlowPlanner:
         ]
         est = self.estimate_prompt_tokens(messages)
 
-        upper_trim_margin = 180 if not self._is_local else 75
+        upper_trim_margin = 55 if not self._is_local else 55
         if est > self.token_budget_max - upper_trim_margin:
             user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True)
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
-        while est > self.token_budget_max - upper_trim_margin and max_comms > 8:
+        if est > self.token_budget_max - upper_trim_margin:
+            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
+            messages[1]["content"] = user_msg
+            est = self.estimate_prompt_tokens(messages)
+
+        while est > self.token_budget_max - upper_trim_margin and max_comms > 18:
             max_comms -= 1
-            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True)
+            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
+            messages[1]["content"] = user_msg
+            est = self.estimate_prompt_tokens(messages)
+
+        while est > self.token_budget_max - upper_trim_margin and max_comms > 12:
+            max_comms -= 1
+            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=40)
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
@@ -1084,11 +1234,14 @@ class LLMSlowPlanner:
         if est < self.token_budget_min + 45:
             pad_clauses = [
                 "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids from semantic_communities;",
-                "(b) forecast unseen branches via corr_fr and exits (CORRIDOR_SPINE vs SHALLOW_DEADEND);",
-                "(c) keep light clearance out of hvy=1 rooms and choose THOROUGH_CLOSURE or CLOSURE_RDV when local_frontier_cnt==0;",
-                "(d) calibrate guidance_confidence in [0.2,1.0] against peer age, rssi_summary, and divergence_log;",
+                "(b) forecast unseen branches via room R, exits e, frontiers f, and corridor open frontiers cfr (CORRIDOR_SPINE vs SHALLOW_DEADEND);",
+                "(c) keep light SCOUT clearance out of HVY rooms/bridges and choose THOROUGH_CLOSURE or CLOSURE_RDV when local_frontier_cnt==0;",
+                "(d) calibrate guidance_confidence in [0.2,1.0] against peer age, rssi, and divergence_log;",
                 "(e) diversify initial frontier branches across teammates to minimize redundant travel and overlap;",
-                "(f) prefer nearest unclaimed frontier-rich hubs when all local regions are balanced.",
+                "(f) prefer nearest unclaimed frontier-rich hubs when all local regions are balanced;",
+                "(g) select RENDEZVOUS when unsynced peer gains and steps_since_hbw_sync indicate stale map divergence;",
+                "(h) never mark any 'unclr' community from reflection_memories as cleared in predicted_teammate_cleared;",
+                "(i) align fast_behavior to room topology: BACKBONE_FAST for multi-exit corridors, THOROUGH_CLOSURE for enclosed rooms.",
             ]
             extra = ""
             for clause in pad_clauses:
@@ -1153,15 +1306,13 @@ class LLMSlowPlanner:
             )
             return fixed, (fixed.model_dump() != raw_plan.model_dump())
 
-        reachable = _bfs_reachable(curr_cid, comms, adj)
-        if not reachable:
-            reachable = set(comms.keys())
-
-        if clr == "light":
-            safe_pool = {c for c in reachable if not comms[c].get("has_heavy_only", False)}
-            accessible = safe_pool if safe_pool else set(reachable)
-        else:
-            accessible = set(reachable)
+        accessible, blocked_cids = _resolve_clearance_reachability(
+            curr_cid=curr_cid,
+            own_pos=own_pos,
+            comms=comms,
+            adj=adj,
+            robot_clearance=clr,
+        )
 
         teammate_targets: Set[int] = set()
         best_mate_cid: Optional[int] = None
@@ -1187,7 +1338,9 @@ class LLMSlowPlanner:
                 valid_seq.append(c_int)
                 seen.add(c_int)
 
-        geo_dists_rep = _dijkstra_community_dists(curr_cid, comms, adj)
+        geo_dists_rep = _dijkstra_community_dists(
+            curr_cid, comms, adj, blocked_cids=blocked_cids
+        )
 
         def _rep_dist(c: int) -> float:
             if c in geo_dists_rep:
@@ -1283,11 +1436,21 @@ class LLMSlowPlanner:
         beh = str(fast_behavior or "BALANCED_SWEEP").strip().upper()
         mode_up = str(mode or "EXPLORE").strip().upper()
         clr = str(robot_clearance or "heavy").strip().lower()
-        blocked_cids = (
-            {c for c, info in comms.items() if info.get("has_heavy_only", False)}
-            if clr == "light"
-            else set()
+        accessible_tsp, blocked_cids = _resolve_clearance_reachability(
+            curr_cid=curr_cid,
+            own_pos=(float(own_pos[0]), float(own_pos[1])),
+            comms=comms,
+            adj=adj,
+            robot_clearance=clr,
         )
+        if clr == "light" and curr_cid is not None and curr_cid in comms:
+            filtered = [c for c in unique_cids if c in accessible_tsp and c not in blocked_cids]
+            if filtered:
+                unique_cids = filtered
+            elif not comms[curr_cid].get("has_heavy_only", False):
+                unique_cids = [int(curr_cid)]
+            else:
+                unique_cids = sorted(accessible_tsp)[:1]
 
         ordered_cids = list(unique_cids)
         if len(unique_cids) >= 2 and mode_up == "EXPLORE":
@@ -1301,7 +1464,9 @@ class LLMSlowPlanner:
             node_cids: List[int] = [int(start_cid_eff)] + list(unique_cids)
             dijk_cache: Dict[int, Dict[int, float]] = {}
             for cid_k in set(node_cids):
-                dijk_cache[cid_k] = _dijkstra_community_dists(cid_k, comms, adj)
+                dijk_cache[cid_k] = _dijkstra_community_dists(
+                    cid_k, comms, adj, blocked_cids=blocked_cids
+                )
 
             n_real = len(points)
             dummy_end = n_real
@@ -1357,19 +1522,31 @@ class LLMSlowPlanner:
                     ordered_cids = tsp_order
 
         # Expand ordered community centroids via A* on global_graph or accessible community graph
+        blocked_gpts = _extract_blocked_global_points(community_graph, comms, blocked_cids)
         macro_path: List[Tuple[float, float]] = [(float(own_pos[0]), float(own_pos[1]))]
         prev_xy = (float(own_pos[0]), float(own_pos[1]))
         prev_cid = curr_cid if (curr_cid is not None and curr_cid in comms) else None
 
         for tcid in ordered_cids:
+            if tcid in blocked_cids and tcid != prev_cid:
+                continue
             goal_xy = comms[tcid]["centroid"]
-            seg = _astar_on_global_graph(prev_xy, goal_xy, global_graph)
+            seg = _astar_on_global_graph(
+                prev_xy,
+                goal_xy,
+                global_graph,
+                blocked_pts=blocked_gpts,
+                blocked_cids=blocked_cids,
+                comms=comms,
+            )
             if seg is not None and len(seg) >= 1:
                 for pt in seg:
                     if math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
                         macro_path.append(pt)
                 if math.hypot(goal_xy[0] - macro_path[-1][0], goal_xy[1] - macro_path[-1][1]) > 1e-3:
                     macro_path.append((float(goal_xy[0]), float(goal_xy[1])))
+                prev_xy = goal_xy
+                prev_cid = tcid
             elif prev_cid is not None:
                 cid_hop_seq = _shortest_community_path_safe(
                     prev_cid, tcid, comms, adj, blocked_cids=blocked_cids
@@ -1378,11 +1555,14 @@ class LLMSlowPlanner:
                     pt = comms[hop_cid]["centroid"]
                     if math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
                         macro_path.append((float(pt[0]), float(pt[1])))
+                if cid_hop_seq:
+                    prev_cid = cid_hop_seq[-1]
+                    prev_xy = comms[prev_cid]["centroid"]
             else:
                 if math.hypot(goal_xy[0] - macro_path[-1][0], goal_xy[1] - macro_path[-1][1]) > 1e-3:
                     macro_path.append((float(goal_xy[0]), float(goal_xy[1])))
-            prev_xy = goal_xy
-            prev_cid = tcid
+                prev_xy = goal_xy
+                prev_cid = tcid
 
         return ordered_cids, macro_path
 
@@ -1415,11 +1595,15 @@ class LLMSlowPlanner:
         own_pos_raw = self_state.get("own_pos", (0.0, 0.0))
         own_pos = (float(own_pos_raw[0]), float(own_pos_raw[1]))
         clr = str(self_state.get("clearance", self_state.get("robot_clearance", "heavy"))).strip().lower()
-        reachable = _bfs_reachable(curr_cid, comms, adj) or set(comms.keys())
-        if clr == "light":
-            safe = {c for c in reachable if not comms[c].get("has_heavy_only", False)}
-            if safe:
-                reachable = safe
+        reachable, _ = _resolve_clearance_reachability(
+            curr_cid=curr_cid,
+            own_pos=own_pos,
+            comms=comms,
+            adj=adj,
+            robot_clearance=clr,
+        )
+        if not reachable:
+            reachable = set(comms.keys())
         frontiers = [c for c in reachable if comms[c]["frontier_count"] > 0]
         if not frontiers and self.allow_rendezvous and not bool(self_state.get("is_ideal_comm", False)) and teammate_beliefs:
             hub = min(
@@ -1517,7 +1701,9 @@ class LLMSlowPlanner:
                     parsed_dict.setdefault("fast_behavior", "BALANCED_SWEEP")
                     parsed_dict.setdefault("guidance_confidence", 0.8)
                     parsed_dict["rendezvous_hub"] = _coerce_int_cid(parsed_dict.get("rendezvous_hub"))
-                    parsed_dict["mode"] = _decode_packet_mode(parsed_dict.get("mode", "EXPLORE"))
+                    raw_mode_val = parsed_dict.get("mode")
+                    if isinstance(raw_mode_val, int) and not isinstance(raw_mode_val, bool):
+                        parsed_dict["mode"] = _decode_packet_mode(raw_mode_val)
                     parsed_dict["switch_to_rdv_after_first_comm"] = bool(
                         parsed_dict.get("switch_to_rdv_after_first_comm", False)
                     )
@@ -1722,6 +1908,7 @@ class LLMSlowPlanner:
             guidance_confidence=float(validated_plan.guidance_confidence),
             unseen_branch_forecast=dict(validated_plan.unseen_branch_forecast),
             divergence_diagnosis=str(validated_plan.divergence_diagnosis),
+            robot_clearance=clearance_str,
         )
 
     def plan_sync(
@@ -1779,6 +1966,7 @@ class LLMSlowPlanner:
         st.macro_path = list(plan_result.macro_path)
         st.fast_behavior = str(plan.fast_behavior)
         st.guidance_confidence = float(plan.guidance_confidence)
+        st.robot_clearance = str(getattr(plan_result, "robot_clearance", "heavy") or "heavy").strip().lower()
         st.adopted_step = int(step)
         st.plan_version += 1
         return st
@@ -1795,6 +1983,7 @@ class LLMSlowPlanner:
         own_pos: Tuple[float, float],
         curr_cid: Optional[int] = None,
         global_graph: Any = None,
+        robot_clearance: Optional[str] = None,
     ) -> Optional[RobotPlanRuntimeState]:
         """Deterministic transition for `switch_to_rdv_after_first_comm`."""
         st = self.get_runtime_state(robot_id)
@@ -1808,8 +1997,17 @@ class LLMSlowPlanner:
         if not (cond_a or cond_b):
             return None
 
+        clr = str(robot_clearance if robot_clearance is not None else st.robot_clearance).strip().lower()
         comms, adj = _extract_graph_structures(community_graph)
-        reachable = _bfs_reachable(curr_cid, comms, adj) or set(comms.keys())
+        reachable, _ = _resolve_clearance_reachability(
+            curr_cid=curr_cid,
+            own_pos=(float(own_pos[0]), float(own_pos[1])),
+            comms=comms,
+            adj=adj,
+            robot_clearance=clr,
+        )
+        if not reachable:
+            reachable = set(comms.keys())
 
         mates_iter = (
             teammate_beliefs.values()
@@ -1845,6 +2043,7 @@ class LLMSlowPlanner:
                 community_graph=community_graph,
                 curr_cid=curr_cid,
                 global_graph=global_graph,
+                robot_clearance=clr,
             )
             st.target_sequence = [hub]
             st.rendezvous_hub = hub

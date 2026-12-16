@@ -10,15 +10,19 @@
 3. End-to-end complex maze stepwise multi-robot trace -> results/r3_stepwise_trace.log
 """
 
+import asyncio
 import json
+import math
 import os
 import sys
 import time
 import urllib.request
 
+import networkx as nx
 import numpy as np
 import pytest
 import torch
+from pydantic import ValidationError
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
@@ -38,8 +42,11 @@ from model.attention_net import AttentionPolicyNet
 from planner.llm_slow_planner import (
     LLMSlowPlanner,
     SlowPlanSchema,
+    _SYSTEM_PROMPT,
     _bfs_reachable,
+    _dijkstra_community_dists,
     _extract_graph_structures,
+    _shortest_community_path_safe,
 )
 from planner.reflection_manager import ReflectionManager
 from train_and_eval.eval_comm_stress import (
@@ -399,7 +406,311 @@ def test_llm_slow_planner_v2_scout_safety_and_autonomous_closure_rdv():
         planner.close()
 
 
-def test_llm_slow_planner_non_blocking_async_execution():
+def test_llm_slow_planner_25_nodes_5_peers_explicit_divlog_retains_communities_and_budget():
+    planner = LLMSlowPlanner(
+        base_url=VLLM_BASE_URL,
+        model_name=VLLM_MODEL_NAME,
+        timeout_sec=30.0,
+        use_guided_json=True,
+    )
+    try:
+        cg = _make_synthetic_community_graph(25, semantic=True)
+        mates_5 = [
+            {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 12, "unsynced_gain_lvl": 9, "known_free_lvl": 14, "eta_or_stall": 4, "anomaly_flag": 0, "speed_bias": 0.85, "age_steps": 15},
+            {"rid": 2, "role": "HEAVY", "mode": "EXPLORE", "matched_cid": 20, "unsynced_gain_lvl": 6, "known_free_lvl": 11, "eta_or_stall": 6, "anomaly_flag": 3, "speed_bias": 0.72, "age_steps": 20},
+            {"rid": 3, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 15, "unsynced_gain_lvl": 5, "known_free_lvl": 12, "eta_or_stall": 3, "anomaly_flag": 1, "speed_bias": 1.05, "age_steps": 10},
+            {"rid": 4, "role": "RELAY", "mode": "RENDEZVOUS", "matched_cid": 10, "unsynced_gain_lvl": 11, "known_free_lvl": 16, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 1.00, "age_steps": 4},
+            {"rid": 5, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 22, "unsynced_gain_lvl": 4, "known_free_lvl": 9, "eta_or_stall": 5, "anomaly_flag": 2, "speed_bias": 1.15, "age_steps": 18},
+        ]
+        div_log_5 = [
+            "ToM R1 mismatch C12 unclr vs C11 clr; slow bias=0.85",
+            "MissRDV R2 t=20 at C10 hub; rerouting around RF shield",
+            "Blk C13 heavy debris stalled R3 scout; fallback to C15",
+            "RF blackout C18 shield=0.72 dropped R2 narrowband link",
+            "Overlap risk C20/C22 between R2 and R5; split outer wing",
+        ]
+        mems_5 = [
+            "Stall C3 MI=0.22",
+            "ToM 0.67:C7 unclr",
+            "C11 cleared; replan",
+            "ToM 0.50:C14 clr",
+            "Stall C18 MI=0.18",
+        ]
+        self_state_explicit = {
+            "robot_id": 0,
+            "curr_cid": 0,
+            "own_pos": (80.0, 80.0),
+            "role": "HEAVY",
+            "clearance": "heavy",
+            "mission_directive": "Assign scouts to outer rooms and heavy units to obstructed corridors.",
+            "mode": "EXPLORE",
+            "unsynced_gain": 3200,
+            "last_sync_step": 20,
+            "steps_since_last_high_bw_sync": 55,
+            "stale_peers_count": 4,
+            "rssi_summary": {"R1": 1, "R2": 0, "R3": 1, "R4": 2, "R5": 1},
+            "divergence_log": div_log_5,
+            "step": 75,
+        }
+        msgs = planner.build_messages(
+            self_state=self_state_explicit,
+            community_graph=cg,
+            teammate_beliefs=mates_5,
+            reflection_memories=mems_5,
+        )
+        user_content = msgs[1]["content"]
+        state_str = user_content.split("STATE_JSON:", 1)[1].split("\n", 1)[0]
+        state_obj = json.loads(state_str)
+        kept_comms = len(state_obj["semantic_communities"])
+        assert kept_comms >= 16, f"Expected >= 16 communities retained (not truncated to 8), got {kept_comms}"
+
+        est_toks = planner.estimate_prompt_tokens(msgs)
+        assert 700 <= est_toks <= 1200, f"est_toks={est_toks} out of [700, 1200]"
+
+        res = planner.plan_sync(
+            self_state=self_state_explicit,
+            community_graph=cg,
+            teammate_beliefs=mates_5,
+            reflection_memories=mems_5,
+        )
+        print(
+            f" [vLLM 25n-6r-divlog] kept_comms={kept_comms} est_toks={est_toks} "
+            f"prompt_toks={res.prompt_tokens} comp_toks={res.completion_tokens} "
+            f"used_fallback={res.used_fallback}"
+        )
+        assert res.used_fallback is False, f"25-node 6-robot fallback: {res.error_message}"
+        assert 700 <= res.prompt_tokens <= 1200, f"live prompt_tokens={res.prompt_tokens} out of [700, 1200]"
+
+        # When divergence_log is omitted, reflection_memories must NOT be duplicated into divergence_log
+        self_state_no_div = dict(self_state_explicit)
+        self_state_no_div.pop("divergence_log", None)
+        msgs_no_div = planner.build_messages(
+            self_state=self_state_no_div,
+            community_graph=cg,
+            teammate_beliefs=mates_5,
+            reflection_memories=mems_5,
+        )
+        state_no_div = json.loads(msgs_no_div[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        div_field = state_no_div.get("divergence_log", [])
+        mem_field = state_no_div.get("reflection_memories", [])
+        assert not (set(div_field) & set(mem_field)), (
+            f"reflection_memories duplicated in divergence_log: div={div_field}, mem={mem_field}"
+        )
+    finally:
+        planner.close()
+
+
+def test_llm_slow_planner_scout_light_clearance_heavy_only_bridge_blocking():
+    planner = LLMSlowPlanner(use_guided_json=False)
+    try:
+        # Linear bridge topology: C0 (safe) -- C1 (heavy_only) -- C2 (safe)
+        nodes_lin = {
+            0: CommunityNode(0, np.array([50.0, 50.0]), [(50, 50)], 200.0, 0, 0.0, 1.0, True, 0, "CORRIDOR", 1, 0.1, False, False, 0, 20.0),
+            1: CommunityNode(1, np.array([150.0, 50.0]), [(150, 50)], 200.0, 15, 30.0, 0.0, False, 0, "UTILITY_STORAGE", 2, 0.8, True, False, 0, 20.0),
+            2: CommunityNode(2, np.array([250.0, 50.0]), [(250, 50)], 200.0, 20, 40.0, 0.0, False, 0, "BEDROOM", 1, 0.1, False, False, 0, 20.0),
+        }
+        adj_lin = {0: {1: 100.0}, 1: {0: 100.0, 2: 100.0}, 2: {1: 100.0}}
+        cg_lin = CommunityGraph(nodes=nodes_lin, adj=adj_lin, node_to_cid={(50, 50): 0, (150, 50): 1, (250, 50): 2})
+
+        gg_lin = nx.Graph()
+        gg_lin.add_edge((50, 50), (150, 50), weight=100.0)
+        gg_lin.add_edge((150, 50), (250, 50), weight=100.0)
+
+        comms_l, adj_l = _extract_graph_structures(cg_lin)
+        assert _bfs_reachable(0, comms_l, adj_l, blocked_cids={1}) == {0}
+        assert _dijkstra_community_dists(0, comms_l, adj_l, blocked_cids={1}) == {0: 0.0}
+        assert _shortest_community_path_safe(0, 2, comms_l, adj_l, blocked_cids={1}) == [0]
+
+        raw_exp = SlowPlanSchema(
+            mode="EXPLORE",
+            target_sequence=[2],
+            rendezvous_hub=None,
+            reason_summary="try crossing C1 to C2",
+        )
+        rep_exp, was_rep_exp = planner.validate_and_repair_plan(
+            raw_exp, curr_cid=0, own_pos=(50.0, 50.0), community_graph=cg_lin, robot_clearance="light"
+        )
+        assert was_rep_exp is True
+        assert rep_exp.target_sequence == [0]
+
+        raw_rdv = SlowPlanSchema(
+            mode="RENDEZVOUS",
+            target_sequence=[2],
+            rendezvous_hub=2,
+            reason_summary="rdv across C1",
+        )
+        rep_rdv, was_rep_rdv = planner.validate_and_repair_plan(
+            raw_rdv, curr_cid=0, own_pos=(50.0, 50.0), community_graph=cg_lin, robot_clearance="light"
+        )
+        assert was_rep_rdv is True
+        assert rep_rdv.rendezvous_hub == 0
+        assert rep_rdv.target_sequence == [0]
+
+        ord_cids, macro_path = planner.solve_tsp_macro_path(
+            (50.0, 50.0), [2], cg_lin, curr_cid=0, global_graph=gg_lin, robot_clearance="light"
+        )
+        assert 1 not in ord_cids and 2 not in ord_cids
+        assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in macro_path)
+        assert all(math.hypot(pt[0] - 250.0, pt[1] - 50.0) > 1.0 for pt in macro_path)
+
+        # Runtime state transition threads robot_clearance="light" and does not cross C1
+        from planner.llm_slow_planner import SlowPlanResult
+        st_res = SlowPlanResult(
+            robot_id=1,
+            request_id=1,
+            plan=SlowPlanSchema(
+                mode="EXPLORE",
+                target_sequence=[0],
+                rendezvous_hub=2,
+                switch_to_rdv_after_first_comm=True,
+                reason_summary="init",
+            ),
+            raw_plan=raw_exp,
+            repaired=False,
+            macro_path=[(50.0, 50.0)],
+            ordered_target_cids=[0],
+            target_community_id=0,
+            mode="EXPLORE",
+            i_rdv=0.0,
+            async_llm_latency_sec=0.0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            robot_clearance="light",
+        )
+        rt = planner.adopt_plan(1, st_res, step=0)
+        assert rt.robot_clearance == "light"
+        tr = planner.step_runtime_transition(
+            robot_id=1,
+            received_comm_event=True,
+            first_target_completed=False,
+            estimated_map_delta=0.0,
+            min_map_delta=100.0,
+            teammate_beliefs=[{"rid": 0, "matched_cid": 2, "unsynced_gain_lvl": 8}],
+            community_graph=cg_lin,
+            own_pos=(50.0, 50.0),
+            curr_cid=0,
+            global_graph=gg_lin,
+        )
+        assert tr is not None
+        assert tr.rendezvous_hub == 0
+        assert tr.target_sequence == [0]
+        assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in tr.macro_path)
+
+        # Diamond graph: C0--C1(heavy)--C2 (200px) vs safe detour C0--C3(safe)--C2 (360px)
+        nodes_dia = {
+            0: CommunityNode(0, np.array([50.0, 50.0]), [(50, 50)], 200.0, 0, 0.0, 1.0, True, 0, "CORRIDOR", 2, 0.1, False, False, 0, 20.0),
+            1: CommunityNode(1, np.array([150.0, 50.0]), [(150, 50)], 200.0, 0, 0.0, 0.0, True, 0, "UTILITY_STORAGE", 2, 0.8, True, False, 0, 20.0),
+            2: CommunityNode(2, np.array([250.0, 50.0]), [(250, 50)], 200.0, 12, 24.0, 0.0, False, 0, "BEDROOM", 2, 0.1, False, False, 0, 20.0),
+            3: CommunityNode(3, np.array([150.0, 200.0]), [(150, 200)], 200.0, 6, 12.0, 0.0, False, 0, "CORRIDOR", 2, 0.1, False, False, 0, 20.0),
+        }
+        adj_dia = {
+            0: {1: 100.0, 3: 180.0},
+            1: {0: 100.0, 2: 100.0},
+            2: {1: 100.0, 3: 180.0},
+            3: {0: 180.0, 2: 180.0},
+        }
+        cg_dia = CommunityGraph(nodes=nodes_dia, adj=adj_dia, node_to_cid={(50, 50): 0, (150, 50): 1, (250, 50): 2, (150, 200): 3})
+        gg_dia = nx.Graph()
+        gg_dia.add_edge((50, 50), (150, 50), weight=100.0)
+        gg_dia.add_edge((150, 50), (250, 50), weight=100.0)
+        gg_dia.add_edge((50, 50), (150, 200), weight=180.0)
+        gg_dia.add_edge((150, 200), (250, 50), weight=180.0)
+
+        comms_d, adj_d = _extract_graph_structures(cg_dia)
+        assert _shortest_community_path_safe(0, 2, comms_d, adj_d, blocked_cids={1}) == [0, 3, 2]
+        dists_d = _dijkstra_community_dists(0, comms_d, adj_d, blocked_cids={1})
+        assert dists_d[2] > 300.0 and 1 not in dists_d
+
+        ord_d, mp_d = planner.solve_tsp_macro_path(
+            (50.0, 50.0), [2], cg_dia, curr_cid=0, global_graph=gg_dia, robot_clearance="light"
+        )
+        assert ord_d == [2]
+        assert any(math.hypot(pt[0] - 150.0, pt[1] - 200.0) < 1.0 for pt in mp_d)
+        assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in mp_d)
+    finally:
+        planner.close()
+
+
+def test_slow_plan_schema_guided_json_and_system_prompt_alignment():
+    schema = SlowPlanSchema.model_json_schema()
+    ptc_schema = schema["properties"]["predicted_teammate_cleared"]
+    assert ptc_schema["type"] == "array"
+    assert ptc_schema["items"]["type"] == "integer"
+
+    diag_prop = schema["properties"]["divergence_diagnosis"]
+    expected_diags = {
+        "none",
+        "teammate_faster_than_expected",
+        "teammate_stalled_or_blocked",
+        "missed_rdv_timeout",
+        "overlap_risk",
+    }
+    assert set(diag_prop.get("enum", [])) == expected_diags
+
+    assert '"predicted_teammate_cleared":{"1":["C2"]}' not in _SYSTEM_PROMPT
+    assert '"predicted_teammate_cleared":[int]' in _SYSTEM_PROMPT
+
+    with pytest.raises(ValidationError):
+        SlowPlanSchema(
+            mode="HOLD_RELAY",
+            target_sequence=[0],
+            reason_summary="invalid mode must fail",
+        )
+
+    # _async_call_vllm must NOT coerce "HOLD_RELAY" into "EXPLORE" before SlowPlanSchema.model_validate
+    class _FakeResp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "mode": "HOLD_RELAY",
+                                    "target_sequence": [0],
+                                    "reason_summary": "legacy mode",
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 800, "completion_tokens": 30},
+            }
+
+    class _FakeSession:
+        def post(self, *args, **kwargs):
+            return _FakeResp()
+
+    planner = LLMSlowPlanner(base_url="http://127.0.0.1:8000/v1", use_guided_json=False)
+    try:
+        async def _fake_get_session():
+            return _FakeSession()
+
+        planner._loop_thread._get_session = _fake_get_session  # type: ignore[method-assign]
+        cg = _make_synthetic_community_graph(4, semantic=True)
+        res = asyncio.run(
+            planner._async_call_vllm(
+                messages=[{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": "x"}],
+                self_state={"robot_id": 0, "curr_cid": 0, "own_pos": (80.0, 80.0)},
+                community_graph=cg,
+                teammate_beliefs=[],
+            )
+        )
+        assert res["used_fallback"] is True
+        assert "HOLD_RELAY" in res["error_message"] or "ValidationError" in res["error_message"]
+    finally:
+        planner.close()
     planner = LLMSlowPlanner(
         base_url=VLLM_BASE_URL,
         model_name=VLLM_MODEL_NAME,

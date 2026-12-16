@@ -5,6 +5,7 @@
 """
 
 import ast
+import math
 import os
 import sys
 import time
@@ -533,3 +534,112 @@ def test_mock_slow_planner_procthor_curriculum_behaviors_and_closure():
     assert p_cls.mode == "CLOSURE_RDV"
     assert p_cls.fast_behavior == "THOROUGH_CLOSURE"
     assert p_cls.rendezvous_hub is not None
+
+
+def test_scout_light_clearance_never_crosses_heavy_only_bridge():
+    # Linear bridge topology: C0 (safe) -- C1 (heavy_only) -- C2 (safe)
+    cg_bridge = {
+        "nodes": {
+            0: {
+                "cid": 0,
+                "centroid": (50.0, 50.0),
+                "frontier_count": 0,
+                "total_utility": 0.0,
+                "dominant_room_type": "CORRIDOR",
+                "exit_degree": 1,
+                "has_heavy_only": False,
+            },
+            1: {
+                "cid": 1,
+                "centroid": (150.0, 50.0),
+                "frontier_count": 20,
+                "total_utility": 40.0,
+                "dominant_room_type": "UTILITY_STORAGE",
+                "exit_degree": 2,
+                "has_heavy_only": True,
+            },
+            2: {
+                "cid": 2,
+                "centroid": (250.0, 50.0),
+                "frontier_count": 30,
+                "total_utility": 60.0,
+                "dominant_room_type": "BEDROOM",
+                "exit_degree": 1,
+                "has_heavy_only": False,
+            },
+        },
+        "edges": {0: {1: 100.0}, 1: {0: 100.0, 2: 100.0}, 2: {1: 100.0}},
+    }
+    teammates_beyond = {
+        1: {
+            "robot_id": 1,
+            "mode": 1,
+            "matched_cid": 2,
+            "wx": 250.0,
+            "wy": 50.0,
+            "unsynced_gain_lvl": 8,
+            "known_free_lvl": 12,
+            "age_steps": 2,
+        }
+    }
+
+    h_planner = HeuristicSlowPlanner(rng_seed=11)
+    # EXPLORE with local frontier on C0, RENDEZVOUS, and CLOSURE_RDV must all hold safely on C0
+    for local_fr, gain_lvl in ((5, 1), (0, 8), (0, 1)):
+        p_h = h_planner.plan(
+            robot_id=0,
+            community_graph=cg_bridge,
+            own_pos=(50.0, 50.0),
+            step=10,
+            teammate_beliefs=teammates_beyond,
+            robot_clearance="light",
+            local_unsynced_gain_lvl=gain_lvl,
+            steps_since_sync=30,
+            local_frontier_cnt=local_fr,
+        )
+        assert 1 not in p_h.target_sequence and 2 not in p_h.target_sequence
+        assert p_h.target_sequence == [0]
+        if p_h.rendezvous_hub is not None:
+            assert p_h.rendezvous_hub == 0
+        assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in p_h.macro_path)
+        assert all(math.hypot(pt[0] - 250.0, pt[1] - 50.0) > 1.0 for pt in p_h.macro_path)
+
+    m_planner = MockSlowPlanner(rng_seed=17)
+    for s in range(30):
+        p_m = m_planner.plan(
+            robot_id=0,
+            community_graph=cg_bridge,
+            own_pos=(50.0, 50.0),
+            step=s,
+            teammate_beliefs=teammates_beyond,
+            robot_clearance="light",
+        )
+        assert 1 not in p_m.target_sequence and 2 not in p_m.target_sequence
+        assert p_m.target_sequence == [0]
+        if p_m.rendezvous_hub is not None:
+            assert p_m.rendezvous_hub == 0
+        assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in p_m.macro_path)
+        assert all(math.hypot(pt[0] - 250.0, pt[1] - 50.0) > 1.0 for pt in p_m.macro_path)
+
+    # Diamond bypass topology: C0 -- C1(heavy_only) -- C2 (shorter) vs C0 -- C3(safe) -- C2 (safe detour)
+    cg_diamond = {
+        "nodes": {
+            0: {"cid": 0, "centroid": (50.0, 50.0), "frontier_count": 0, "total_utility": 0.0, "has_heavy_only": False},
+            1: {"cid": 1, "centroid": (150.0, 50.0), "frontier_count": 0, "total_utility": 0.0, "has_heavy_only": True},
+            2: {"cid": 2, "centroid": (250.0, 50.0), "frontier_count": 20, "total_utility": 40.0, "has_heavy_only": False},
+            3: {"cid": 3, "centroid": (150.0, 200.0), "frontier_count": 4, "total_utility": 8.0, "has_heavy_only": False},
+        },
+        "edges": {
+            0: {1: 100.0, 3: 180.0},
+            1: {0: 100.0, 2: 100.0},
+            2: {1: 100.0, 3: 180.0},
+            3: {0: 180.0, 2: 180.0},
+        },
+    }
+    p_hd = h_planner.plan(0, cg_diamond, (50.0, 50.0), step=5, robot_clearance="light")
+    assert 1 not in p_hd.target_sequence and 2 in p_hd.target_sequence
+    assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in p_hd.macro_path)
+
+    p_md = m_planner.plan(0, cg_diamond, (50.0, 50.0), step=5, robot_clearance="light")
+    assert 1 not in p_md.target_sequence
+    assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in p_md.macro_path)
