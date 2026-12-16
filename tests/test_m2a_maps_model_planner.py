@@ -25,7 +25,7 @@ from maps.dungeon_generator import (
     verify_map_bfs,
 )
 from model.attention_net import AttentionPolicyNet, AttentionQNet
-from planner.mock_slow_planner import MockSlowPlanner
+from planner.mock_slow_planner import HeuristicSlowPlanner, MockSlowPlanner
 
 
 # ---------------------------------------------------------------------------
@@ -385,3 +385,151 @@ def test_mock_slow_planner_zero_llm_imports():
             imported.add(node.module.split(".")[0])
 
     assert imported.isdisjoint(forbidden), f"Forbidden LLM/HTTP imports found: {imported & forbidden}"
+
+
+def test_heuristic_slow_planner_32bit_packets_clearance_rdv_closure_and_under_5ms():
+    cg = _make_sample_community_graph(16)
+    # Mark community 1 as heavy_only with huge frontiers (trap for SCOUT)
+    cg["nodes"][1]["has_heavy_only"] = True
+    cg["nodes"][1]["frontier_count"] = 50
+    cg["nodes"][1]["total_utility"] = 100.0
+    cg["nodes"][1]["dominant_room_type"] = "UTILITY_STORAGE"
+    cg["nodes"][5]["dominant_room_type"] = "CORRIDOR"
+    cg["nodes"][5]["exit_degree"] = 4
+
+    h_planner = HeuristicSlowPlanner(rng_seed=7, replan_interval=15)
+
+    # 1) 32-bit teammate packet avoidance + light clearance safety + <5ms
+    teammates_32bit = {
+        1: {
+            "robot_id": 1,
+            "mode": 0,
+            "matched_cid": 2,
+            "wx": 210.0,
+            "wy": 50.0,
+            "unsynced_gain_lvl": 2,
+            "known_free_lvl": 6,
+            "eta_or_stall": 2,
+            "anomaly_flag": 0,
+            "age_steps": 2,
+        }
+    }
+    times_ms = []
+    for s in range(1, 25):
+        t0 = time.perf_counter()
+        p = h_planner.plan(
+            robot_id=0,
+            community_graph=cg,
+            own_pos=(50.0, 50.0),
+            step=s,
+            teammate_beliefs=teammates_32bit,
+            robot_clearance="light",
+        )
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert p.mode == "EXPLORE"
+        assert p.fast_behavior == "BALANCED_SWEEP"
+        assert 1 not in p.target_sequence, "light clearance HeuristicSlowPlanner must avoid has_heavy_only cid=1"
+        assert p.target_sequence[0] != 2, "HeuristicSlowPlanner must use 32-bit teammate packet to avoid cid=2"
+        assert len(p.macro_path) >= 1
+
+    assert float(np.median(times_ms)) < 5.0
+    assert float(np.mean(times_ms)) < 5.0
+
+    # 2) Geometric bilateral RENDEZVOUS when local unsynced_gain_lvl >= 6
+    p_rdv = h_planner.plan(
+        robot_id=0,
+        community_graph=cg,
+        own_pos=(50.0, 50.0),
+        step=30,
+        teammate_beliefs={
+            1: {
+                "robot_id": 1,
+                "mode": 1,
+                "matched_cid": 10,
+                "wx": 210.0,
+                "wy": 210.0,
+                "unsynced_gain_lvl": 7,
+                "known_free_lvl": 12,
+                "age_steps": 3,
+            }
+        },
+        robot_clearance="light",
+        local_unsynced_gain_lvl=7,
+        steps_since_sync=20,
+    )
+    assert p_rdv.mode == "RENDEZVOUS"
+    assert p_rdv.rendezvous_hub is not None and p_rdv.rendezvous_hub != 1
+    assert len(p_rdv.macro_path) >= 1
+
+    # 3) Geometric CLOSURE_RDV when local_frontier_cnt == 0 and un-synced teammates exist
+    cg_cleared = _make_sample_community_graph(16)
+    for nid in cg_cleared["nodes"]:
+        cg_cleared["nodes"][nid]["frontier_count"] = 0
+        cg_cleared["nodes"][nid]["total_utility"] = 0.0
+    p_cls = h_planner.plan(
+        robot_id=0,
+        community_graph=cg_cleared,
+        own_pos=(50.0, 50.0),
+        step=80,
+        teammate_beliefs={
+            1: {
+                "robot_id": 1,
+                "mode": 2,
+                "matched_cid": 14,
+                "wx": 210.0,
+                "wy": 290.0,
+                "unsynced_gain_lvl": 5,
+                "known_free_lvl": 18,
+                "anomaly_flag": 5,
+                "age_steps": 6,
+            }
+        },
+        robot_clearance="light",
+        local_frontier_cnt=0,
+        steps_since_sync=35,
+    )
+    assert p_cls.mode == "CLOSURE_RDV"
+    assert p_cls.rendezvous_hub is not None
+    assert len(p_cls.target_sequence) >= 1
+    assert len(p_cls.macro_path) >= 1
+
+
+def test_mock_slow_planner_procthor_curriculum_behaviors_and_closure():
+    cg = _make_sample_community_graph(16)
+    cg["nodes"][1]["has_heavy_only"] = True
+    cg["nodes"][1]["frontier_count"] = 40
+    cg["nodes"][1]["total_utility"] = 80.0
+    cg["nodes"][5]["dominant_room_type"] = "CORRIDOR"
+    cg["nodes"][5]["exit_degree"] = 4
+
+    planner = MockSlowPlanner(rng_seed=99)
+    seen_behaviors = set()
+    teammates = {1: {"robot_id": 1, "matched_cid": 14, "unsynced_gain_lvl": 8, "pos": (290.0, 290.0)}}
+    for s in range(40):
+        t0 = time.perf_counter()
+        p = planner.plan(0, cg, (50.0, 50.0), step=s, teammate_beliefs=teammates, robot_clearance="light")
+        assert (time.perf_counter() - t0) * 1000.0 < 10.0
+        assert p.fast_behavior in {"BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"}
+        assert 0.2 <= p.guidance_confidence <= 1.0
+        assert 1 not in p.target_sequence
+        seen_behaviors.add(p.fast_behavior)
+
+    assert len(seen_behaviors) >= 2, f"Expected curriculum behavioral diversity, got {seen_behaviors}"
+
+    # When all frontiers are cleared and un-synced peers exist, MockSlowPlanner emits CLOSURE_RDV
+    cg_zero = _make_sample_community_graph(16)
+    for nid in cg_zero["nodes"]:
+        cg_zero["nodes"][nid]["frontier_count"] = 0
+        cg_zero["nodes"][nid]["total_utility"] = 0.0
+    p_cls = planner.plan(
+        0,
+        cg_zero,
+        (50.0, 50.0),
+        step=60,
+        teammate_beliefs={1: {"robot_id": 1, "matched_cid": 14, "unsynced_gain_lvl": 6, "age_steps": 5}},
+        robot_clearance="heavy",
+        local_frontier_cnt=0,
+    )
+    assert p_cls.mode == "CLOSURE_RDV"
+    assert p_cls.fast_behavior == "THOROUGH_CLOSURE"
+    assert p_cls.rendezvous_hub is not None

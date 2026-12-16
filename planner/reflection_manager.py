@@ -39,6 +39,8 @@ class EventBResult:
     force_replan: bool
     teammate_id: int
     disconnected_steps: int
+    diagnosis_tag: str = "none"
+    teammate_speed_bias: float = 1.0
 
 
 @dataclass
@@ -63,6 +65,11 @@ class _RobotReflectionState:
     step_memories: Set[str] = field(default_factory=set)
     disconnected_steps: Dict[int, int] = field(default_factory=dict)
     snapshots: Dict[int, PreMergeSnapshot] = field(default_factory=dict)
+    teammate_speed_bias: Dict[int, float] = field(default_factory=dict)
+    last_rf_blackout_step: int = -1000
+    last_blockage_cid: Optional[int] = None
+    last_blockage_step: int = -1000
+    last_closure_trigger_step: int = -1000
 
 
 def _extract_community_dict(communities: Any) -> Dict[int, Dict[str, Any]]:
@@ -218,6 +225,19 @@ class ReflectionManager:
     def clear_memories(self, robot_id: Optional[int] = None) -> None:
         self._get_state(robot_id).memory.clear()
 
+    def get_teammate_speed_bias(
+        self,
+        robot_id: Optional[int] = None,
+        teammate_id: int = 0,
+    ) -> float:
+        return float(self._get_state(robot_id).teammate_speed_bias.get(int(teammate_id), 1.0))
+
+    def get_teammate_speed_biases(
+        self,
+        robot_id: Optional[int] = None,
+    ) -> Dict[int, float]:
+        return dict(self._get_state(robot_id).teammate_speed_bias)
+
     def reset(self, robot_id: Optional[int] = None) -> None:
         if robot_id is None:
             self._states.clear()
@@ -252,6 +272,10 @@ class ReflectionManager:
         target_community: Any = None,
         robot_id: Optional[int] = None,
         i_ref: Optional[float] = None,
+        blockage_discovered: bool = False,
+        rf_blackout_entry: bool = False,
+        local_frontiers_cleared: bool = False,
+        has_unsynced_peers: bool = False,
     ) -> EventAResult:
         st = self._get_state(robot_id)
         step = int(step)
@@ -311,6 +335,17 @@ class ReflectionManager:
                 target_cid=target_community_id,
             )
 
+        closure_trigger = (
+            bool(local_frontiers_cleared)
+            and bool(has_unsynced_peers)
+            and (step - st.last_closure_trigger_step) >= max(3, self.window_size // 2)
+        )
+        blockage_trigger = bool(blockage_discovered) and (
+            target_community_id != st.last_blockage_cid
+            or (step - st.last_blockage_step) >= 3
+        )
+        rf_trigger = bool(rf_blackout_entry) and (step - st.last_rf_blackout_step) >= 3
+
         cleared_trigger = (
             target_community_id is not None
             and target_frontier_count is not None
@@ -328,12 +363,32 @@ class ReflectionManager:
             and (progress < self.d_progress_min)
         )
 
-        if cleared_trigger or stall_trigger:
-            reason = "target_cleared" if cleared_trigger else "mi_stall"
-            if cleared_trigger:
+        if closure_trigger or blockage_trigger or rf_trigger or cleared_trigger or stall_trigger:
+            if closure_trigger:
+                reason = "local_frontiers_cleared"
+                raw_msg = "0 fr, peers unsynced; CLOSURE"
+                st.last_closure_trigger_step = step
+            elif blockage_trigger:
+                reason = "blockage_discovered"
+                if target_community_id is not None:
+                    raw_msg = f"Blk C{target_community_id}: reroute"
+                else:
+                    raw_msg = "Blocked route: reroute"
+                st.last_blockage_cid = target_community_id
+                st.last_blockage_step = step
+            elif rf_trigger:
+                reason = "rf_blackout_entry"
+                if target_community_id is not None:
+                    raw_msg = f"RF blk C{target_community_id}: low sig"
+                else:
+                    raw_msg = "RF blackout: low signal"
+                st.last_rf_blackout_step = step
+            elif cleared_trigger:
+                reason = "target_cleared"
                 raw_msg = f"C{target_community_id} cleared; replan"
                 st.last_cleared_cid = target_community_id
             else:
+                reason = "mi_stall"
                 if target_community_id is not None:
                     raw_msg = f"Stall C{target_community_id} MI={mi_proxy:.2f}"
                 else:
@@ -521,9 +576,13 @@ class ReflectionManager:
         disconnected_steps: int = 1,
         topo_manager: Any = None,
         step: int = 0,
+        missed_rdv_peer: Optional[int] = None,
+        teammate_speed_bias_out: Optional[Dict[int, float]] = None,
+        expected_rdv_steps: Optional[int] = None,
+        actual_rdv_steps: Optional[int] = None,
     ) -> EventBResult:
         st = self._get_state(robot_id)
-        tid = int(teammate_id)
+        tid = int(missed_rdv_peer) if missed_rdv_peer is not None else int(teammate_id)
         disc_steps = int(disconnected_steps)
         snap = st.snapshots.get(tid)
 
@@ -534,7 +593,52 @@ class ReflectionManager:
         else:
             pred_set = set()
 
+        # Missed-rendezvous timeout Event B branch
+        if missed_rdv_peer is not None:
+            old_bias = float(st.teammate_speed_bias.get(tid, 1.0))
+            if not self.enabled_event_b:
+                return EventBResult(
+                    triggered=False,
+                    tom_error=0.0,
+                    predicted_cleared=pred_set,
+                    real_cleared=set(),
+                    memory_entry=None,
+                    force_replan=False,
+                    teammate_id=tid,
+                    disconnected_steps=max(disc_steps, 1),
+                    diagnosis_tag="disabled",
+                    teammate_speed_bias=old_bias,
+                )
+            if expected_rdv_steps is not None and actual_rdv_steps is not None:
+                obs_ratio = float(
+                    np.clip(float(expected_rdv_steps) / max(float(actual_rdv_steps), 1.0), 0.5, 1.0)
+                )
+            else:
+                obs_ratio = 0.60
+            new_bias = float(np.clip(0.75 * old_bias + 0.25 * obs_ratio, 0.5, 1.5))
+            st.teammate_speed_bias[tid] = new_bias
+            if teammate_speed_bias_out is not None:
+                teammate_speed_bias_out[tid] = new_bias
+
+            raw_msg = f"MissRDV R{tid}@{int(step)}:delay"
+            if len(raw_msg) > self.max_memory_chars:
+                raw_msg = f"MissRDV R{tid}:timeout"
+            mem = self.push_memory(raw_msg, robot_id=robot_id, step=int(step))
+            return EventBResult(
+                triggered=True,
+                tom_error=1.0,
+                predicted_cleared=pred_set,
+                real_cleared=set(),
+                memory_entry=mem,
+                force_replan=True,
+                teammate_id=tid,
+                disconnected_steps=max(disc_steps, 1),
+                diagnosis_tag="missed_rdv_timeout",
+                teammate_speed_bias=new_bias,
+            )
+
         if disc_steps < 1:
+            old_bias = float(st.teammate_speed_bias.get(tid, 1.0))
             return EventBResult(
                 triggered=False,
                 tom_error=0.0,
@@ -544,6 +648,8 @@ class ReflectionManager:
                 force_replan=False,
                 teammate_id=tid,
                 disconnected_steps=disc_steps,
+                diagnosis_tag="none",
+                teammate_speed_bias=old_bias,
             )
 
         if real_cleared_cids is not None:
@@ -579,6 +685,7 @@ class ReflectionManager:
             sym_diff_count = len(union_set) - len(inter_set)
             tom_error = float(sym_diff_count / float(len(union_set)))
 
+        old_bias = float(st.teammate_speed_bias.get(tid, 1.0))
         if not self.enabled_event_b:
             return EventBResult(
                 triggered=False,
@@ -589,21 +696,43 @@ class ReflectionManager:
                 force_replan=False,
                 teammate_id=tid,
                 disconnected_steps=disc_steps,
+                diagnosis_tag="disabled",
+                teammate_speed_bias=old_bias,
             )
 
         if tom_error > float(self.tom_error_threshold) + 1e-12:
             fp = sorted(pred_set - real_set)
             fn = sorted(real_set - pred_set)
-            if fp:
+            if fp and not fn:
+                diagnosis_tag = "teammate_stalled_or_blocked"
+                obs_b = 0.65
                 raw_msg = f"ToM err {tom_error:.2f}: C{fp[0]} uncleared"
                 if len(raw_msg) > self.max_memory_chars:
                     raw_msg = f"ToM {tom_error:.2f}:C{fp[0]} unclr"
-            elif fn:
+            elif fn and not fp:
+                diagnosis_tag = "teammate_faster_than_expected"
+                obs_b = 1.35
                 raw_msg = f"ToM err {tom_error:.2f}: C{fn[0]} cleared"
                 if len(raw_msg) > self.max_memory_chars:
                     raw_msg = f"ToM {tom_error:.2f}:C{fn[0]} clr"
+            elif fp and fn:
+                if len(fn) > len(fp):
+                    diagnosis_tag = "teammate_faster_than_expected"
+                    obs_b = 1.25
+                    raw_msg = f"ToM {tom_error:.2f}:C{fn[0]} clr"
+                else:
+                    diagnosis_tag = "teammate_stalled_or_blocked"
+                    obs_b = 0.75
+                    raw_msg = f"ToM {tom_error:.2f}:C{fp[0]} unclr"
             else:
+                diagnosis_tag = "overlap_risk"
+                obs_b = 1.0
                 raw_msg = f"ToM err {tom_error:.2f}: R{tid} recalib"
+
+            new_bias = float(np.clip(0.75 * old_bias + 0.25 * obs_b, 0.5, 1.5))
+            st.teammate_speed_bias[tid] = new_bias
+            if teammate_speed_bias_out is not None:
+                teammate_speed_bias_out[tid] = new_bias
 
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
             return EventBResult(
@@ -615,7 +744,14 @@ class ReflectionManager:
                 force_replan=True,
                 teammate_id=tid,
                 disconnected_steps=disc_steps,
+                diagnosis_tag=diagnosis_tag,
+                teammate_speed_bias=new_bias,
             )
+
+        new_bias = float(np.clip(0.90 * old_bias + 0.10 * 1.0, 0.5, 1.5))
+        st.teammate_speed_bias[tid] = new_bias
+        if teammate_speed_bias_out is not None:
+            teammate_speed_bias_out[tid] = new_bias
 
         return EventBResult(
             triggered=False,
@@ -626,6 +762,8 @@ class ReflectionManager:
             force_replan=False,
             teammate_id=tid,
             disconnected_steps=disc_steps,
+            diagnosis_tag="none",
+            teammate_speed_bias=new_bias,
         )
 
     on_reconnect_merge = evaluate_event_b

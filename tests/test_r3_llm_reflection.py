@@ -52,15 +52,29 @@ from train_and_eval.eval_comm_stress import (
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_synthetic_community_graph(n_comm: int) -> CommunityGraph:
+def _make_synthetic_community_graph(n_comm: int, semantic: bool = False, all_cleared: bool = False) -> CommunityGraph:
     """Build a connected synthetic CommunityGraph with n_comm nodes."""
     nodes = {}
     adj = {i: {} for i in range(n_comm)}
     cols = max(2, int(np.ceil(np.sqrt(n_comm))))
+    room_cycle = ("CORRIDOR", "LIVING_HALL", "BEDROOM", "KITCHEN", "BATHROOM", "OFFICE_STUDY", "UTILITY_STORAGE")
     for i in range(n_comm):
         r, c = i // cols, i % cols
         cx, cy = 80.0 + c * 90.0, 80.0 + r * 90.0
-        f_cnt = 0 if (i == 0 and n_comm > 4) else (5 + (i % 7) * 3)
+        f_cnt = 0 if (all_cleared or (i == 0 and n_comm > 4)) else (5 + (i % 7) * 3)
+        kwargs = {}
+        if semantic:
+            rt = room_cycle[i % len(room_cycle)]
+            is_corr = rt in ("CORRIDOR", "LIVING_HALL")
+            kwargs = {
+                "dominant_room_type": rt,
+                "exit_degree": 0,
+                "mean_rf_shield": 0.65 if rt == "UTILITY_STORAGE" else (0.15 if is_corr else 0.30),
+                "has_heavy_only": bool(rt == "UTILITY_STORAGE" and i > 1),
+                "has_debris": bool(i % 5 == 3),
+                "corridor_open_frontiers": int(max(1, f_cnt // 2)) if (is_corr and f_cnt > 0) else 0,
+                "known_free_m2": float(18.0 + (i % 4) * 6.0),
+            }
         nodes[i] = CommunityNode(
             cid=i,
             centroid=np.array([cx, cy], dtype=np.float64),
@@ -71,6 +85,7 @@ def _make_synthetic_community_graph(n_comm: int) -> CommunityGraph:
             visited_ratio=1.0 if f_cnt == 0 else round(0.1 * (i % 5), 2),
             is_cleared=(f_cnt == 0),
             last_updated_step=0,
+            **kwargs,
         )
     for i in range(n_comm):
         r, c = i // cols, i % cols
@@ -84,6 +99,9 @@ def _make_synthetic_community_graph(n_comm: int) -> CommunityGraph:
     if n_comm >= 2 and not adj[n_comm - 1]:
         adj[n_comm - 1][n_comm - 2] = 90.0
         adj[n_comm - 2][n_comm - 1] = 90.0
+    if semantic:
+        for i, cn in nodes.items():
+            cn.exit_degree = len(adj[i])
     node_to_cid = {pt: cid for cid, cn in nodes.items() for pt in cn.member_coords}
     return CommunityGraph(nodes=nodes, adj=adj, node_to_cid=node_to_cid)
 
@@ -121,31 +139,71 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
         cases = [
             (
                 "initial",
-                _make_synthetic_community_graph(3),
-                {"robot_id": 0, "curr_cid": 0, "own_pos": (80.0, 80.0), "mode": "EXPLORE", "unsynced_gain": 0, "last_sync_step": 0, "step": 0},
+                _make_synthetic_community_graph(10, semantic=True),
+                {
+                    "robot_id": 0,
+                    "curr_cid": 0,
+                    "own_pos": (80.0, 80.0),
+                    "role": "HEAVY",
+                    "clearance": "heavy",
+                    "mission_directive": "Map multi-exit corridors first before sweeping dead-end rooms.",
+                    "mode": "EXPLORE",
+                    "unsynced_gain": 0,
+                    "last_sync_step": 0,
+                    "stale_peers_count": 0,
+                    "step": 0,
+                },
                 [],
                 [],
             ),
             (
                 "mid",
-                _make_synthetic_community_graph(14),
-                {"robot_id": 0, "curr_cid": 0, "own_pos": (80.0, 80.0), "mode": "EXPLORE", "unsynced_gain": 900, "last_sync_step": 10, "step": 28},
+                _make_synthetic_community_graph(16, semantic=True),
+                {
+                    "robot_id": 0,
+                    "curr_cid": 0,
+                    "own_pos": (80.0, 80.0),
+                    "role": "SCOUT",
+                    "clearance": "light",
+                    "mission_directive": "Keep light SCOUT out of heavy-only rooms; pair with RELAY sync.",
+                    "mode": "EXPLORE",
+                    "unsynced_gain": 900,
+                    "last_sync_step": 10,
+                    "steps_since_last_high_bw_sync": 18,
+                    "stale_peers_count": 2,
+                    "rssi_summary": {"R1": 2, "R2": 1, "R3": 0},
+                    "step": 28,
+                },
                 [
-                    {"rid": 1, "mode": "EXPLORE", "matched_cid": 5, "unsynced_gain_lvl": 4, "eta_bucket": 5, "age_steps": 6},
-                    {"rid": 2, "mode": "EXPLORE", "matched_cid": 9, "unsynced_gain_lvl": 3, "eta_bucket": 7, "age_steps": 12},
-                    {"rid": 3, "mode": "RENDEZVOUS", "matched_cid": 6, "unsynced_gain_lvl": 8, "eta_bucket": 4, "age_steps": 2},
+                    {"rid": 1, "role": "RELAY", "mode": "EXPLORE", "matched_cid": 5, "unsynced_gain_lvl": 4, "known_free_lvl": 9, "eta_or_stall": 3, "anomaly_flag": 0, "speed_bias": 0.92, "age_steps": 6},
+                    {"rid": 2, "role": "HEAVY", "mode": "EXPLORE", "matched_cid": 9, "unsynced_gain_lvl": 3, "known_free_lvl": 7, "eta_or_stall": 5, "anomaly_flag": 2, "speed_bias": 1.10, "age_steps": 12},
+                    {"rid": 3, "role": "SCOUT", "mode": "RENDEZVOUS", "matched_cid": 6, "unsynced_gain_lvl": 8, "known_free_lvl": 11, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 1.0, "age_steps": 2},
                 ],
                 ["C2 cleared; replan", "ToM 0.67:C4 unclr"],
             ),
             (
                 "large",
-                _make_synthetic_community_graph(25),
-                {"robot_id": 0, "curr_cid": 0, "own_pos": (80.0, 80.0), "mode": "EXPLORE", "unsynced_gain": 3200, "last_sync_step": 20, "step": 75},
+                _make_synthetic_community_graph(25, semantic=True),
+                {
+                    "robot_id": 0,
+                    "curr_cid": 0,
+                    "own_pos": (80.0, 80.0),
+                    "role": "HEAVY",
+                    "clearance": "heavy",
+                    "mission_directive": "Assign scouts to outer rooms and heavy units to obstructed corridors.",
+                    "mode": "EXPLORE",
+                    "unsynced_gain": 3200,
+                    "last_sync_step": 20,
+                    "steps_since_last_high_bw_sync": 55,
+                    "stale_peers_count": 3,
+                    "rssi_summary": {"R1": 1, "R2": 0, "R3": 1, "R4": 2},
+                    "step": 75,
+                },
                 [
-                    {"rid": 1, "mode": "EXPLORE", "matched_cid": 12, "unsynced_gain_lvl": 9, "eta_bucket": 6, "age_steps": 15},
-                    {"rid": 2, "mode": "EXPLORE", "matched_cid": 20, "unsynced_gain_lvl": 6, "eta_bucket": 8, "age_steps": 20},
-                    {"rid": 3, "mode": "EXPLORE", "matched_cid": 15, "unsynced_gain_lvl": 5, "eta_bucket": 5, "age_steps": 10},
-                    {"rid": 4, "mode": "RENDEZVOUS", "matched_cid": 10, "unsynced_gain_lvl": 11, "eta_bucket": 3, "age_steps": 4},
+                    {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 12, "unsynced_gain_lvl": 9, "known_free_lvl": 14, "eta_or_stall": 4, "anomaly_flag": 0, "speed_bias": 0.85, "age_steps": 15},
+                    {"rid": 2, "role": "HEAVY", "mode": "EXPLORE", "matched_cid": 20, "unsynced_gain_lvl": 6, "known_free_lvl": 11, "eta_or_stall": 6, "anomaly_flag": 3, "speed_bias": 0.72, "age_steps": 20},
+                    {"rid": 3, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 15, "unsynced_gain_lvl": 5, "known_free_lvl": 12, "eta_or_stall": 3, "anomaly_flag": 1, "speed_bias": 1.05, "age_steps": 10},
+                    {"rid": 4, "role": "RELAY", "mode": "RENDEZVOUS", "matched_cid": 10, "unsynced_gain_lvl": 11, "known_free_lvl": 16, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 1.0, "age_steps": 4},
                 ],
                 [
                     "Stall C3 MI=0.22",
@@ -157,6 +215,13 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
             ),
         ]
 
+        valid_diagnoses = {
+            "none",
+            "teammate_faster_than_expected",
+            "teammate_stalled_or_blocked",
+            "missed_rdv_timeout",
+            "overlap_risk",
+        }
         for label, cg, self_state, mates, mems in cases:
             msgs = planner.build_messages(
                 self_state=self_state,
@@ -164,8 +229,12 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
                 teammate_beliefs=mates,
                 reflection_memories=mems,
             )
+            joined_prompt = "\n".join(m["content"] for m in msgs)
+            for forbidden_substr in ("Directive:", "rdv_signal", "rdv_hub_hint"):
+                assert forbidden_substr not in joined_prompt, f"[{label}] Crutch substring {forbidden_substr!r} found in prompt"
+
             est_toks = planner.estimate_prompt_tokens(msgs)
-            assert 600 <= est_toks <= 1000, f"[{label}] estimate_prompt_tokens={est_toks} out of [600, 1000]"
+            assert 700 <= est_toks <= 1200, f"[{label}] estimate_prompt_tokens={est_toks} out of [700, 1200]"
 
             res = planner.plan_sync(
                 self_state=self_state,
@@ -176,23 +245,156 @@ def test_llm_slow_planner_token_budget_schema_reachability_and_no_fallback():
             print(
                 f" [vLLM {label}] est_toks={est_toks} prompt_toks={res.prompt_tokens} "
                 f"comp_toks={res.completion_tokens} latency_s={res.async_llm_latency_sec:.3f} "
-                f"mode={res.plan.mode} targets={res.plan.target_sequence}"
+                f"mode={res.plan.mode} beh={res.plan.fast_behavior} conf={res.plan.guidance_confidence:.2f} "
+                f"targets={res.plan.target_sequence}"
             )
             assert res.used_fallback is False, f"[{label}] fallback used: {res.error_message}"
-            assert 600 <= res.prompt_tokens <= 1000, f"[{label}] live vLLM prompt_tokens={res.prompt_tokens} out of [600, 1000]"
+            assert 700 <= res.prompt_tokens <= 1200, f"[{label}] live LLM prompt_tokens={res.prompt_tokens} out of [700, 1200]"
 
-            # Pydantic schema + semantic invariants
             assert isinstance(res.plan, SlowPlanSchema)
-            assert res.plan.mode in {"EXPLORE", "RENDEZVOUS"}
-            assert res.plan.mode.lower() in {"explore", "rendezvous"}
+            assert res.plan.mode in {"EXPLORE", "RENDEZVOUS", "CLOSURE_RDV"}
+            assert res.plan.fast_behavior in {"BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"}
+            assert 0.2 <= res.plan.guidance_confidence <= 1.0
+            assert isinstance(res.plan.unseen_branch_forecast, dict)
+            assert res.plan.divergence_diagnosis in valid_diagnoses
             assert 1 <= len(res.plan.target_sequence) <= 3
             assert isinstance(res.plan.switch_to_rdv_after_first_comm, bool)
+            expected_irdv = 1.0 if res.plan.mode in ("RENDEZVOUS", "CLOSURE_RDV") else 0.0
+            assert res.i_rdv == expected_irdv
 
             comms, adj = _extract_graph_structures(cg)
             reachable = _bfs_reachable(self_state["curr_cid"], comms, adj)
             for cid in res.plan.target_sequence:
                 assert cid in reachable, f"[{label}] target cid {cid} not reachable in G_g"
             assert len(res.macro_path) >= 1
+    finally:
+        planner.close()
+
+
+def test_llm_slow_planner_v2_scout_safety_and_autonomous_closure_rdv():
+    planner = LLMSlowPlanner(
+        base_url=VLLM_BASE_URL,
+        model_name=VLLM_MODEL_NAME,
+        timeout_sec=30.0,
+        use_guided_json=True,
+    )
+    try:
+        # 1) Safety-only validate_and_repair_plan: never overrides LLM mode, removes heavy_only for SCOUT
+        cg_safe = _make_synthetic_community_graph(6, semantic=True)
+        for cid in cg_safe.nodes:
+            cg_safe.nodes[cid].has_heavy_only = False
+            cg_safe.nodes[cid].frontier_count = 6
+        cg_safe.nodes[2].has_heavy_only = True
+        cg_safe.nodes[2].frontier_count = 25
+
+        raw_scout_heavy = SlowPlanSchema(
+            unseen_branch_forecast={"C2": "DEEP_WING"},
+            predicted_teammate_cleared={"1": ["C1"]},
+            divergence_diagnosis="none",
+            mode="EXPLORE",
+            fast_behavior="BACKBONE_FAST",
+            guidance_confidence=0.9,
+            target_sequence=[2, 3],
+            rendezvous_hub=None,
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="scout test",
+        )
+        rep_scout, was_rep_scout = planner.validate_and_repair_plan(
+            raw_scout_heavy,
+            curr_cid=0,
+            own_pos=(80.0, 80.0),
+            community_graph=cg_safe,
+            robot_clearance="light",
+        )
+        assert was_rep_scout is True
+        assert rep_scout.mode == "EXPLORE"
+        assert 2 not in rep_scout.target_sequence
+        assert len(rep_scout.target_sequence) >= 1
+
+        # Mode autonomy preserved: CLOSURE_RDV not overridden when allow_closure_rdv=True
+        raw_closure = SlowPlanSchema(
+            mode="CLOSURE_RDV",
+            fast_behavior="THOROUGH_CLOSURE",
+            guidance_confidence=0.85,
+            target_sequence=[1],
+            rendezvous_hub=1,
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="closure test",
+        )
+        rep_closure, _ = planner.validate_and_repair_plan(
+            raw_closure,
+            curr_cid=0,
+            own_pos=(80.0, 80.0),
+            community_graph=cg_safe,
+            robot_clearance="light",
+            allow_closure_rdv=True,
+        )
+        assert rep_closure.mode == "CLOSURE_RDV"
+        rep_demoted, _ = planner.validate_and_repair_plan(
+            raw_closure,
+            curr_cid=0,
+            own_pos=(80.0, 80.0),
+            community_graph=cg_safe,
+            robot_clearance="light",
+            allow_closure_rdv=False,
+        )
+        assert rep_demoted.mode == "RENDEZVOUS"
+
+        # 2) Live DeepSeek SCOUT clearance compliance
+        res_scout = planner.plan_sync(
+            self_state={
+                "robot_id": 1,
+                "curr_cid": 0,
+                "own_pos": (80.0, 80.0),
+                "role": "SCOUT",
+                "clearance": "light",
+                "mission_directive": "Keep light SCOUT units out of heavy_only rooms; explore safe corridors.",
+                "known_free_m2": 64.0,
+                "local_frontier_cnt": 50,
+                "stale_peers_count": 0,
+                "step": 12,
+            },
+            community_graph=cg_safe,
+            teammate_beliefs=[
+                {"rid": 0, "role": "HEAVY", "mode": "EXPLORE", "matched_cid": 4, "unsynced_gain_lvl": 2, "known_free_lvl": 6, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 1.0, "age_steps": 3}
+            ],
+            reflection_memories=[],
+        )
+        assert res_scout.used_fallback is False, f"SCOUT fallback: {res_scout.error_message}"
+        assert 2 not in res_scout.plan.target_sequence
+
+        # 3) Live DeepSeek autonomous CLOSURE_RDV when local_frontier_cnt == 0 + un-synced teammates
+        cg_cleared = _make_synthetic_community_graph(8, semantic=True, all_cleared=True)
+        res_closure = planner.plan_sync(
+            self_state={
+                "robot_id": 0,
+                "curr_cid": 1,
+                "own_pos": (170.0, 80.0),
+                "role": "HEAVY",
+                "clearance": "heavy",
+                "mission_directive": "Trigger CLOSURE_RDV to merge full map when local frontiers are 0 and teammates remain unsynced.",
+                "mode": "EXPLORE",
+                "known_free_m2": 140.0,
+                "local_frontier_cnt": 0,
+                "unsynced_gain": 4200,
+                "steps_since_last_high_bw_sync": 45,
+                "stale_peers_count": 2,
+                "rssi_summary": {"R1": 0, "R2": 1},
+                "step": 88,
+            },
+            community_graph=cg_cleared,
+            teammate_beliefs=[
+                {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 5, "unsynced_gain_lvl": 8, "known_free_lvl": 14, "eta_or_stall": 3, "anomaly_flag": 5, "speed_bias": 1.0, "age_steps": 22},
+                {"rid": 2, "role": "RELAY", "mode": "CLOSURE_RDV", "matched_cid": 3, "unsynced_gain_lvl": 7, "known_free_lvl": 12, "eta_or_stall": 2, "anomaly_flag": 5, "speed_bias": 0.95, "age_steps": 8},
+            ],
+            reflection_memories=["0 fr, peers unsynced; CLOSURE"],
+        )
+        assert res_closure.used_fallback is False, f"CLOSURE fallback: {res_closure.error_message}"
+        assert 700 <= res_closure.prompt_tokens <= 1200
+        assert res_closure.plan.mode in {"CLOSURE_RDV", "RENDEZVOUS"}
+        assert res_closure.plan.mode == "CLOSURE_RDV", f"Expected autonomous CLOSURE_RDV, got {res_closure.plan}"
+        assert res_closure.i_rdv == 1.0
+        assert res_closure.plan.rendezvous_hub in cg_cleared.nodes
     finally:
         planner.close()
 
@@ -383,6 +585,89 @@ def test_reflection_manager_event_b_tom_error_boundary_and_spatial_alignment():
     assert ev_spatial.memory_entry is not None and len(ev_spatial.memory_entry) <= 30
 
 
+def test_reflection_manager_v2_event_a_hazards_closure_and_event_b_missed_rdv():
+    rm = ReflectionManager(
+        robot_id=0,
+        memory_maxlen=5,
+        window_size=10,
+        tom_error_threshold=0.30,
+        max_memory_chars=30,
+    )
+    rm.notify_plan_adopted(step=0, target_cid=3, robot_id=0)
+
+    ev_blk = rm.update_step(
+        step=2,
+        delta_free=10.0,
+        target_community_id=3,
+        target_frontier_count=5,
+        geo_dist_to_target=120.0,
+        robot_id=0,
+        blockage_discovered=True,
+    )
+    assert ev_blk.triggered is True
+    assert ev_blk.force_replan is True
+    assert ev_blk.reason == "blockage_discovered"
+    assert ev_blk.memory_entry is not None and len(ev_blk.memory_entry) <= 30
+
+    ev_rf = rm.update_step(
+        step=3,
+        delta_free=10.0,
+        target_community_id=3,
+        target_frontier_count=5,
+        geo_dist_to_target=115.0,
+        robot_id=0,
+        rf_blackout_entry=True,
+    )
+    assert ev_rf.triggered is True
+    assert ev_rf.force_replan is True
+    assert ev_rf.reason == "rf_blackout_entry"
+    assert ev_rf.memory_entry is not None and len(ev_rf.memory_entry) <= 30
+
+    ev_cls = rm.update_step(
+        step=4,
+        delta_free=0.0,
+        target_community_id=3,
+        target_frontier_count=0,
+        geo_dist_to_target=20.0,
+        robot_id=0,
+        local_frontiers_cleared=True,
+        has_unsynced_peers=True,
+    )
+    assert ev_cls.triggered is True
+    assert ev_cls.force_replan is True
+    assert ev_cls.reason == "local_frontiers_cleared"
+    assert ev_cls.memory_entry is not None and len(ev_cls.memory_entry) <= 30
+
+    bias_map = {1: 1.0, 2: 1.0}
+    ev_miss = rm.evaluate_event_b(
+        robot_id=0,
+        teammate_id=2,
+        disconnected_steps=20,
+        step=25,
+        missed_rdv_peer=2,
+        teammate_speed_bias_out=bias_map,
+    )
+    assert ev_miss.triggered is True
+    assert ev_miss.force_replan is True
+    assert ev_miss.diagnosis_tag == "missed_rdv_timeout"
+    assert ev_miss.memory_entry is not None and len(ev_miss.memory_entry) <= 30
+    assert 0.5 <= bias_map[2] < 1.0
+
+    # Teammate cleared MORE regions than predicted -> faster than expected (> 1.0)
+    ev_fast = rm.evaluate_event_b(
+        robot_id=0,
+        teammate_id=1,
+        predicted_cleared_cids={1},
+        real_cleared_cids={1, 2, 3, 4},
+        disconnected_steps=15,
+        step=40,
+        teammate_speed_bias_out=bias_map,
+    )
+    assert ev_fast.triggered is True
+    assert ev_fast.diagnosis_tag == "teammate_faster_than_expected"
+    assert 1.0 < bias_map[1] <= 1.5
+
+
 # ---------------------------------------------------------------------------
 # 3. Complex Maze End-to-End Stepwise Trace -> results/r3_stepwise_trace.log
 # ---------------------------------------------------------------------------
@@ -538,6 +823,6 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
         assert env.blocking_wait_sec == 0.0
         assert llm_ad.llm_fallback_calls == 0
         assert llm_ad.llm_success_calls >= 1
-        assert all(600 <= tok <= 1000 for tok in llm_ad.prompt_tokens_list)
+        assert all(700 <= tok <= 1200 for tok in llm_ad.prompt_tokens_list)
     finally:
         llm.close()

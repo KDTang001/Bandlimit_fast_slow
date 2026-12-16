@@ -13,7 +13,7 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 @dataclass
 class SlowPlan:
-    mode: str  # "EXPLORE" | "RENDEZVOUS"
+    mode: str  # "EXPLORE" | "RENDEZVOUS" | "CLOSURE_RDV"
     target_sequence: List[int]
     rendezvous_hub: Optional[int]
     predicted_teammate_cleared: List[int]
@@ -21,6 +21,10 @@ class SlowPlan:
     reason_summary: str
     macro_path: List[Tuple[float, float]] = field(default_factory=list)
     created_step: int = 0
+    fast_behavior: str = "BALANCED_SWEEP"
+    guidance_confidence: float = 1.0
+    unseen_branch_forecast: Dict[str, str] = field(default_factory=dict)
+    divergence_diagnosis: str = "none"
 
 
 def _extract_communities_and_adj(
@@ -47,14 +51,21 @@ def _extract_communities_and_adj(
         if isinstance(obj, dict):
             cid = int(obj.get("cid", key))
             centroid = np.asarray(obj.get("centroid", obj.get("xy", (0.0, 0.0))), dtype=float)
+            f_cnt = int(obj.get("frontier_count", obj.get("frontiers", 0)))
             communities[cid] = {
                 "cid": cid,
                 "centroid": (float(centroid[0]), float(centroid[1])),
-                "frontier_count": int(obj.get("frontier_count", obj.get("frontiers", 0))),
-                "total_utility": float(obj.get("total_utility", obj.get("utility", obj.get("frontier_count", 0)))),
+                "frontier_count": f_cnt,
+                "total_utility": float(obj.get("total_utility", obj.get("utility", f_cnt))),
                 "visited_ratio": float(obj.get("visited_ratio", 0.0)),
-                "is_cleared": bool(obj.get("is_cleared", int(obj.get("frontier_count", 0)) == 0)),
+                "is_cleared": bool(obj.get("is_cleared", f_cnt == 0)),
                 "member_coords": obj.get("member_coords", []),
+                "dominant_room_type": str(obj.get("dominant_room_type", obj.get("room_type", "UNKNOWN"))),
+                "exit_degree": int(obj.get("exit_degree", 0)),
+                "mean_rf_shield": float(obj.get("mean_rf_shield", obj.get("rf_shield", 0.0))),
+                "has_heavy_only": bool(obj.get("has_heavy_only", obj.get("has_heavy_only_hazard", False))),
+                "has_debris": bool(obj.get("has_debris", False)),
+                "corridor_open_frontiers": int(obj.get("corridor_open_frontiers", 0)),
             }
         else:
             cid = int(getattr(obj, "cid", key))
@@ -68,6 +79,12 @@ def _extract_communities_and_adj(
                 "visited_ratio": float(getattr(obj, "visited_ratio", 0.0)),
                 "is_cleared": bool(getattr(obj, "is_cleared", f_cnt == 0)),
                 "member_coords": getattr(obj, "member_coords", []),
+                "dominant_room_type": str(getattr(obj, "dominant_room_type", "UNKNOWN")),
+                "exit_degree": int(getattr(obj, "exit_degree", 0)),
+                "mean_rf_shield": float(getattr(obj, "mean_rf_shield", 0.0)),
+                "has_heavy_only": bool(getattr(obj, "has_heavy_only", getattr(obj, "has_heavy_only_hazard", False))),
+                "has_debris": bool(getattr(obj, "has_debris", False)),
+                "corridor_open_frontiers": int(getattr(obj, "corridor_open_frontiers", 0)),
             }
 
     adj: Dict[int, Dict[int, float]] = {cid: {} for cid in communities}
@@ -161,9 +178,12 @@ def _astar_community_path(
     dst_cid: int,
     communities: Dict[int, Dict[str, Any]],
     adj: Dict[int, Dict[int, float]],
+    blocked_cids: Optional[Set[int]] = None,
 ) -> List[int]:
     if src_cid == dst_cid:
         return [src_cid]
+    if src_cid not in communities or dst_cid not in communities:
+        return [dst_cid] if dst_cid in communities else []
     dst_xy = communities[dst_cid]["centroid"]
     g_score: Dict[int, float] = {src_cid: 0.0}
     came_from: Dict[int, int] = {}
@@ -177,6 +197,7 @@ def _astar_community_path(
         )
     ]
     closed: Set[int] = set()
+    blocked = blocked_cids or set()
     while pq:
         _, u = heapq.heappop(pq)
         if u == dst_cid:
@@ -192,6 +213,8 @@ def _astar_community_path(
         for v, w in adj.get(u, {}).items():
             if v in closed:
                 continue
+            if v in blocked and v != dst_cid and v != src_cid:
+                continue
             tentative_g = g_score[u] + max(float(w), 1e-3)
             if tentative_g < g_score.get(v, float("inf")):
                 came_from[v] = u
@@ -201,6 +224,8 @@ def _astar_community_path(
                     communities[v]["centroid"][1] - dst_xy[1],
                 )
                 heapq.heappush(pq, (tentative_g + h, v))
+    if blocked:
+        return _astar_community_path(src_cid, dst_cid, communities, adj, blocked_cids=None)
     return [src_cid, dst_cid]
 
 
@@ -289,8 +314,198 @@ def _solve_open_tsp_ortools(
     return order
 
 
+def _normalize_packet_mode(raw_mode: Any) -> str:
+    if isinstance(raw_mode, (int, np.integer)):
+        iv = int(raw_mode)
+        if iv == 1:
+            return "RENDEZVOUS"
+        if iv == 2:
+            return "CLOSURE_RDV"
+        return "EXPLORE"
+    s = str(raw_mode or "EXPLORE").strip().upper()
+    if s in ("CLOSURE_RDV", "2"):
+        return "CLOSURE_RDV"
+    if s in ("RENDEZVOUS", "1"):
+        return "RENDEZVOUS"
+    return "EXPLORE"
+
+
+def _parse_teammate_beliefs(
+    teammate_beliefs: Optional[Any],
+    robot_id: int,
+    communities: Dict[int, Dict[str, Any]],
+    step: int = 0,
+) -> Tuple[List[Dict[str, Any]], Set[int], List[Tuple[float, float]]]:
+    """Normalize 24-bit/32-bit teammate packet dicts into structured records + target cids/anchors."""
+    teammate_list: List[Dict[str, Any]] = []
+    if isinstance(teammate_beliefs, dict):
+        items = sorted(teammate_beliefs.items(), key=lambda kv: int(kv[0]))
+        for k, v in items:
+            if int(k) == int(robot_id):
+                continue
+            if isinstance(v, dict):
+                entry = dict(v)
+                entry.setdefault("robot_id", int(k))
+            else:
+                entry = {
+                    "robot_id": int(getattr(v, "robot_id", k)),
+                    "matched_cid": getattr(v, "matched_cid", getattr(v, "target_cid", getattr(v, "cid", None))),
+                    "unsynced_gain_lvl": getattr(v, "unsynced_gain_lvl", 0),
+                    "known_free_lvl": getattr(v, "known_free_lvl", 0),
+                    "anomaly_flag": getattr(v, "anomaly_flag", 0),
+                    "pos": getattr(v, "pos", getattr(v, "xy", None)),
+                    "mode": getattr(v, "mode", "EXPLORE"),
+                    "age_steps": getattr(v, "age_steps", getattr(v, "age", 0)),
+                }
+            teammate_list.append(entry)
+    elif isinstance(teammate_beliefs, (list, tuple)):
+        for v in teammate_beliefs:
+            if isinstance(v, dict):
+                rid_v = int(v.get("robot_id", v.get("rid", -1)))
+                if rid_v != int(robot_id):
+                    entry = dict(v)
+                    entry.setdefault("robot_id", rid_v)
+                    teammate_list.append(entry)
+
+    target_cids: Set[int] = set()
+    target_pts: List[Tuple[float, float]] = []
+    for tb in teammate_list:
+        tb["mode_norm"] = _normalize_packet_mode(tb.get("mode", "EXPLORE"))
+        if "age_steps" not in tb and "age" not in tb and "last_comm_step" in tb:
+            tb["age_steps"] = max(0, int(step) - int(tb.get("last_comm_step", step)))
+        tb.setdefault("age_steps", int(tb.get("age", 0)))
+        mc = tb.get("matched_cid", tb.get("target_cid", tb.get("cid")))
+        wx = tb.get("wx")
+        wy = tb.get("wy")
+        pos_raw = tb.get("pos", tb.get("xy", tb.get("target_coord")))
+        if (wx is None or wy is None) and pos_raw is not None and len(pos_raw) >= 2:
+            wx, wy = float(pos_raw[0]), float(pos_raw[1])
+        if mc is not None and int(mc) in communities:
+            target_cids.add(int(mc))
+            if wx is None or wy is None:
+                wx, wy = communities[int(mc)]["centroid"]
+        elif wx is not None and wy is not None and communities:
+            near_c = _nearest_community((float(wx), float(wy)), communities)
+            if near_c in communities:
+                tb["matched_cid"] = near_c
+                target_cids.add(near_c)
+        if wx is not None and wy is not None:
+            target_pts.append((float(wx), float(wy)))
+    return teammate_list, target_cids, target_pts
+
+
+def _accessible_and_blocked(
+    communities: Dict[int, Dict[str, Any]],
+    robot_clearance: str,
+) -> Tuple[List[int], Set[int]]:
+    """Split communities into accessible list and heavy_only blocked set for light clearance."""
+    clr = str(robot_clearance or "heavy").strip().lower()
+    if clr != "light":
+        return list(communities.keys()), set()
+    blocked = {cid for cid, info in communities.items() if info.get("has_heavy_only", False)}
+    accessible = [cid for cid in communities if cid not in blocked]
+    if not accessible:
+        return list(communities.keys()), set()
+    return accessible, blocked
+
+
+def _select_bridge_hub(
+    curr_cid: int,
+    tm_cid: Optional[int],
+    communities: Dict[int, Dict[str, Any]],
+    adj: Dict[int, Dict[int, float]],
+    blocked_cids: Set[int],
+) -> int:
+    """Pick an accessible bridge hub (preferring high exit_degree near geodesic midpoint)."""
+    accessible = [c for c in communities if c not in blocked_cids] or list(communities.keys())
+    if tm_cid is None or tm_cid not in communities:
+        return curr_cid if curr_cid not in blocked_cids else accessible[0]
+    path = _astar_community_path(curr_cid, tm_cid, communities, adj, blocked_cids=blocked_cids)
+    safe_path = [c for c in path if c not in blocked_cids]
+    if len(safe_path) >= 3:
+        mid = len(safe_path) // 2
+        cands = safe_path[max(1, mid - 1) : min(len(safe_path), mid + 2)]
+        return int(
+            max(
+                cands,
+                key=lambda c: (
+                    int(communities[c].get("exit_degree", len(adj.get(c, {})))),
+                    -abs(safe_path.index(c) - mid),
+                ),
+            )
+        )
+    if safe_path:
+        return int(safe_path[len(safe_path) // 2])
+    if tm_cid not in blocked_cids:
+        return int(tm_cid)
+    tx, ty = communities[tm_cid]["centroid"]
+    return int(
+        min(
+            accessible,
+            key=lambda c: math.hypot(
+                communities[c]["centroid"][0] - tx,
+                communities[c]["centroid"][1] - ty,
+            ),
+        )
+    )
+
+
+def _order_and_expand_macro_path(
+    curr_cid: int,
+    pos_xy: Tuple[float, float],
+    selected_cids: List[int],
+    communities: Dict[int, Dict[str, Any]],
+    adj: Dict[int, Dict[int, float]],
+    geo_dists: Dict[int, float],
+    frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
+    blocked_cids: Optional[Set[int]] = None,
+    order_tsp: bool = True,
+) -> Tuple[List[int], List[Tuple[float, float]]]:
+    """Optionally order selected_cids via OR-Tools open-path TSP and expand A* macro_path."""
+    ordered = list(selected_cids)
+    if order_tsp and len(ordered) >= 2:
+        cid_dijk_cache: Dict[int, Dict[int, float]] = {curr_cid: geo_dists}
+        for cid in ordered:
+            cid_dijk_cache[cid], _ = _dijkstra_all(cid, communities, adj)
+
+        def _pair_dist(i: int, j: int, pt_i: Tuple[float, float], pt_j: Tuple[float, float]) -> float:
+            src_c = curr_cid if i == 0 else ordered[i - 1]
+            dst_c = ordered[j - 1]
+            d_geo = cid_dijk_cache.get(src_c, {}).get(dst_c)
+            if d_geo is not None:
+                return d_geo
+            return math.hypot(pt_i[0] - pt_j[0], pt_i[1] - pt_j[1]) + 400.0
+
+        wp_coords = [communities[c]["centroid"] for c in ordered]
+        order_idx = _solve_open_tsp_ortools(pos_xy, wp_coords, pairwise_dist_fn=_pair_dist)
+        ordered = [ordered[idx] for idx in order_idx]
+
+    macro_path: List[Tuple[float, float]] = []
+    cur_node = curr_cid
+    for target_cid in ordered:
+        seg = _astar_community_path(cur_node, target_cid, communities, adj, blocked_cids=blocked_cids)
+        for node_cid in seg:
+            pt = communities[node_cid]["centroid"]
+            if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
+                macro_path.append(pt)
+        if frontier_sub_clusters and target_cid in frontier_sub_clusters:
+            sub_pts = [(float(p[0]), float(p[1])) for p in frontier_sub_clusters[target_cid]]
+            if len(sub_pts) >= 2:
+                anchor = macro_path[-1] if macro_path else pos_xy
+                sub_order = _solve_open_tsp_ortools(anchor, sub_pts)
+                sub_pts = [sub_pts[idx] for idx in sub_order]
+            for pt in sub_pts:
+                if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
+                    macro_path.append(pt)
+        cur_node = target_cid
+
+    if not macro_path:
+        macro_path = [communities[ordered[0]]["centroid"]] if ordered else [pos_xy]
+    return ordered, macro_path
+
+
 class MockSlowPlanner:
-    """Pure-Python + OR-Tools fast heuristic slow planner (60% explore / 20% random / 20% rdv)."""
+    """Pure-Python + OR-Tools fast curriculum slow planner for RL training (zero LLM calls)."""
 
     def __init__(
         self,
@@ -313,6 +528,7 @@ class MockSlowPlanner:
         robot_id: int,
         community_graph: Any,
         step: int,
+        robot_clearance: str = "heavy",
     ) -> bool:
         state = self._robot_state.get(robot_id)
         if state is None or state.get("plan") is None:
@@ -329,6 +545,8 @@ class MockSlowPlanner:
         target_cid = plan.target_sequence[0]
         if target_cid not in communities:
             return True
+        if str(robot_clearance or "heavy").strip().lower() == "light" and communities[target_cid].get("has_heavy_only", False):
+            return True
         if plan.mode == "EXPLORE" and communities[target_cid]["frontier_count"] <= 0:
             return True
         return False
@@ -342,9 +560,14 @@ class MockSlowPlanner:
         teammate_beliefs: Optional[Any] = None,
         frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
         force_replan: bool = False,
+        known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+        robot_clearance: str = "heavy",
+        allow_rendezvous: bool = True,
+        is_ideal_comm: bool = False,
+        local_frontier_cnt: Optional[int] = None,
     ) -> SlowPlan:
         """Return cached plan unless cadence T_plan elapsed or current target cleared."""
-        if force_replan or self.should_replan(robot_id, community_graph, step):
+        if force_replan or self.should_replan(robot_id, community_graph, step, robot_clearance=robot_clearance):
             return self.plan(
                 robot_id=robot_id,
                 community_graph=community_graph,
@@ -352,8 +575,34 @@ class MockSlowPlanner:
                 step=step,
                 teammate_beliefs=teammate_beliefs,
                 frontier_sub_clusters=frontier_sub_clusters,
+                known_teammate_positions=known_teammate_positions,
+                robot_clearance=robot_clearance,
+                allow_rendezvous=allow_rendezvous,
+                is_ideal_comm=is_ideal_comm,
+                local_frontier_cnt=local_frontier_cnt,
             )
         return self._robot_state[robot_id]["plan"]
+
+    def _sample_curriculum_behavior(
+        self,
+        mode: str,
+        selected_cids: Sequence[int],
+        communities: Dict[int, Dict[str, Any]],
+    ) -> str:
+        if mode == "CLOSURE_RDV":
+            return "THOROUGH_CLOSURE"
+        if mode == "RENDEZVOUS":
+            return "BACKBONE_FAST" if float(self.rng.random()) < 0.7 else "BALANCED_SWEEP"
+        # EXPLORE curriculum across BACKBONE_FAST / BALANCED_SWEEP / THOROUGH_CLOSURE
+        if selected_cids and selected_cids[0] in communities:
+            lead = communities[selected_cids[0]]
+            rt = str(lead.get("dominant_room_type", "UNKNOWN"))
+            exits = int(lead.get("exit_degree", 0))
+            if rt in ("CORRIDOR", "LIVING_HALL") or exits >= 3:
+                return str(self.rng.choice(["BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"], p=[0.6, 0.25, 0.15]))
+            if rt in ("BEDROOM", "BATHROOM", "UTILITY_STORAGE"):
+                return str(self.rng.choice(["BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"], p=[0.15, 0.35, 0.50]))
+        return str(self.rng.choice(["BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"], p=[0.35, 0.35, 0.30]))
 
     def plan(
         self,
@@ -363,8 +612,14 @@ class MockSlowPlanner:
         step: int,
         teammate_beliefs: Optional[Any] = None,
         frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
+        known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+        robot_clearance: str = "heavy",
+        allow_rendezvous: bool = True,
+        is_ideal_comm: bool = False,
+        local_frontier_cnt: Optional[int] = None,
     ) -> SlowPlan:
-        """Compute a fresh SlowPlan via 60/20/20 mixture + OR-Tools open-path TSP."""
+        """Compute a fresh SlowPlan via ProcTHOR curriculum mixture + OR-Tools open-path TSP."""
+        del known_teammate_positions
         communities, adj = _extract_communities_and_adj(community_graph)
         pos_xy = (float(own_pos[0]), float(own_pos[1]))
 
@@ -378,6 +633,8 @@ class MockSlowPlanner:
                 reason_summary="empty_community_graph",
                 macro_path=[pos_xy],
                 created_step=int(step),
+                fast_behavior="BALANCED_SWEEP",
+                guidance_confidence=1.0,
             )
             t_plan = int(self.rng.integers(self.replan_interval_range[0], self.replan_interval_range[1] + 1))
             self._robot_state[robot_id] = {"plan": empty_plan, "next_replan_step": int(step) + t_plan}
@@ -385,152 +642,104 @@ class MockSlowPlanner:
 
         curr_cid = _nearest_community(pos_xy, communities)
         geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
+        accessible_cids, blocked_cids = _accessible_and_blocked(communities, robot_clearance)
+        teammate_list, teammate_target_cids, _ = _parse_teammate_beliefs(
+            teammate_beliefs, robot_id=robot_id, communities=communities, step=step
+        )
 
-        # Parse teammate beliefs (from 24-bit packets or direct state dicts)
-        teammate_list: List[Dict[str, Any]] = []
-        if isinstance(teammate_beliefs, dict):
-            for k, v in teammate_beliefs.items():
-                if int(k) == int(robot_id):
-                    continue
-                if isinstance(v, dict):
-                    entry = dict(v)
-                    entry.setdefault("robot_id", int(k))
-                    teammate_list.append(entry)
-                else:
-                    teammate_list.append(
-                        {
-                            "robot_id": int(getattr(v, "robot_id", k)),
-                            "matched_cid": getattr(v, "matched_cid", getattr(v, "target_cid", None)),
-                            "unsynced_gain_lvl": getattr(v, "unsynced_gain_lvl", 0),
-                            "pos": getattr(v, "pos", getattr(v, "xy", None)),
-                            "mode": getattr(v, "mode", "EXPLORE"),
-                        }
-                    )
-        elif isinstance(teammate_beliefs, (list, tuple)):
-            for v in teammate_beliefs:
-                if isinstance(v, dict):
-                    if int(v.get("robot_id", -1)) != int(robot_id):
-                        teammate_list.append(v)
+        accessible_frontiers = [c for c in accessible_cids if communities[c]["frontier_count"] > 0]
+        eff_local_fr = (
+            int(local_frontier_cnt)
+            if local_frontier_cnt is not None
+            else sum(communities[c]["frontier_count"] for c in accessible_cids)
+        )
+        frontier_cids = accessible_frontiers if accessible_frontiers else list(accessible_cids)
 
-        teammate_target_cids: Set[int] = set()
-        for tb in teammate_list:
-            mc = tb.get("matched_cid", tb.get("target_cid"))
-            if mc is not None and int(mc) in communities:
-                teammate_target_cids.add(int(mc))
-
-        frontier_cids = [cid for cid, info in communities.items() if info["frontier_count"] > 0]
-        if not frontier_cids:
-            frontier_cids = list(communities.keys())
-
-        # Draw mixture branch: 60% heuristic explore, 20% random frontier, 20% active rendezvous
-        u_draw = float(self.rng.random())
         mode = "EXPLORE"
         rendezvous_hub: Optional[int] = None
         selected_cids: List[int] = []
         reason_summary = ""
+        rdv_allowed = bool(allow_rendezvous and not is_ideal_comm and len(teammate_list) > 0)
 
-        if u_draw >= 0.80 and len(teammate_list) > 0:
-            # 20% Active Rendezvous
+        # 1) Closure RDV when local frontiers are 0 and un-synced teammates exist
+        if rdv_allowed and eff_local_fr == 0 and not accessible_frontiers:
             best_tm = max(
                 teammate_list,
                 key=lambda tb: (
+                    1.0 if tb.get("mode_norm") in ("CLOSURE_RDV", "RENDEZVOUS") else 0.0,
                     float(tb.get("unsynced_gain_lvl", 0)),
                     -float(tb.get("age_steps", 0)),
                 ),
             )
-            tm_cid = best_tm.get("matched_cid", best_tm.get("target_cid"))
-            tm_pos = best_tm.get("pos", best_tm.get("xy"))
-            if tm_cid is not None and int(tm_cid) in communities:
-                tm_cid = int(tm_cid)
-            elif tm_pos is not None:
-                tm_cid = _nearest_community((float(tm_pos[0]), float(tm_pos[1])), communities)
-            else:
-                tm_cid = None
-
-            if tm_cid is not None:
-                mode = "RENDEZVOUS"
-                path_to_tm = _astar_community_path(curr_cid, tm_cid, communities, adj)
-                hub_cid = path_to_tm[len(path_to_tm) // 2] if len(path_to_tm) >= 2 else tm_cid
-                rendezvous_hub = int(hub_cid)
-                selected_cids = [rendezvous_hub]
-                # Optionally chain a nearby frontier community after hub if available
-                if tm_cid != rendezvous_hub and communities[tm_cid]["frontier_count"] > 0:
-                    selected_cids.append(tm_cid)
-                reason_summary = (
-                    f"active_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')} "
-                    f"(gain={best_tm.get('unsynced_gain_lvl', 0)})"
+            tm_cid = best_tm.get("matched_cid")
+            hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+            mode = "CLOSURE_RDV"
+            rendezvous_hub = int(hub_cid)
+            selected_cids = [rendezvous_hub]
+            reason_summary = f"closure_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')}"
+        else:
+            # 2) 60% heuristic explore, 20% random frontier, 20% active rendezvous
+            u_draw = float(self.rng.random())
+            if rdv_allowed and u_draw >= 0.80:
+                best_tm = max(
+                    teammate_list,
+                    key=lambda tb: (
+                        float(tb.get("unsynced_gain_lvl", 0)),
+                        -float(tb.get("age_steps", 0)),
+                    ),
                 )
+                tm_cid = best_tm.get("matched_cid")
+                if tm_cid is not None:
+                    mode = "RENDEZVOUS"
+                    hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+                    rendezvous_hub = int(hub_cid)
+                    selected_cids = [rendezvous_hub]
+                    if tm_cid != rendezvous_hub and tm_cid not in blocked_cids and communities[tm_cid]["frontier_count"] > 0:
+                        selected_cids.append(int(tm_cid))
+                    reason_summary = (
+                        f"active_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')} "
+                        f"(gain={best_tm.get('unsynced_gain_lvl', 0)})"
+                    )
 
-        if not selected_cids and 0.60 <= u_draw < 0.80:
-            # 20% Random Legal Frontier Explore
-            reachable_frontiers = [c for c in frontier_cids if c in geo_dists]
-            pool = reachable_frontiers if reachable_frontiers else frontier_cids
-            k_pick = min(int(self.rng.integers(1, 4)), len(pool))
-            chosen = self.rng.choice(pool, size=k_pick, replace=False)
-            selected_cids = [int(c) for c in chosen]
-            reason_summary = f"random_frontier: cids={selected_cids}"
+            if not selected_cids and 0.60 <= u_draw < 0.80:
+                reachable_frontiers = [c for c in frontier_cids if c in geo_dists]
+                pool = reachable_frontiers if reachable_frontiers else frontier_cids
+                k_pick = min(int(self.rng.integers(1, 4)), len(pool))
+                chosen = self.rng.choice(pool, size=k_pick, replace=False)
+                selected_cids = [int(c) for c in chosen]
+                reason_summary = f"random_frontier: cids={selected_cids}"
 
-        if not selected_cids:
-            # 60% Heuristic Rational Explore (and deterministic fallback for active RDV when no teammates)
-            unclaimed = [c for c in frontier_cids if c not in teammate_target_cids]
-            candidates = unclaimed if unclaimed else frontier_cids
+            if not selected_cids:
+                unclaimed = [c for c in frontier_cids if c not in teammate_target_cids]
+                candidates = unclaimed if unclaimed else frontier_cids
 
-            def _score_cid(cid: int) -> float:
-                info = communities[cid]
-                util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
-                d = geo_dists.get(
-                    cid,
-                    math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,
-                )
-                penalty = 0.35 if cid in teammate_target_cids else 1.0
-                return penalty * util / (d + self.d0)
+                def _score_cid(cid: int) -> float:
+                    info = communities[cid]
+                    util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
+                    d = geo_dists.get(
+                        cid,
+                        math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,
+                    )
+                    penalty = 0.35 if cid in teammate_target_cids else 1.0
+                    return penalty * util / (d + self.d0)
 
-            ranked = sorted(candidates, key=_score_cid, reverse=True)
-            k_pick = min(3, len(ranked))
-            selected_cids = ranked[:k_pick]
-            reason_summary = f"heuristic_explore: cids={selected_cids}, avoided={sorted(teammate_target_cids)}"
+                ranked = sorted(candidates, key=_score_cid, reverse=True)
+                selected_cids = ranked[: min(3, len(ranked))]
+                reason_summary = f"heuristic_explore: cids={selected_cids}, avoided={sorted(teammate_target_cids)}"
 
-        # Order selected_cids via OR-Tools open-path TSP
-        if len(selected_cids) >= 2:
-            cid_dijk_cache: Dict[int, Dict[int, float]] = {curr_cid: geo_dists}
-            for cid in selected_cids:
-                cid_dijk_cache[cid], _ = _dijkstra_all(cid, communities, adj)
-
-            def _pair_dist(i: int, j: int, pt_i: Tuple[float, float], pt_j: Tuple[float, float]) -> float:
-                src_c = curr_cid if i == 0 else selected_cids[i - 1]
-                dst_c = selected_cids[j - 1]
-                d_geo = cid_dijk_cache.get(src_c, {}).get(dst_c)
-                if d_geo is not None:
-                    return d_geo
-                return math.hypot(pt_i[0] - pt_j[0], pt_i[1] - pt_j[1]) + 400.0
-
-            wp_coords = [communities[c]["centroid"] for c in selected_cids]
-            order = _solve_open_tsp_ortools(pos_xy, wp_coords, pairwise_dist_fn=_pair_dist)
-            selected_cids = [selected_cids[idx] for idx in order]
-
-        # Expand ordered target_sequence via A* into macro_path P_g
-        macro_path: List[Tuple[float, float]] = []
-        cur_node = curr_cid
-        for target_cid in selected_cids:
-            seg = _astar_community_path(cur_node, target_cid, communities, adj)
-            for node_cid in seg:
-                pt = communities[node_cid]["centroid"]
-                if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
-                    macro_path.append(pt)
-            # Optional OR-Tools TSP ordering over internal frontier sub-clusters within target_cid
-            if frontier_sub_clusters and target_cid in frontier_sub_clusters:
-                sub_pts = [(float(p[0]), float(p[1])) for p in frontier_sub_clusters[target_cid]]
-                if len(sub_pts) >= 2:
-                    anchor = macro_path[-1] if macro_path else pos_xy
-                    sub_order = _solve_open_tsp_ortools(anchor, sub_pts)
-                    sub_pts = [sub_pts[idx] for idx in sub_order]
-                for pt in sub_pts:
-                    if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
-                        macro_path.append(pt)
-            cur_node = target_cid
-
-        if not macro_path:
-            macro_path = [communities[selected_cids[0]]["centroid"]] if selected_cids else [pos_xy]
+        selected_cids, macro_path = _order_and_expand_macro_path(
+            curr_cid=curr_cid,
+            pos_xy=pos_xy,
+            selected_cids=selected_cids,
+            communities=communities,
+            adj=adj,
+            geo_dists=geo_dists,
+            frontier_sub_clusters=frontier_sub_clusters,
+            blocked_cids=blocked_cids,
+            order_tsp=(mode == "EXPLORE"),
+        )
+        fast_behavior = self._sample_curriculum_behavior(mode, selected_cids, communities)
+        guidance_confidence = float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0))
 
         plan = SlowPlan(
             mode=mode,
@@ -541,6 +750,8 @@ class MockSlowPlanner:
             reason_summary=reason_summary[:160],
             macro_path=macro_path,
             created_step=int(step),
+            fast_behavior=fast_behavior,
+            guidance_confidence=guidance_confidence,
         )
         t_plan = int(self.rng.integers(self.replan_interval_range[0], self.replan_interval_range[1] + 1))
         self._robot_state[robot_id] = {"plan": plan, "next_replan_step": int(step) + t_plan}
@@ -548,15 +759,16 @@ class MockSlowPlanner:
 
 
 class HeuristicSlowPlanner:
-    """Pure rule-based greedy/TSP slow planner baseline (Table 5.1: Heuristic-FS).
+    """Fair zero-NLP geometric slow planner baseline (32-bit packets + clearance + RDV/Closure).
 
-    Strictly zero LLM, zero 24-bit narrowband ToM packets, and zero active slow-RDV:
-    - Uses only robot i's local community graph G_{g,i} plus currently HIGH_BW-connected
-      teammates' positions (`known_teammate_positions`, None when disconnected).
-    - Under ideal communication (all teammates HIGH_BW-connected), avoids currently
-      occupied teammate communities and applies deterministic start-room tie-breaking.
-    - Under disconnection, has no teammate intent prediction (ToM) and greedily selects
-      local utility/distance frontier communities ordered via OR-Tools open-path TSP.
+    Strictly zero LLM imports and zero natural-language directive parsing:
+    - Uses robot i's local community graph G_{g,i}, HIGH_BW visible positions, AND decoded
+      32-bit teammate micro-packets (`teammate_beliefs`) to avoid branch overlap.
+    - Respects heterogeneous `robot_clearance` (`light` avoids `has_heavy_only` rooms/hubs).
+    - Supports non-LLM geometric bilateral `RENDEZVOUS` (when local unsynced gain/ratio or
+      stale steps cross threshold or nearby peer broadcasts RDV) and geometric `CLOSURE_RDV`
+      (when local remaining frontiers == 0 while un-synced teammates exist).
+    - Drives Fast-RL at fixed `fast_behavior="BALANCED_SWEEP"`, `guidance_confidence=1.0`.
     """
 
     def __init__(
@@ -580,6 +792,7 @@ class HeuristicSlowPlanner:
         robot_id: int,
         community_graph: Any,
         step: int,
+        robot_clearance: str = "heavy",
     ) -> bool:
         state = self._robot_state.get(robot_id)
         if state is None or state.get("plan") is None:
@@ -595,8 +808,14 @@ class HeuristicSlowPlanner:
         target_cid = plan.target_sequence[0]
         if target_cid not in communities:
             return True
-        if communities[target_cid]["frontier_count"] <= 0:
+        if str(robot_clearance or "heavy").strip().lower() == "light" and communities[target_cid].get("has_heavy_only", False):
             return True
+        if plan.mode == "EXPLORE":
+            if communities[target_cid]["frontier_count"] <= 0:
+                return True
+            accessible, _ = _accessible_and_blocked(communities, robot_clearance)
+            if all(communities[c]["frontier_count"] <= 0 for c in accessible):
+                return True
         return False
 
     def update(
@@ -609,17 +828,31 @@ class HeuristicSlowPlanner:
         frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
         force_replan: bool = False,
         known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+        robot_clearance: str = "heavy",
+        local_unsynced_area_ratio: Optional[float] = None,
+        local_unsynced_gain_lvl: Optional[int] = None,
+        steps_since_sync: int = 0,
+        allow_rendezvous: bool = True,
+        is_ideal_comm: bool = False,
+        local_frontier_cnt: Optional[int] = None,
     ) -> SlowPlan:
-        """Return cached greedy/TSP plan unless cadence elapsed or lead target cleared."""
-        del teammate_beliefs  # Strictly ignores 24-bit narrowband ToM packets
-        if force_replan or self.should_replan(robot_id, community_graph, step):
+        """Return cached geometric/TSP plan unless cadence elapsed, target cleared, or forced."""
+        if force_replan or self.should_replan(robot_id, community_graph, step, robot_clearance=robot_clearance):
             return self.plan(
                 robot_id=robot_id,
                 community_graph=community_graph,
                 own_pos=own_pos,
                 step=step,
+                teammate_beliefs=teammate_beliefs,
                 frontier_sub_clusters=frontier_sub_clusters,
                 known_teammate_positions=known_teammate_positions,
+                robot_clearance=robot_clearance,
+                local_unsynced_area_ratio=local_unsynced_area_ratio,
+                local_unsynced_gain_lvl=local_unsynced_gain_lvl,
+                steps_since_sync=steps_since_sync,
+                allow_rendezvous=allow_rendezvous,
+                is_ideal_comm=is_ideal_comm,
+                local_frontier_cnt=local_frontier_cnt,
             )
         return self._robot_state[robot_id]["plan"]
 
@@ -632,9 +865,15 @@ class HeuristicSlowPlanner:
         teammate_beliefs: Optional[Any] = None,
         frontier_sub_clusters: Optional[Dict[int, List[Tuple[float, float]]]] = None,
         known_teammate_positions: Optional[Sequence[Optional[Sequence[float]]]] = None,
+        robot_clearance: str = "heavy",
+        local_unsynced_area_ratio: Optional[float] = None,
+        local_unsynced_gain_lvl: Optional[int] = None,
+        steps_since_sync: int = 0,
+        allow_rendezvous: bool = True,
+        is_ideal_comm: bool = False,
+        local_frontier_cnt: Optional[int] = None,
     ) -> SlowPlan:
-        """Greedy utility/distance community selection + OR-Tools open-path TSP (EXPLORE only)."""
-        del teammate_beliefs  # Strictly no 24-bit narrowband ToM packets
+        """Fair zero-NLP planner using 32-bit packets, clearance safety, and geometric RDV/Closure."""
         communities, adj = _extract_communities_and_adj(community_graph)
         pos_xy = (float(own_pos[0]), float(own_pos[1]))
 
@@ -648,6 +887,8 @@ class HeuristicSlowPlanner:
                 reason_summary="heuristic_empty_graph",
                 macro_path=[pos_xy],
                 created_step=int(step),
+                fast_behavior="BALANCED_SWEEP",
+                guidance_confidence=1.0,
             )
             self._robot_state[robot_id] = {
                 "plan": empty_plan,
@@ -657,8 +898,9 @@ class HeuristicSlowPlanner:
 
         curr_cid = _nearest_community(pos_xy, communities)
         geo_dists, _ = _dijkstra_all(curr_cid, communities, adj)
+        accessible_cids, blocked_cids = _accessible_and_blocked(communities, robot_clearance)
 
-        # Only currently HIGH_BW-connected teammate positions are visible (None when disconnected)
+        # Combine HIGH_BW visible positions + 32-bit teammate packet intent beliefs
         visible_teammate_cids: Set[int] = set()
         visible_teammate_pts: List[Tuple[float, float]] = []
         if known_teammate_positions is not None:
@@ -669,83 +911,132 @@ class HeuristicSlowPlanner:
                 visible_teammate_pts.append((tx, ty))
                 visible_teammate_cids.add(_nearest_community((tx, ty), communities))
 
-        frontier_cids = [cid for cid, info in communities.items() if info["frontier_count"] > 0]
-        if not frontier_cids:
-            frontier_cids = list(communities.keys())
+        teammate_list, pkt_target_cids, pkt_target_pts = _parse_teammate_beliefs(
+            teammate_beliefs, robot_id=robot_id, communities=communities, step=step
+        )
+        all_avoid_cids = visible_teammate_cids | pkt_target_cids
+        all_avoid_pts = visible_teammate_pts + pkt_target_pts
 
-        def _score_cid(cid: int) -> float:
-            info = communities[cid]
-            util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
-            d = geo_dists.get(
-                cid,
-                math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,
+        accessible_frontiers = [c for c in accessible_cids if communities[c]["frontier_count"] > 0]
+        eff_local_fr = (
+            int(local_frontier_cnt)
+            if local_frontier_cnt is not None
+            else sum(communities[c]["frontier_count"] for c in accessible_cids)
+        )
+
+        # Check geometric CLOSURE_RDV or bilateral RENDEZVOUS triggers
+        rdv_allowed = bool(allow_rendezvous and not is_ideal_comm and len(teammate_list) > 0)
+        has_unsynced_peer = any(
+            int(tb.get("unsynced_gain_lvl", 0)) > 0
+            or int(tb.get("age_steps", 0)) > 0
+            or int(tb.get("last_hbw_sync_ago", 0)) > 0
+            or tb.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV")
+            or int(tb.get("anomaly_flag", 0)) == 5
+            for tb in teammate_list
+        )
+        best_tm = (
+            max(
+                teammate_list,
+                key=lambda tb: (
+                    2.0 if tb.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV") else 1.0,
+                    float(tb.get("unsynced_gain_lvl", 0)),
+                    -float(tb.get("age_steps", 0)),
+                ),
             )
-            # Only penalize communities currently occupied by a HIGH_BW-visible teammate
-            pen = 0.55 if (cid in visible_teammate_cids and cid != curr_cid) else 1.0
-            if visible_teammate_pts and cid != curr_cid:
-                cx, cy = info["centroid"]
-                min_tm_d = min(math.hypot(cx - tx, cy - ty) for tx, ty in visible_teammate_pts)
-                if min_tm_d < 70.0 and d > min_tm_d + 20.0:
-                    pen *= 0.65
-            return pen * util / (d + self.d0)
+            if teammate_list
+            else None
+        )
 
-        ranked = sorted(frontier_cids, key=_score_cid, reverse=True)
-        # Under continuous high-BW visibility at step 0, disperse start choices across visible peers
-        if step <= 1 and len(visible_teammate_pts) >= 1 and len(ranked) >= 2:
-            shift = int(robot_id) % min(len(ranked), len(visible_teammate_pts) + 1)
-            top_k = ranked[: min(len(ranked), len(visible_teammate_pts) + 1)]
-            ranked = top_k[shift:] + top_k[:shift] + ranked[len(top_k):]
+        mode = "EXPLORE"
+        rendezvous_hub: Optional[int] = None
+        selected_cids: List[int] = []
+        reason_summary = ""
 
-        selected_cids = ranked[: min(3, len(ranked))]
+        if rdv_allowed and eff_local_fr == 0 and has_unsynced_peer and best_tm is not None:
+            hub_cid = _select_bridge_hub(curr_cid, best_tm.get("matched_cid"), communities, adj, blocked_cids)
+            mode = "CLOSURE_RDV"
+            rendezvous_hub = int(hub_cid)
+            selected_cids = [rendezvous_hub]
+            reason_summary = f"heuristic_closure_rdv: hub={rendezvous_hub} peer=r{best_tm.get('robot_id', '?')}"
+        elif rdv_allowed and best_tm is not None:
+            local_gain_hit = (local_unsynced_gain_lvl is not None and int(local_unsynced_gain_lvl) >= 6)
+            local_ratio_hit = (local_unsynced_area_ratio is not None and float(local_unsynced_area_ratio) >= 0.10)
+            stale_sync_hit = (int(steps_since_sync) >= 28 and int(best_tm.get("unsynced_gain_lvl", 0)) >= 3)
+            peer_rdv_hit = (
+                best_tm.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV")
+                and int(best_tm.get("age_steps", 0)) <= 12
+                and (
+                    int(steps_since_sync) >= 10
+                    or (local_unsynced_gain_lvl is not None and int(local_unsynced_gain_lvl) >= 3)
+                    or (local_unsynced_area_ratio is not None and float(local_unsynced_area_ratio) >= 0.05)
+                    or int(best_tm.get("unsynced_gain_lvl", 0)) >= 4
+                )
+            )
+            if local_gain_hit or local_ratio_hit or stale_sync_hit or peer_rdv_hit:
+                tm_cid = best_tm.get("matched_cid")
+                if best_tm.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV") and tm_cid is not None and tm_cid not in blocked_cids:
+                    hub_cid = int(tm_cid)
+                else:
+                    hub_cid = _select_bridge_hub(curr_cid, tm_cid, communities, adj, blocked_cids)
+                mode = "RENDEZVOUS"
+                rendezvous_hub = int(hub_cid)
+                selected_cids = [rendezvous_hub]
+                reason_summary = f"heuristic_rdv: hub={rendezvous_hub} peer=r{best_tm.get('robot_id', '?')}"
 
-        if len(selected_cids) >= 2:
-            cid_dijk_cache: Dict[int, Dict[int, float]] = {curr_cid: geo_dists}
-            for cid in selected_cids:
-                cid_dijk_cache[cid], _ = _dijkstra_all(cid, communities, adj)
+        if not selected_cids:
+            frontier_cids = accessible_frontiers if accessible_frontiers else list(accessible_cids)
 
-            def _pair_dist(i: int, j: int, pt_i: Tuple[float, float], pt_j: Tuple[float, float]) -> float:
-                src_c = curr_cid if i == 0 else selected_cids[i - 1]
-                dst_c = selected_cids[j - 1]
-                d_geo = cid_dijk_cache.get(src_c, {}).get(dst_c)
-                if d_geo is not None:
-                    return d_geo
-                return math.hypot(pt_i[0] - pt_j[0], pt_i[1] - pt_j[1]) + 400.0
+            def _score_cid(cid: int) -> float:
+                info = communities[cid]
+                util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
+                d = geo_dists.get(
+                    cid,
+                    math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,
+                )
+                pen = 1.0
+                if cid in pkt_target_cids and cid != curr_cid:
+                    pen *= 0.25
+                elif cid in visible_teammate_cids and cid != curr_cid:
+                    pen *= 0.50
+                if all_avoid_pts and cid != curr_cid:
+                    cx, cy = info["centroid"]
+                    min_tm_d = min(math.hypot(cx - tx, cy - ty) for tx, ty in all_avoid_pts)
+                    if min_tm_d < 85.0 and d > min_tm_d + 15.0:
+                        pen *= 0.55
+                return pen * util / (d + self.d0)
 
-            wp_coords = [communities[c]["centroid"] for c in selected_cids]
-            order = _solve_open_tsp_ortools(pos_xy, wp_coords, pairwise_dist_fn=_pair_dist)
-            selected_cids = [selected_cids[idx] for idx in order]
+            ranked = sorted(frontier_cids, key=_score_cid, reverse=True)
+            n_peers = max(len(visible_teammate_pts), len(teammate_list))
+            if step <= 1 and n_peers >= 1 and len(ranked) >= 2:
+                shift = int(robot_id) % min(len(ranked), n_peers + 1)
+                top_k = ranked[: min(len(ranked), n_peers + 1)]
+                ranked = top_k[shift:] + top_k[:shift] + ranked[len(top_k):]
+            selected_cids = ranked[: min(3, len(ranked))]
+            reason_summary = f"heuristic_tsp: cids={selected_cids}, avoided={sorted(all_avoid_cids)}"
 
-        macro_path: List[Tuple[float, float]] = []
-        cur_node = curr_cid
-        for target_cid in selected_cids:
-            seg = _astar_community_path(cur_node, target_cid, communities, adj)
-            for node_cid in seg:
-                pt = communities[node_cid]["centroid"]
-                if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
-                    macro_path.append(pt)
-            if frontier_sub_clusters and target_cid in frontier_sub_clusters:
-                sub_pts = [(float(p[0]), float(p[1])) for p in frontier_sub_clusters[target_cid]]
-                if len(sub_pts) >= 2:
-                    anchor = macro_path[-1] if macro_path else pos_xy
-                    sub_order = _solve_open_tsp_ortools(anchor, sub_pts)
-                    sub_pts = [sub_pts[idx] for idx in sub_order]
-                for pt in sub_pts:
-                    if not macro_path or math.hypot(pt[0] - macro_path[-1][0], pt[1] - macro_path[-1][1]) > 1e-3:
-                        macro_path.append(pt)
-            cur_node = target_cid
-
-        if not macro_path:
-            macro_path = [communities[selected_cids[0]]["centroid"]] if selected_cids else [pos_xy]
+        selected_cids, macro_path = _order_and_expand_macro_path(
+            curr_cid=curr_cid,
+            pos_xy=pos_xy,
+            selected_cids=selected_cids,
+            communities=communities,
+            adj=adj,
+            geo_dists=geo_dists,
+            frontier_sub_clusters=frontier_sub_clusters,
+            blocked_cids=blocked_cids,
+            order_tsp=(mode == "EXPLORE"),
+        )
 
         plan = SlowPlan(
-            mode="EXPLORE",
+            mode=mode,
             target_sequence=selected_cids,
-            rendezvous_hub=None,
-            predicted_teammate_cleared=[],
+            rendezvous_hub=rendezvous_hub,
+            predicted_teammate_cleared=sorted(pkt_target_cids),
             switch_to_rdv_after_first_comm=False,
-            reason_summary=f"heuristic_tsp: cids={selected_cids}",
+            reason_summary=reason_summary[:160],
             macro_path=macro_path,
             created_step=int(step),
+            fast_behavior="BALANCED_SWEEP",
+            guidance_confidence=1.0,
         )
         self._robot_state[robot_id] = {
             "plan": plan,
