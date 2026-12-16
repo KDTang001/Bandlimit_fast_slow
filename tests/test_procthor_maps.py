@@ -18,6 +18,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from config.fs_config import SCENARIO_DIRECTIVES  # noqa: E402
 from maps.dungeon_generator import (  # noqa: E402
     FREE_VAL,
     START_PATCH_SIZE,
@@ -29,8 +30,10 @@ from maps.procthor_adapter import (  # noqa: E402
     HAZARD_DEBRIS_SLOW,
     HAZARD_HEAVY_ONLY,
     HAZARD_SAFE,
+    ROOM_ID_TO_NAME,
     ROOM_TYPE_IDS,
     ProcTHORBuilding,
+    canonicalize_room_type,
     load_procthor_pool,
     map_procthor_room_type,
     rasterize_procthor_house,
@@ -212,27 +215,54 @@ def test_zero_external_deps_and_room_type_constants():
     assert "prior" not in imported
     assert "shapely" not in imported
 
+    assert ROOM_ID_TO_NAME == {
+        0: "WALL",
+        1: "CORRIDOR",
+        2: "LIVING_HALL",
+        3: "KITCHEN",
+        4: "BEDROOM",
+        5: "BATHROOM",
+        6: "OFFICE_STUDY",
+        7: "UTILITY_STORAGE",
+    }
     assert ROOM_TYPE_IDS == {
         "WALL": 0,
         "CORRIDOR": 1,
+        "LIVING_HALL": 2,
         "LIVING": 2,
         "KITCHEN": 3,
         "BEDROOM": 4,
         "BATHROOM": 5,
+        "OFFICE_STUDY": 6,
         "STUDY_OFFICE": 6,
         "UTILITY_STORAGE": 7,
     }
+    assert canonicalize_room_type("LIVING") == "LIVING_HALL"
+    assert canonicalize_room_type("STUDY_OFFICE") == "OFFICE_STUDY"
+    for canonical in ROOM_ID_TO_NAME.values():
+        assert canonicalize_room_type(canonical) == canonical
+        assert ROOM_ID_TO_NAME[ROOM_TYPE_IDS[canonical]] == canonical
+
+    for directive in SCENARIO_DIRECTIVES.values():
+        assert len(directive.priority_room_types) > 0
+        for name in directive.priority_room_types:
+            assert name in ROOM_TYPE_IDS
+            assert ROOM_ID_TO_NAME[ROOM_TYPE_IDS[name]] == name
+            assert canonicalize_room_type(name) == name
+
     assert (HAZARD_SAFE, HAZARD_DEBRIS_SLOW, HAZARD_HEAVY_ONLY) == (0, 1, 2)
 
     assert map_procthor_room_type("Hallway") == ROOM_TYPE_IDS["CORRIDOR"]
     assert map_procthor_room_type("Corridor") == ROOM_TYPE_IDS["CORRIDOR"]
+    assert map_procthor_room_type("LivingRoom") == ROOM_TYPE_IDS["LIVING_HALL"]
+    assert map_procthor_room_type("DiningRoom") == ROOM_TYPE_IDS["LIVING_HALL"]
     assert map_procthor_room_type("LivingRoom") == ROOM_TYPE_IDS["LIVING"]
-    assert map_procthor_room_type("DiningRoom") == ROOM_TYPE_IDS["LIVING"]
     assert map_procthor_room_type("Kitchen") == ROOM_TYPE_IDS["KITCHEN"]
     assert map_procthor_room_type("Bedroom") == ROOM_TYPE_IDS["BEDROOM"]
     assert map_procthor_room_type("Bathroom") == ROOM_TYPE_IDS["BATHROOM"]
+    assert map_procthor_room_type("Office") == ROOM_TYPE_IDS["OFFICE_STUDY"]
+    assert map_procthor_room_type("Study") == ROOM_TYPE_IDS["OFFICE_STUDY"]
     assert map_procthor_room_type("Office") == ROOM_TYPE_IDS["STUDY_OFFICE"]
-    assert map_procthor_room_type("Study") == ROOM_TYPE_IDS["STUDY_OFFICE"]
     assert map_procthor_room_type("Garage") == ROOM_TYPE_IDS["UTILITY_STORAGE"]
     assert map_procthor_room_type("Laundry") == ROOM_TYPE_IDS["UTILITY_STORAGE"]
     assert map_procthor_room_type("Utility") == ROOM_TYPE_IDS["UTILITY_STORAGE"]

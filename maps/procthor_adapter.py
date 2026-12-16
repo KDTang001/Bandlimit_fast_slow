@@ -33,17 +33,36 @@ from maps.dungeon_generator import (
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+ROOM_ID_TO_NAME: Dict[int, str] = {
+    0: "WALL",
+    1: "CORRIDOR",
+    2: "LIVING_HALL",
+    3: "KITCHEN",
+    4: "BEDROOM",
+    5: "BATHROOM",
+    6: "OFFICE_STUDY",
+    7: "UTILITY_STORAGE",
+}
 ROOM_TYPE_IDS: Dict[str, int] = {
     "WALL": 0,
     "CORRIDOR": 1,
+    "LIVING_HALL": 2,
     "LIVING": 2,
     "KITCHEN": 3,
     "BEDROOM": 4,
     "BATHROOM": 5,
+    "OFFICE_STUDY": 6,
     "STUDY_OFFICE": 6,
     "UTILITY_STORAGE": 7,
 }
-ROOM_ID_TO_NAME: Dict[int, str] = {v: k for k, v in ROOM_TYPE_IDS.items()}
+
+
+def canonicalize_room_type(name: str) -> str:
+    """Normalize room type names and legacy aliases to canonical ROOM_ID_TO_NAME keys."""
+    key = str(name or "").strip().upper()
+    if key in ROOM_TYPE_IDS:
+        return ROOM_ID_TO_NAME[ROOM_TYPE_IDS[key]]
+    return key
 
 HAZARD_SAFE: int = 0
 HAZARD_DEBRIS_SLOW: int = 1
@@ -100,7 +119,7 @@ def map_procthor_room_type(room_type: str) -> int:
     if any(k in norm for k in ("corridor", "hallway", "hall", "foyer", "entryway", "vestibule", "lobby", "passage")):
         return ROOM_TYPE_IDS["CORRIDOR"]
     if any(k in norm for k in ("living", "dining", "family", "lounge")):
-        return ROOM_TYPE_IDS["LIVING"]
+        return ROOM_TYPE_IDS["LIVING_HALL"]
     if any(k in norm for k in ("kitchen", "pantry")):
         return ROOM_TYPE_IDS["KITCHEN"]
     if any(k in norm for k in ("bedroom", "dorm", "guestroom")):
@@ -108,10 +127,10 @@ def map_procthor_room_type(room_type: str) -> int:
     if any(k in norm for k in ("bath", "restroom", "toilet", "washroom", "powder")):
         return ROOM_TYPE_IDS["BATHROOM"]
     if any(k in norm for k in ("office", "study", "library", "den", "studio")):
-        return ROOM_TYPE_IDS["STUDY_OFFICE"]
+        return ROOM_TYPE_IDS["OFFICE_STUDY"]
     if any(k in norm for k in ("utility", "storage", "garage", "laundry", "closet", "basement", "mudroom", "boiler", "mechanical")):
         return ROOM_TYPE_IDS["UTILITY_STORAGE"]
-    return ROOM_TYPE_IDS["LIVING"]
+    return ROOM_TYPE_IDS["LIVING_HALL"]
 
 
 def _stable_seed(seed: int, house_id: str, split: str) -> int:
