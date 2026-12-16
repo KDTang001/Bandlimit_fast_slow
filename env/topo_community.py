@@ -16,8 +16,16 @@ from config.fs_config import (
     GLOBAL_GRAPH_UNIQUE_RAD,
     MAX_COMMUNITIES,
     MIN_COMMUNITIES,
+    PX_PER_M,
     UTILITY_CALC_RANGE,
 )
+from maps.procthor_adapter import (
+    HAZARD_DEBRIS_SLOW,
+    HAZARD_HEAVY_ONLY,
+    ROOM_ID_TO_NAME,
+    ROOM_TYPE_IDS,
+)
+from scipy import ndimage
 
 
 CoordTuple = Tuple[int, int]
@@ -103,6 +111,18 @@ class CommunityNode:
     visited_ratio: float
     is_cleared: bool
     last_updated_step: int
+    dominant_room_type: str = "UNKNOWN"
+    exit_degree: int = 0
+    mean_rf_shield: float = 0.0
+    has_heavy_only: bool = False
+    has_debris: bool = False
+    corridor_open_frontiers: int = 0
+    known_free_m2: float = 0.0
+
+    @property
+    def has_heavy_only_hazard(self) -> bool:
+        """Alias for has_heavy_only matching design spec naming."""
+        return bool(self.has_heavy_only)
 
 
 @dataclass
@@ -605,6 +625,9 @@ class TopoCommunityManager:
         guidepost: Optional[np.ndarray] = None,
         frontiers: Optional[np.ndarray] = None,
         visited_coords: Optional[Iterable[Any]] = None,
+        local_room_grid: Optional[np.ndarray] = None,
+        local_shield_grid: Optional[np.ndarray] = None,
+        local_hazard_grid: Optional[np.ndarray] = None,
     ) -> CommunityGraph:
         """Update robot i's topological community graph G_{g,i}."""
         g_raw = self._build_raw_nx_graph(global_graph, node_coords)
@@ -716,11 +739,181 @@ class TopoCommunityManager:
             adj[ca][cb] = float(geo_dist)
             adj[cb][ca] = float(geo_dist)
 
+        self._populate_semantic_attributes(
+            nodes_dict=nodes_dict,
+            adj=adj,
+            node_to_cid=node_to_cid,
+            robot_belief=robot_belief,
+            frontiers=frontiers,
+            local_room_grid=local_room_grid,
+            local_shield_grid=local_shield_grid,
+            local_hazard_grid=local_hazard_grid,
+        )
+
         cg = CommunityGraph(nodes=nodes_dict, adj=adj, node_to_cid=node_to_cid)
         self.prev_communities = nodes_dict
         self.communities = nodes_dict
         self.community_graph = cg
         return cg
+
+    def _populate_semantic_attributes(
+        self,
+        nodes_dict: Dict[int, CommunityNode],
+        adj: Dict[int, Dict[int, float]],
+        node_to_cid: Dict[CoordTuple, int],
+        robot_belief: Optional[np.ndarray],
+        frontiers: Optional[np.ndarray],
+        local_room_grid: Optional[np.ndarray],
+        local_shield_grid: Optional[np.ndarray],
+        local_hazard_grid: Optional[np.ndarray],
+    ) -> None:
+        """Populate decentralized semantic metadata strictly masked by robot_belief != 127."""
+        for cid, cnode in nodes_dict.items():
+            cnode.exit_degree = int(len(adj.get(cid, {})))
+
+        # Never inspect local semantic/hazard/shield grids without a scanned belief mask
+        if robot_belief is None or not nodes_dict or not node_to_cid:
+            return
+
+        h, w = robot_belief.shape[:2]
+        for grid_name, grid in (
+            ("local_room_grid", local_room_grid),
+            ("local_shield_grid", local_shield_grid),
+            ("local_hazard_grid", local_hazard_grid),
+        ):
+            if grid is not None and grid.shape[:2] != (h, w):
+                raise ValueError(
+                    f"{grid_name} shape {grid.shape[:2]} != robot_belief shape {(h, w)}"
+                )
+
+        scanned_mask = robot_belief != 127
+        ys_s, xs_s = np.nonzero(scanned_mask)
+        if len(xs_s) == 0:
+            return
+
+        max_room_assign_rad = max(50.0, float(GLOBAL_GRAPH_UNIQUE_RAD) * 1.5)
+        max_fr_assign_rad = max(max_room_assign_rad, float(self.utility_calc_range))
+        r_pad = int(math.ceil(max_fr_assign_rad)) + 1
+
+        y0 = max(0, int(ys_s.min()) - r_pad)
+        y1 = min(h, int(ys_s.max()) + r_pad + 1)
+        x0 = max(0, int(xs_s.min()) - r_pad)
+        x1 = min(w, int(xs_s.max()) + r_pad + 1)
+        sub_h, sub_w = y1 - y0, x1 - x0
+        if sub_h <= 0 or sub_w <= 0:
+            return
+
+        cid_list = list(nodes_dict.keys())
+        cid_to_k = {cid: idx for idx, cid in enumerate(cid_list)}
+        num_k = len(cid_list)
+
+        sub_seed_mask = np.ones((sub_h, sub_w), dtype=bool)
+        sub_seed_k = np.full((sub_h, sub_w), -1, dtype=np.int32)
+        any_seed = False
+        for u, cid in node_to_cid.items():
+            ix = int(round(u[0]))
+            iy = int(round(u[1]))
+            if x0 <= ix < x1 and y0 <= iy < y1 and cid in cid_to_k:
+                sub_seed_mask[iy - y0, ix - x0] = False
+                sub_seed_k[iy - y0, ix - x0] = cid_to_k[cid]
+                any_seed = True
+        if not any_seed:
+            return
+
+        dists, (ny, nx) = ndimage.distance_transform_edt(
+            sub_seed_mask, return_distances=True, return_indices=True
+        )
+        sub_pixel_k = sub_seed_k[ny, nx]
+        sub_scanned = scanned_mask[y0:y1, x0:x1]
+        sub_free = robot_belief[y0:y1, x0:x1] == 255
+        valid_pix = sub_scanned & (dists <= max_room_assign_rad) & (sub_pixel_k >= 0)
+        pix_k = sub_pixel_k[valid_pix]
+
+        # Known free area (m^2) strictly from scanned free cells
+        free_counts = np.bincount(sub_pixel_k[valid_pix & sub_free], minlength=num_k)
+        px2_per_m2 = float(PX_PER_M * PX_PER_M)
+        for k, cid in enumerate(cid_list):
+            nodes_dict[cid].known_free_m2 = float(free_counts[k]) / px2_per_m2
+
+        if local_shield_grid is not None and len(pix_k) > 0:
+            sh_sub = np.asarray(local_shield_grid[y0:y1, x0:x1], dtype=np.float64)
+            sh_vals = np.maximum(
+                np.nan_to_num(sh_sub[valid_pix], nan=0.0, posinf=0.0, neginf=0.0),
+                0.0,
+            )
+            tot_counts = np.bincount(pix_k, minlength=num_k)
+            sh_sums = np.bincount(pix_k, weights=sh_vals, minlength=num_k)
+            for k, cid in enumerate(cid_list):
+                nodes_dict[cid].mean_rf_shield = (
+                    float(sh_sums[k] / tot_counts[k]) if tot_counts[k] > 0 else 0.0
+                )
+
+        if local_hazard_grid is not None and len(pix_k) > 0:
+            hz_vals = local_hazard_grid[y0:y1, x0:x1][valid_pix]
+            heavy_counts = np.bincount(
+                pix_k[hz_vals == HAZARD_HEAVY_ONLY], minlength=num_k
+            )
+            debris_counts = np.bincount(
+                pix_k[hz_vals == HAZARD_DEBRIS_SLOW], minlength=num_k
+            )
+            for k, cid in enumerate(cid_list):
+                nodes_dict[cid].has_heavy_only = bool(heavy_counts[k] > 0)
+                nodes_dict[cid].has_debris = bool(debris_counts[k] > 0)
+
+        if local_room_grid is not None and len(pix_k) > 0:
+            rm_vals = local_room_grid[y0:y1, x0:x1][valid_pix]
+            rm_pos = rm_vals > 0
+            if np.any(rm_pos):
+                rk = pix_k[rm_pos]
+                rv = rm_vals[rm_pos].astype(np.int64)
+                max_rid = int(rv.max())
+                counts_2d = np.zeros((num_k, max_rid + 1), dtype=np.int64)
+                np.add.at(counts_2d, (rk, rv), 1)
+                for k, cid in enumerate(cid_list):
+                    row = counts_2d[k, 1:]
+                    if int(row.sum()) > 0:
+                        best_rid = int(np.argmax(row)) + 1
+                        nodes_dict[cid].dominant_room_type = ROOM_ID_TO_NAME.get(
+                            best_rid, "UNKNOWN"
+                        )
+
+        if local_room_grid is not None:
+            fr_pts = (
+                _extract_frontiers(robot_belief)
+                if frontiers is None
+                else np.rint(np.asarray(frontiers, dtype=float))
+                .astype(np.int32)
+                .reshape(-1, 2)
+            )
+            if len(fr_pts) > 0:
+                corr_id = ROOM_TYPE_IDS["CORRIDOR"]
+                living_id = ROOM_TYPE_IDS["LIVING_HALL"]
+                r_win = 4
+                corr_counts = np.zeros(num_k, dtype=np.int64)
+                for fx_raw, fy_raw in fr_pts:
+                    fx, fy = int(fx_raw), int(fy_raw)
+                    if not (0 <= fx < w and 0 <= fy < h):
+                        continue
+                    if int(robot_belief[fy, fx]) == 127:
+                        continue
+                    if not (x0 <= fx < x1 and y0 <= fy < y1):
+                        continue
+                    sy_loc, sx_loc = fy - y0, fx - x0
+                    if float(dists[sy_loc, sx_loc]) > max_fr_assign_rad:
+                        continue
+                    k_fr = int(sub_pixel_k[sy_loc, sx_loc])
+                    if k_fr < 0:
+                        continue
+                    wy0, wy1 = max(0, fy - r_win), min(h, fy + r_win + 1)
+                    wx0, wx1 = max(0, fx - r_win), min(w, fx + r_win + 1)
+                    win_scanned = robot_belief[wy0:wy1, wx0:wx1] != 127
+                    win_rooms = local_room_grid[wy0:wy1, wx0:wx1]
+                    if np.any(
+                        win_scanned & ((win_rooms == corr_id) | (win_rooms == living_id))
+                    ):
+                        corr_counts[k_fr] += 1
+                for k, cid in enumerate(cid_list):
+                    nodes_dict[cid].corridor_open_frontiers = int(corr_counts[k])
 
     def _is_region_cleared_in_belief(
         self,

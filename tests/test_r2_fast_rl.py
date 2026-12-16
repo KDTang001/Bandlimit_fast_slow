@@ -29,6 +29,7 @@ from config.fs_config import (
     MAX_TEAMMATES,
     NODE_INPUT_DIM,
     RENDEZVOUS_OWN_POSE_NO_UTIL_RAD,
+    SEMANTIC_NODE_INPUT_DIM,
     FSConfig,
 )
 from env.fs_env import FastSlowEnv, _find_frontiers_downsampled
@@ -158,6 +159,19 @@ def test_fs_graph_generator_surplus_s_and_occupancy_e():
         mode="EXPLORE",
     )
     assert np.all(feats_low[:, 6] == 0.0)
+    assert np.all(feats_low[:, 7] == 0.0)
+
+    # Above Delta_M_min in EXPLORE -> MUST STILL BE STRICTLY ZERO (s_j == 0, I_RDV == 0)
+    feats_exp_high = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        known_teammate_positions=[teammate_pos],
+        surplus_targets=[{"target_pos": teammate_pos, "delta_m": delta_m_min * 1.5, "unsynced_gain_lvl": 3}],
+        mode="EXPLORE",
+        rendezvous_target=teammate_pos,
+    )
+    assert np.all(feats_exp_high[:, 6] == 0.0)
+    assert np.all(feats_exp_high[:, 7] == 0.0)
 
     # Check e_j: -1 at self, +1 at teammate
     e_col = feats_low[:, 5]
@@ -166,24 +180,90 @@ def test_fs_graph_generator_surplus_s_and_occupancy_e():
     assert e_col[own_idx] == pytest.approx(-1.0)
     assert e_col[tm_idx] == pytest.approx(1.0)
 
-    # Above Delta_M_min -> s_j increases along shortest path, 0 within RENDEZVOUS_OWN_POSE_NO_UTIL_RAD
-    feats_high = gg.build_node_features(
+    # Above Delta_M_min in RENDEZVOUS and CLOSURE_RDV -> s_j > 0 along shortest path, 0 within RENDEZVOUS_OWN_POSE_NO_UTIL_RAD
+    for rdv_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
+        feats_high = gg.build_node_features(
+            own_pos=own_pos,
+            robot_belief=belief,
+            known_teammate_positions=[teammate_pos],
+            surplus_targets=[{"target_pos": teammate_pos, "delta_m": delta_m_min * 1.5, "unsynced_gain_lvl": 3}],
+            mode=rdv_mode,
+            rendezvous_target=teammate_pos,
+        )
+        s_col = feats_high[:, 6]
+        assert np.all(feats_high[:, 7] == 1.0)
+        dists_own = np.linalg.norm(coords - np.asarray(own_pos, dtype=float), axis=1)
+        assert np.all(s_col[dists_own <= RENDEZVOUS_OWN_POSE_NO_UTIL_RAD] == 0.0)
+
+        mid_mask = (coords[:, 0] > 120.0) & (coords[:, 0] < 170.0) & (np.abs(coords[:, 1] - 200.0) <= 25.0)
+        near_tm_mask = (coords[:, 0] > 270.0) & (coords[:, 0] <= 320.0) & (np.abs(coords[:, 1] - 200.0) <= 25.0)
+        assert np.any(mid_mask) and np.any(near_tm_mask)
+        assert float(s_col[near_tm_mask].max()) > float(s_col[mid_mask].max()) > 0.0
+        assert float(s_col[near_tm_mask].max()) >= 0.80
+
+
+def test_fs_graph_generator_11dim_behavior_confidence_and_hazard_mask():
+    belief = _make_corridor_belief(320, 320)
+    frontiers = _find_frontiers_downsampled(belief)
+    gg = FSGraphGenerator(
+        robot_id=0,
+        map_size=(320, 320),
+        node_padding_size=400,
+        node_input_dim=SEMANTIC_NODE_INPUT_DIM,
+    )
+    own_pos = (80, 160)
+    gg.initialize_graph(own_pos, belief, frontiers)
+
+    macro_path = [(80.0, 160.0), (160.0, 160.0), (240.0, 160.0)]
+    shield_grid = np.zeros((320, 320), dtype=np.float32)
+    shield_grid[100:220, 140:175] = 3.5
+    hazard_grid = np.zeros((320, 320), dtype=np.uint8)
+    hazard_grid[130:190, 210:250] = 2  # heavy_only
+
+    feats_full = gg.build_node_features(
         own_pos=own_pos,
         robot_belief=belief,
-        known_teammate_positions=[teammate_pos],
-        surplus_targets=[{"target_pos": teammate_pos, "delta_m": delta_m_min * 1.5, "unsynced_gain_lvl": 3}],
-        mode="RENDEZVOUS",
-        rendezvous_target=teammate_pos,
+        macro_path=macro_path,
+        mode="EXPLORE",
+        guidance_confidence=1.0,
+        fast_behavior="BACKBONE_FAST",
+        local_shield_grid=shield_grid,
+        local_hazard_grid=hazard_grid,
+        robot_clearance="light",
+        reset_macro_cursor=True,
     )
-    s_col = feats_high[:, 6]
-    dists_own = np.linalg.norm(coords - np.asarray(own_pos, dtype=float), axis=1)
-    assert np.all(s_col[dists_own <= RENDEZVOUS_OWN_POSE_NO_UTIL_RAD] == 0.0)
+    assert feats_full.shape == (len(gg.node_coords), 11)
+    assert np.all(feats_full[:, 6] == 0.0)
+    assert np.all(feats_full[:, 7] == 0.0)
+    assert np.allclose(feats_full[:, 9], 1.0)
+    assert np.any(np.isclose(feats_full[:, 8], -1.0))
+    assert float(feats_full[:, 10].max()) > 0.0 and float(feats_full[:, 10].max()) <= 1.0
 
-    mid_mask = (coords[:, 0] > 120.0) & (coords[:, 0] < 170.0) & (np.abs(coords[:, 1] - 200.0) <= 25.0)
-    near_tm_mask = (coords[:, 0] > 270.0) & (coords[:, 0] <= 320.0) & (np.abs(coords[:, 1] - 200.0) <= 25.0)
-    assert np.any(mid_mask) and np.any(near_tm_mask)
-    assert float(s_col[near_tm_mask].max()) > float(s_col[mid_mask].max()) > 0.0
-    assert float(s_col[near_tm_mask].max()) >= 0.80
+    feats_low = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        macro_path=macro_path,
+        mode="EXPLORE",
+        guidance_confidence=0.25,
+        fast_behavior="THOROUGH_CLOSURE",
+        local_shield_grid=shield_grid,
+        local_hazard_grid=hazard_grid,
+        robot_clearance="light",
+        reset_macro_cursor=True,
+    )
+    assert np.allclose(feats_low[:, 4], 0.25 * feats_full[:, 4], atol=1e-6)
+    assert np.allclose(feats_low[:, 9], -1.0)
+
+    ob = gg.build_graph_observation_tensors(
+        own_pos=own_pos,
+        node_features=feats_low,
+        robot_clearance="light",
+        local_hazard_grid=hazard_grid,
+        robot_belief=belief,
+    )
+    assert ob["node_inputs"].shape == (400, 11)
+    assert ob["n_valid_edges"] >= 1
+    assert np.any(ob["edge_padding_mask"] == 0)
 
 
 # ---------------------------------------------------------------------------

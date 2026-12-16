@@ -1,11 +1,11 @@
-"""Decentralized cross-scale graph generator with 8-dim Fast-Slow node features (R2).
+"""Decentralized cross-scale graph generator with 8/11-dim Fast-Slow node features (R2/ProcTHOR).
 
 Extends native IR2 `Graph_generator` while strictly enforcing:
 1. `sys.modules.setdefault('TRAINING', False)` before importing root IR2 modules.
 2. Strictly decentralized per-robot operation (never accesses `ground_truth` or
-   `agents_merged_belief`).
-3. 8-dim node feature vector:
-   h_j = [dx_j, dy_j, visited_j, u_j, b_j, e_j, s_j, I_RDV] in R^8.
+   `agents_merged_belief`, and masks all semantic/shield/hazard reads by `robot_belief != 127`).
+3. 8-dim legacy or 11-dim semantic/behavior-modulated node feature vector:
+   h_j = [dx, dy, visited, u, b_eff, e, s_gated, I_RDV, zone_priority, fast_behavior, rf_risk].
 """
 
 from __future__ import annotations
@@ -41,9 +41,21 @@ from config.fs_config import (  # noqa: E402
     NODE_UTILITY_SCALING_FACTOR,
     OTHER_AGENT_KNN_RAD,
     RENDEZVOUS_OWN_POSE_NO_UTIL_RAD,
+    SEMANTIC_NODE_INPUT_DIM,
     SENSOR_RANGE,
     UTILITY_CALC_RANGE,
 )
+from maps.procthor_adapter import (  # noqa: E402
+    HAZARD_HEAVY_ONLY,
+    ROOM_ID_TO_NAME,
+    canonicalize_room_type,
+)
+
+FAST_BEHAVIOR_FLAGS: Dict[str, float] = {
+    "BACKBONE_FAST": 1.0,
+    "BALANCED_SWEEP": 0.0,
+    "THOROUGH_CLOSURE": -1.0,
+}
 
 # Constants matching native IR2 parameter.py / test_parameter.py
 NUM_DENSE_COORDS_WIDTH: int = 50
@@ -103,8 +115,54 @@ def _to_coord_tuple(pt: Sequence[float]) -> Tuple[int, int]:
     return (int(round(float(pt[0]))), int(round(float(pt[1]))))
 
 
+def _segment_heavy_only_info(
+    start: Sequence[float],
+    end: Sequence[float],
+    local_hazard_grid: np.ndarray,
+    robot_belief: Optional[np.ndarray] = None,
+) -> Tuple[bool, int, bool]:
+    """Sample Bresenham segment between start and end for scanned HAZARD_HEAVY_ONLY cells.
+
+    Returns (hits_heavy_only, heavy_pixel_count, dest_is_heavy_only).
+    """
+    h, w = local_hazard_grid.shape[:2]
+    x0 = int(round(float(start[0])))
+    y0 = int(round(float(start[1])))
+    x1 = int(round(float(end[0])))
+    y1 = int(round(float(end[1])))
+    if not (0 <= x0 < w and 0 <= y0 < h and 0 <= x1 < w and 0 <= y1 < h):
+        return (False, 0, False)
+
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    x, y = x0, y0
+    error = dx - dy
+    x_inc = 1 if x1 > x0 else -1
+    y_inc = 1 if y1 > y0 else -1
+    dx *= 2
+    dy *= 2
+
+    heavy_count = 0
+    dest_is_heavy = False
+    while 0 <= x < w and 0 <= y < h:
+        scanned = True if robot_belief is None else (int(robot_belief[y, x]) != 127)
+        if scanned and int(local_hazard_grid[y, x]) == HAZARD_HEAVY_ONLY:
+            heavy_count += 1
+            if x == x1 and y == y1:
+                dest_is_heavy = True
+        if x == x1 and y == y1:
+            break
+        if error > 0:
+            x += x_inc
+            error -= dy
+        else:
+            y += y_inc
+            error += dx
+    return (heavy_count > 0, heavy_count, dest_is_heavy)
+
+
 class FSGraphGenerator(Graph_generator):
-    """Per-robot decentralized local/global graph generator & 8-dim feature builder."""
+    """Per-robot decentralized local/global graph generator & 8/11-dim feature builder."""
 
     def __init__(
         self,
@@ -115,6 +173,7 @@ class FSGraphGenerator(Graph_generator):
         file_path: str = "",
         node_padding_size: int = 400,
         plot: bool = False,
+        node_input_dim: Optional[int] = None,
     ) -> None:
         super().__init__(
             robot_id=robot_id,
@@ -125,6 +184,11 @@ class FSGraphGenerator(Graph_generator):
             plot=plot,
         )
         self.node_padding_size = int(node_padding_size)
+        if node_input_dim is not None and int(node_input_dim) not in (8, SEMANTIC_NODE_INPUT_DIM):
+            raise ValueError(
+                f"Unsupported node_input_dim={node_input_dim}; expected 8 or {SEMANTIC_NODE_INPUT_DIM}"
+            )
+        self.node_input_dim: Optional[int] = int(node_input_dim) if node_input_dim is not None else None
         self.visited_nodes_set: Set[Tuple[int, int]] = set()
         self.prev_frontiers: np.ndarray = np.zeros((0, 2), dtype=np.int32)
         self.last_b_field: np.ndarray = np.zeros(0, dtype=np.float32)
@@ -1102,8 +1166,9 @@ class FSGraphGenerator(Graph_generator):
     ) -> np.ndarray:
         """Compute surplus utility field s_j in [0, 1], increasing 0.1 -> 1.0 toward target.
 
-        Triggered when delta_m >= delta_m_min (or narrowband unsynced_gain_lvl >= 1)
-        or when active mode is RENDEZVOUS with a target coordinate.
+        Strictly zero everywhere when mode is not in ("RENDEZVOUS", "CLOSURE_RDV").
+        When active, triggered when delta_m >= delta_m_min (or narrowband
+        unsynced_gain_lvl >= 1) or when rendezvous_target is provided.
         Zero within RENDEZVOUS_OWN_POSE_NO_UTIL_RAD (30 px) of own_pos.
         """
         coords = self.node_coords if node_coords is None else node_coords
@@ -1111,6 +1176,10 @@ class FSGraphGenerator(Graph_generator):
             return np.zeros(0, dtype=np.float32)
 
         s_field = np.zeros(len(coords), dtype=np.float32)
+        mode_up = str(mode or "EXPLORE").strip().upper()
+        if mode_up not in ("RENDEZVOUS", "CLOSURE_RDV"):
+            return s_field
+
         coords_f = coords.astype(np.float64)
         own_arr = np.asarray(own_pos, dtype=np.float64)
         map_area = float(self.map_x * self.map_y)
@@ -1127,7 +1196,7 @@ class FSGraphGenerator(Graph_generator):
                 if dm >= delta_m_min or gain_lvl >= 1:
                     targets_to_route.append((float(pos[0]), float(pos[1])))
 
-        if mode == "RENDEZVOUS" and rendezvous_target is not None:
+        if rendezvous_target is not None:
             rt = (float(rendezvous_target[0]), float(rendezvous_target[1]))
             if not targets_to_route:
                 targets_to_route.append(rt)
@@ -1192,6 +1261,190 @@ class FSGraphGenerator(Graph_generator):
         s_field[own_dists <= RENDEZVOUS_OWN_POSE_NO_UTIL_RAD] = 0.0
         return s_field
 
+    def _resolve_node_input_dim(self, node_input_dim: Optional[int]) -> int:
+        dim = int(
+            node_input_dim
+            if node_input_dim is not None
+            else (self.node_input_dim if self.node_input_dim is not None else NODE_INPUT_DIM)
+        )
+        if dim not in (8, SEMANTIC_NODE_INPUT_DIM):
+            raise ValueError(
+                f"Unsupported node_input_dim={dim}; expected 8 or {SEMANTIC_NODE_INPUT_DIM}"
+            )
+        return dim
+
+    @staticmethod
+    def _resolve_node_cids(
+        coords_f: np.ndarray,
+        community_graph: Optional[Any],
+        topo_manager: Optional[Any],
+    ) -> Optional[np.ndarray]:
+        cg = community_graph
+        if cg is None and topo_manager is not None:
+            cg = getattr(topo_manager, "community_graph", None)
+        if cg is None:
+            return None
+
+        node_to_cid = getattr(cg, "node_to_cid", None)
+        if node_to_cid is None and isinstance(cg, dict):
+            node_to_cid = cg.get("node_to_cid")
+
+        n = len(coords_f)
+        out = np.full(n, -1, dtype=np.int64)
+        if node_to_cid:
+            keys_list = list(node_to_cid.keys())
+            raw_pts = np.asarray(keys_list, dtype=np.float64).reshape(-1, 2)
+            raw_cids = [int(node_to_cid[k]) for k in keys_list]
+            tree = KDTree(raw_pts)
+            _, nn_idxs = tree.query(coords_f)
+            for j in range(n):
+                ct = _to_coord_tuple(coords_f[j])
+                if ct in node_to_cid:
+                    out[j] = int(node_to_cid[ct])
+                else:
+                    out[j] = raw_cids[int(nn_idxs[j])]
+            return out
+
+        nodes_dict = getattr(cg, "nodes", None)
+        if nodes_dict is None:
+            nodes_dict = getattr(cg, "communities", None)
+        if nodes_dict is None and isinstance(cg, dict):
+            nodes_dict = cg.get("nodes")
+        if nodes_dict:
+            cids: List[int] = []
+            cents: List[np.ndarray] = []
+            for cid_k, cn in nodes_dict.items():
+                c_val = cn.get("centroid") if isinstance(cn, dict) else getattr(cn, "centroid", None)
+                if c_val is not None:
+                    cids.append(int(cid_k))
+                    cents.append(np.asarray(c_val, dtype=np.float64).reshape(2))
+            if cents:
+                tree = KDTree(np.asarray(cents, dtype=np.float64))
+                _, nn_idxs = tree.query(coords_f)
+                for j in range(n):
+                    out[j] = cids[int(nn_idxs[j])]
+                return out
+        return None
+
+    def _compute_semantic_columns(
+        self,
+        coords_f: np.ndarray,
+        robot_belief: Optional[np.ndarray],
+        fast_behavior: str,
+        local_room_grid: Optional[np.ndarray],
+        local_shield_grid: Optional[np.ndarray],
+        local_hazard_grid: Optional[np.ndarray],
+        zone_priority_cids: Optional[Any],
+        robot_clearance: str,
+        community_graph: Optional[Any],
+        topo_manager: Optional[Any],
+        priority_room_types: Optional[Sequence[str]],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute cols 8..10: (zone_priority_j, fast_behavior_flag, rf_risk_j)."""
+        n = len(coords_f)
+        clearance_norm = str(robot_clearance or "heavy").strip().lower()
+        if clearance_norm not in ("light", "heavy"):
+            raise ValueError(
+                f"robot_clearance must be 'light' or 'heavy', got {robot_clearance!r}"
+            )
+
+        beh_key = str(fast_behavior or "BALANCED_SWEEP").strip().upper()
+        if beh_key not in FAST_BEHAVIOR_FLAGS:
+            raise ValueError(
+                f"Unknown fast_behavior {fast_behavior!r}; expected one of {tuple(FAST_BEHAVIOR_FLAGS.keys())}"
+            )
+        beh_col = np.full(n, FAST_BEHAVIOR_FLAGS[beh_key], dtype=np.float32)
+
+        zone_priority = np.zeros(n, dtype=np.float32)
+        rf_risk = np.zeros(n, dtype=np.float32)
+
+        if robot_belief is not None:
+            h, w = robot_belief.shape[:2]
+            for gname, g in (
+                ("local_room_grid", local_room_grid),
+                ("local_shield_grid", local_shield_grid),
+                ("local_hazard_grid", local_hazard_grid),
+            ):
+                if g is not None and g.shape[:2] != (h, w):
+                    raise ValueError(f"{gname} shape {g.shape[:2]} != robot_belief shape {(h, w)}")
+
+        if zone_priority_cids is not None:
+            node_cids = self._resolve_node_cids(coords_f, community_graph, topo_manager)
+            if isinstance(zone_priority_cids, dict):
+                cid_weights: Dict[int, float] = {}
+                pt_weights: Dict[Tuple[int, int], float] = {}
+                for k, v in zone_priority_cids.items():
+                    w_val = float(np.clip(float(v), -1.0, 1.0))
+                    if isinstance(k, (tuple, list, np.ndarray)):
+                        pt_weights[_to_coord_tuple(k)] = w_val
+                    else:
+                        cid_weights[int(k)] = w_val
+                for j in range(n):
+                    ct = _to_coord_tuple(coords_f[j])
+                    if ct in pt_weights:
+                        zone_priority[j] = np.float32(pt_weights[ct])
+                    elif node_cids is not None and int(node_cids[j]) in cid_weights:
+                        zone_priority[j] = np.float32(cid_weights[int(node_cids[j])])
+            else:
+                prio_cids: Set[int] = set()
+                prio_pts: Set[Tuple[int, int]] = set()
+                for item in zone_priority_cids:
+                    if isinstance(item, (tuple, list, np.ndarray)):
+                        prio_pts.add(_to_coord_tuple(item))
+                    else:
+                        prio_cids.add(int(item))
+                for j in range(n):
+                    ct = _to_coord_tuple(coords_f[j])
+                    if ct in prio_pts or (node_cids is not None and int(node_cids[j]) in prio_cids):
+                        zone_priority[j] = 1.0
+
+        # Strictly mask all grid reads by robot_belief != 127 (zero god's-eye leak)
+        if robot_belief is not None:
+            h, w = robot_belief.shape[:2]
+            if priority_room_types and local_room_grid is not None:
+                prio_rooms = {canonicalize_room_type(r) for r in priority_room_types}
+                for j in range(n):
+                    nx = int(np.clip(round(float(coords_f[j, 0])), 0, w - 1))
+                    ny = int(np.clip(round(float(coords_f[j, 1])), 0, h - 1))
+                    if int(robot_belief[ny, nx]) != 127:
+                        rname = ROOM_ID_TO_NAME.get(int(local_room_grid[ny, nx]), "WALL")
+                        if rname in prio_rooms:
+                            zone_priority[j] = max(zone_priority[j], np.float32(1.0))
+
+            if clearance_norm == "light" and local_hazard_grid is not None:
+                r_hz = 4
+                for j in range(n):
+                    nx = int(np.clip(round(float(coords_f[j, 0])), 0, w - 1))
+                    ny = int(np.clip(round(float(coords_f[j, 1])), 0, h - 1))
+                    y0, y1 = max(0, ny - r_hz), min(h, ny + r_hz + 1)
+                    x0, x1 = max(0, nx - r_hz), min(w, nx + r_hz + 1)
+                    scanned = robot_belief[y0:y1, x0:x1] != 127
+                    if np.any(scanned & (local_hazard_grid[y0:y1, x0:x1] == HAZARD_HEAVY_ONLY)):
+                        zone_priority[j] = -1.0
+
+            if local_shield_grid is not None:
+                r_rf = 12
+                shield_f = np.asarray(local_shield_grid, dtype=np.float32)
+                for j in range(n):
+                    nx = int(np.clip(round(float(coords_f[j, 0])), 0, w - 1))
+                    ny = int(np.clip(round(float(coords_f[j, 1])), 0, h - 1))
+                    y0, y1 = max(0, ny - r_rf), min(h, ny + r_rf + 1)
+                    x0, x1 = max(0, nx - r_rf), min(w, nx + r_rf + 1)
+                    scanned = robot_belief[y0:y1, x0:x1] != 127
+                    if np.any(scanned):
+                        vals = np.maximum(
+                            np.nan_to_num(
+                                shield_f[y0:y1, x0:x1][scanned],
+                                nan=0.0,
+                                posinf=4.0,
+                                neginf=0.0,
+                            ),
+                            0.0,
+                        )
+                        rf_risk[j] = np.float32(np.clip(float(np.mean(vals)) / 2.0, 0.0, 1.0))
+
+        return zone_priority, beh_col, rf_risk
+
     def build_node_features(
         self,
         own_pos: Sequence[float],
@@ -1204,14 +1457,27 @@ class FSGraphGenerator(Graph_generator):
         rendezvous_target: Optional[Sequence[float]] = None,
         reset_macro_cursor: bool = False,
         anchor_b_from_first: bool = False,
+        guidance_confidence: float = 1.0,
+        fast_behavior: str = "BALANCED_SWEEP",
+        local_room_grid: Optional[np.ndarray] = None,
+        local_shield_grid: Optional[np.ndarray] = None,
+        local_hazard_grid: Optional[np.ndarray] = None,
+        zone_priority_cids: Optional[Any] = None,
+        robot_clearance: str = "heavy",
+        community_graph: Optional[Any] = None,
+        topo_manager: Optional[Any] = None,
+        priority_room_types: Optional[Sequence[str]] = None,
+        node_input_dim: Optional[int] = None,
     ) -> np.ndarray:
-        """Construct the (N, 8) node feature matrix h_j = [dx, dy, visited, u, b, e, s, I_RDV]."""
+        """Construct the (N, 8) or (N, 11) node feature matrix."""
+        dim = self._resolve_node_input_dim(node_input_dim)
         if self.node_coords is None or len(self.node_coords) == 0:
-            return np.zeros((0, NODE_INPUT_DIM), dtype=np.float32)
+            return np.zeros((0, dim), dtype=np.float32)
 
         n = len(self.node_coords)
         coords_f = self.node_coords.astype(np.float64)
         own_x, own_y = float(own_pos[0]), float(own_pos[1])
+        mode_up = str(mode or "EXPLORE").strip().upper()
 
         dx = ((coords_f[:, 0] - own_x) * NODE_COORDS_SCALING_FACTOR).astype(np.float32)
         dy = ((coords_f[:, 1] - own_y) * NODE_COORDS_SCALING_FACTOR).astype(np.float32)
@@ -1226,7 +1492,7 @@ class FSGraphGenerator(Graph_generator):
         else:
             u_feat = np.zeros(n, dtype=np.float32)
 
-        b_feat = self.compute_macro_guidance_field(
+        b_raw = self.compute_macro_guidance_field(
             own_pos=own_pos,
             macro_path=macro_path,
             robot_belief=robot_belief,
@@ -1234,6 +1500,9 @@ class FSGraphGenerator(Graph_generator):
             reset_cursor=reset_macro_cursor,
             anchor_from_first=anchor_b_from_first,
         )
+        gamma_eff = float(np.clip(float(guidance_confidence), 0.2, 1.0))
+        b_feat = (b_raw * np.float32(gamma_eff)).astype(np.float32)
+
         e_feat = self.compute_occupancy_feature(
             own_pos=own_pos,
             node_coords=self.node_coords,
@@ -1245,28 +1514,73 @@ class FSGraphGenerator(Graph_generator):
             robot_belief=robot_belief,
             node_coords=self.node_coords,
             surplus_targets=surplus_targets,
-            mode=mode,
+            mode=mode_up,
             rendezvous_target=rendezvous_target,
         )
-        i_rdv = np.full(n, 1.0 if mode == "RENDEZVOUS" else 0.0, dtype=np.float32)
+        i_rdv = np.full(
+            n,
+            1.0 if mode_up in ("RENDEZVOUS", "CLOSURE_RDV") else 0.0,
+            dtype=np.float32,
+        )
 
         self.last_b_field = b_feat
         self.last_e_field = e_feat
         self.last_s_field = s_feat
 
-        feats = np.stack([dx, dy, visited, u_feat, b_feat, e_feat, s_feat, i_rdv], axis=1)
+        cols: List[np.ndarray] = [dx, dy, visited, u_feat, b_feat, e_feat, s_feat, i_rdv]
+        if dim == SEMANTIC_NODE_INPUT_DIM:
+            zone_prio, beh_col, rf_risk = self._compute_semantic_columns(
+                coords_f=coords_f,
+                robot_belief=robot_belief,
+                fast_behavior=fast_behavior,
+                local_room_grid=local_room_grid,
+                local_shield_grid=local_shield_grid,
+                local_hazard_grid=local_hazard_grid,
+                zone_priority_cids=zone_priority_cids,
+                robot_clearance=robot_clearance,
+                community_graph=community_graph,
+                topo_manager=topo_manager,
+                priority_room_types=priority_room_types,
+            )
+            cols.extend([zone_prio, beh_col, rf_risk])
+
+        feats = np.stack(cols, axis=1)
         return feats.astype(np.float32)
 
     def build_graph_observation_tensors(
         self,
         own_pos: Sequence[float],
         node_features: np.ndarray,
+        robot_clearance: str = "heavy",
+        local_hazard_grid: Optional[np.ndarray] = None,
+        robot_belief: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
-        """Convert 8-dim node features + graph edges to padded numpy/torch-ready arrays."""
+        """Convert node features + graph edges to padded numpy/torch-ready arrays."""
         n = len(self.node_coords)
         pad_n = self.node_padding_size
         if n == 0 or n >= pad_n:
             raise ValueError(f"Invalid node count {n} for node_padding_size={pad_n}")
+
+        clearance_norm = str(robot_clearance or "heavy").strip().lower()
+        if clearance_norm not in ("light", "heavy"):
+            raise ValueError(
+                f"robot_clearance must be 'light' or 'heavy', got {robot_clearance!r}"
+            )
+        if local_hazard_grid is not None and robot_belief is not None:
+            if local_hazard_grid.shape[:2] != robot_belief.shape[:2]:
+                raise ValueError(
+                    f"local_hazard_grid shape {local_hazard_grid.shape[:2]} != robot_belief shape {robot_belief.shape[:2]}"
+                )
+
+        feat_arr = np.asarray(node_features, dtype=np.float32)
+        if feat_arr.ndim != 2:
+            raise ValueError(f"node_features must be 2D, got shape {feat_arr.shape}")
+        if len(feat_arr) > 0:
+            feat_dim = int(feat_arr.shape[1])
+        else:
+            feat_dim = int(self.node_input_dim if self.node_input_dim is not None else NODE_INPUT_DIM)
+        if len(feat_arr) < n:
+            raise ValueError(f"node_features rows ({len(feat_arr)}) < node_coords count ({n})")
 
         coord_to_idx = {_to_coord_tuple(c): i for i, c in enumerate(self.node_coords)}
         current_idx = int(
@@ -1275,9 +1589,9 @@ class FSGraphGenerator(Graph_generator):
             )
         )
 
-        # Pad node features to (pad_n, 8)
-        node_inputs = np.zeros((pad_n, NODE_INPUT_DIM), dtype=np.float32)
-        node_inputs[:n, :] = node_features[:n, :]
+        # Pad node features to (pad_n, feat_dim)
+        node_inputs = np.zeros((pad_n, feat_dim), dtype=np.float32)
+        node_inputs[:n, :] = feat_arr[:n, :]
 
         node_padding_mask = np.ones((1, pad_n), dtype=np.int64)
         node_padding_mask[0, :n] = 0
@@ -1296,7 +1610,47 @@ class FSGraphGenerator(Graph_generator):
             edge_mask[i, i] = 0.0
             edge_lists[i] = nbr_indices
 
-        cur_nbrs = edge_lists[current_idx]
+        cur_nbrs = list(edge_lists[current_idx])
+        if cur_nbrs and clearance_norm == "light" and local_hazard_grid is not None:
+            cur_pt = self.node_coords[current_idx]
+            passable_nbrs: List[int] = []
+            blocked_meta: List[Tuple[int, int, int, int, float]] = []
+            for nb_idx in cur_nbrs:
+                nb_pt = self.node_coords[nb_idx]
+                hits_heavy, heavy_cnt, dest_heavy = _segment_heavy_only_info(
+                    cur_pt, nb_pt, local_hazard_grid, robot_belief=robot_belief
+                )
+                if not hits_heavy:
+                    passable_nbrs.append(nb_idx)
+                else:
+                    nb_ct = _to_coord_tuple(nb_pt)
+                    is_visited = (nb_ct in self.visited_nodes_set) or (
+                        self.guidepost is not None
+                        and nb_idx < len(self.guidepost)
+                        and float(self.guidepost[nb_idx, 0]) > 0.0
+                    )
+                    dist = float(
+                        math.hypot(float(nb_pt[0]) - float(cur_pt[0]), float(nb_pt[1]) - float(cur_pt[1]))
+                    )
+                    blocked_meta.append(
+                        (1 if dest_heavy else 0, heavy_cnt, 0 if is_visited else 1, nb_idx, dist)
+                    )
+
+            if passable_nbrs:
+                kept_set = set(passable_nbrs[: self.k_size])
+                for nb_idx in cur_nbrs:
+                    if nb_idx not in kept_set:
+                        edge_mask[current_idx, nb_idx] = 1.0
+                cur_nbrs = passable_nbrs
+            else:
+                # All outgoing edges hit heavy_only: retain safest lowest-distance visited/valid edge
+                best_item = min(blocked_meta, key=lambda t: (t[0], t[1], t[2], t[4], t[3]))
+                best_nb = best_item[3]
+                for nb_idx in cur_nbrs:
+                    if nb_idx != best_nb:
+                        edge_mask[current_idx, nb_idx] = 1.0
+                cur_nbrs = [best_nb]
+
         if not cur_nbrs:
             # Isolated node fallback: allow staying at current_idx so softmax is never all-masked
             cur_nbrs = [current_idx]

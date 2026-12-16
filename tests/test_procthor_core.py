@@ -512,3 +512,399 @@ def test_surprise_gating_suppression_anomaly_flush_and_blackout_recovery():
     assert 0 in r_reconn.received_packets[2]
     assert 1 in r_reconn.received_packets[2]
 
+
+# ---------------------------------------------------------------------------
+# Task 3: Decentralized Semantic Communities & 11-Dim Gated Local Graph
+# ---------------------------------------------------------------------------
+
+
+def _build_two_room_semantic_scene():
+    """Create a 320x320 partially scanned 2-room scene with room, shield, and hazard layers."""
+    import networkx as nx
+
+    h, w = 320, 320
+    # Scanned area: left CORRIDOR (x in [20, 140]), doorway/hall into right BEDROOM (x in [140, 220])
+    # Unscanned area: x >= 220 (robot_belief == 127)
+    belief = np.full((h, w), 127, dtype=np.uint8)
+    # Outer walls around scanned box [16..225, 16..285]
+    belief[16:285, 16:225] = 1
+    belief[24:276, 24:220] = 255
+    # Interior dividing wall at x in [136, 144], doorway open for y in [130, 170]
+    belief[24:130, 136:144] = 1
+    belief[170:276, 136:144] = 1
+    # Unscanned right wing x >= 220 (frontiers along x=219)
+    belief[:, 220:] = 127
+
+    room_grid = np.zeros((h, w), dtype=np.uint8)
+    room_grid[24:276, 24:136] = 1    # CORRIDOR
+    room_grid[130:170, 136:144] = 1  # CORRIDOR doorway
+    room_grid[24:276, 144:220] = 4   # BEDROOM
+    room_grid[24:276, 220:300] = 7   # Unscanned UTILITY_STORAGE (must NOT leak)
+
+    shield_grid = np.zeros((h, w), dtype=np.float32)
+    shield_grid[24:130, 136:144] = 3.2  # Concrete partition wall (scanned)
+    shield_grid[170:276, 136:144] = 3.2
+    shield_grid[16:24, 20:140] = 2.0    # Scanned north corridor wall shield
+    shield_grid[24:276, 220:300] = 9.0  # Unscanned heavy shield (must NOT leak)
+
+    hazard_grid = np.zeros((h, w), dtype=np.uint8)
+    # Debris in north corridor pocket around (60, 60)
+    hazard_grid[50:70, 50:75] = 1  # HAZARD_DEBRIS_SLOW
+    # Heavy-only doorway/zone in south-east bedroom pocket around (180, 220)
+    hazard_grid[200:240, 165:205] = 2  # HAZARD_HEAVY_ONLY
+    # Unscanned heavy-only (must NOT leak)
+    hazard_grid[24:276, 220:300] = 2
+
+    # Build connected global graph covering scanned rooms (spacing 35 px -> >= 10 nodes)
+    xs = [40, 75, 110, 155, 190]
+    ys = [45, 95, 150, 205, 255]
+    g = nx.Graph()
+    coords = []
+    for y in ys:
+        for x in xs:
+            if belief[y, x] == 255:
+                pt = (x, y)
+                g.add_node(pt)
+                coords.append(pt)
+    for u in coords:
+        for v in coords:
+            if u < v:
+                d = float(np.hypot(u[0] - v[0], u[1] - v[1]))
+                if d <= 65.0:
+                    # Do not jump across solid dividing wall at x in [136, 144]
+                    if (u[0] < 136 and v[0] > 144) or (v[0] < 136 and u[0] > 144):
+                        if not (130 <= u[1] <= 170 and 130 <= v[1] <= 170):
+                            continue
+                    g.add_edge(u, v, dist=d, weight=1.0 / max(d, 1.0))
+
+    coords_np = np.asarray(coords, dtype=np.float64)
+    return belief, room_grid, shield_grid, hazard_grid, g, coords_np
+
+
+def test_task3_semantic_communities_and_11dim_feature_bounds():
+    from env.graph_generator import FSGraphGenerator
+    from env.topo_community import TopoCommunityManager
+
+    belief, room_grid, shield_grid, hazard_grid, g, coords_np = _build_two_room_semantic_scene()
+    # Add corridor frontier opening on north-west wall (x=24..55, y=24) so corridor_open_frontiers > 0
+    belief[16:28, 35:65] = 127
+
+    tm = TopoCommunityManager(robot_id=0, map_shape=(320, 320), min_communities=6, max_communities=12)
+    cg = tm.update(
+        global_graph=g,
+        node_coords=coords_np,
+        node_utility=None,
+        robot_belief=belief,
+        own_pos=(75, 150),
+        step=1,
+        local_room_grid=room_grid,
+        local_shield_grid=shield_grid,
+        local_hazard_grid=hazard_grid,
+    )
+    assert 6 <= len(cg.nodes) <= 12
+
+    room_types = {cn.dominant_room_type for cn in cg.nodes.values()}
+    assert "CORRIDOR" in room_types
+    assert "BEDROOM" in room_types
+    assert "UTILITY_STORAGE" not in room_types  # unscanned right wing must not appear
+
+    assert any(cn.has_debris for cn in cg.nodes.values())
+    assert any(cn.has_heavy_only for cn in cg.nodes.values())
+    assert any(cn.mean_rf_shield > 0.0 for cn in cg.nodes.values())
+    assert all(cn.known_free_m2 > 0.0 for cn in cg.nodes.values())
+    for cid, cn in cg.nodes.items():
+        assert cn.exit_degree == len(cg.adj.get(cid, {}))
+        assert cn.corridor_open_frontiers >= 0
+
+    corr_nodes = [cn for cn in cg.nodes.values() if cn.dominant_room_type == "CORRIDOR"]
+    bed_nodes = [cn for cn in cg.nodes.values() if cn.dominant_room_type == "BEDROOM"]
+    assert sum(cn.corridor_open_frontiers for cn in corr_nodes) > 0
+    # Enclosed bedroom frontier touches BEDROOM (not CORRIDOR/LIVING_HALL)
+    assert sum(cn.corridor_open_frontiers for cn in bed_nodes) == 0
+
+    # 11-dim FSGraphGenerator features & bounds
+    gg = FSGraphGenerator(robot_id=0, map_size=(320, 320), node_padding_size=400, node_input_dim=11)
+    from env.topo_community import _extract_frontiers
+
+    fr = _extract_frontiers(belief)
+    gg.initialize_graph((75, 150), belief, fr)
+
+    prio_cid = corr_nodes[0].cid
+    for beh, expected_flag in [
+        ("BACKBONE_FAST", 1.0),
+        ("BALANCED_SWEEP", 0.0),
+        ("THOROUGH_CLOSURE", -1.0),
+    ]:
+        feats_light = gg.build_node_features(
+            own_pos=(75, 150),
+            robot_belief=belief,
+            macro_path=[(75.0, 150.0), (155.0, 150.0)],
+            mode="EXPLORE",
+            guidance_confidence=1.0,
+            fast_behavior=beh,
+            local_room_grid=room_grid,
+            local_shield_grid=shield_grid,
+            local_hazard_grid=hazard_grid,
+            zone_priority_cids=[prio_cid],
+            community_graph=cg,
+            robot_clearance="light",
+            reset_macro_cursor=True,
+        )
+        assert feats_light.shape == (len(gg.node_coords), 11)
+        assert feats_light.dtype == np.float32
+        assert np.isfinite(feats_light).all()
+        assert np.all((feats_light[:, 8] >= -1.0) & (feats_light[:, 8] <= 1.0))
+        assert np.allclose(feats_light[:, 9], expected_flag)
+        assert np.all((feats_light[:, 10] >= 0.0) & (feats_light[:, 10] <= 1.0))
+        assert np.any(np.isclose(feats_light[:, 8], 1.0))
+        assert np.any(np.isclose(feats_light[:, 8], -1.0))
+        assert float(feats_light[:, 10].max()) > 0.0
+
+    # Under "heavy" clearance, heavy_only nodes are NOT penalized -1.0
+    feats_heavy = gg.build_node_features(
+        own_pos=(75, 150),
+        robot_belief=belief,
+        mode="EXPLORE",
+        fast_behavior="BALANCED_SWEEP",
+        local_room_grid=room_grid,
+        local_shield_grid=shield_grid,
+        local_hazard_grid=hazard_grid,
+        zone_priority_cids=[prio_cid],
+        community_graph=cg,
+        robot_clearance="heavy",
+    )
+    assert not np.any(feats_heavy[:, 8] < 0.0)
+
+    # Dynamic observation tensor width == 11
+    ob = gg.build_graph_observation_tensors((75, 150), feats_heavy)
+    assert ob["node_inputs"].shape == (400, 11)
+    assert np.allclose(ob["node_inputs"][: ob["n_nodes"]], feats_heavy)
+
+
+def test_task3_strict_sj_explore_gating_and_confidence_scaling():
+    from env.graph_generator import FSGraphGenerator
+    from env.topo_community import _extract_frontiers
+
+    belief = np.full((320, 320), 1, dtype=np.uint8)
+    belief[20:300, 20:300] = 255
+    belief[20:300, 290:300] = 127
+    fr = _extract_frontiers(belief)
+
+    gg = FSGraphGenerator(robot_id=0, map_size=(320, 320), node_padding_size=400)
+    own_pos = (60, 160)
+    gg.initialize_graph(own_pos, belief, fr)
+
+    teammate_pos = (240.0, 160.0)
+    macro_path = [(60.0, 160.0), (140.0, 160.0), (220.0, 160.0)]
+    big_surplus = [{"target_pos": teammate_pos, "delta_m": 100000.0, "unsynced_gain_lvl": 15}]
+
+    # (b) Strict s_j == 0.0 in EXPLORE even with huge delta_m & unsynced_gain_lvl
+    feats_exp = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        macro_path=macro_path,
+        surplus_targets=big_surplus,
+        mode="EXPLORE",
+        rendezvous_target=teammate_pos,
+        guidance_confidence=1.0,
+        node_input_dim=11,
+        reset_macro_cursor=True,
+    )
+    assert feats_exp.shape[1] == 11
+    assert np.all(feats_exp[:, 6] == 0.0)
+    assert np.all(feats_exp[:, 7] == 0.0)
+
+    # Active in RENDEZVOUS and CLOSURE_RDV
+    for rdv_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
+        feats_rdv = gg.build_node_features(
+            own_pos=own_pos,
+            robot_belief=belief,
+            macro_path=macro_path,
+            surplus_targets=big_surplus,
+            mode=rdv_mode,
+            rendezvous_target=teammate_pos,
+            guidance_confidence=1.0,
+            node_input_dim=11,
+            reset_macro_cursor=True,
+        )
+        assert float(feats_rdv[:, 6].max()) >= 0.80
+        assert np.all(feats_rdv[:, 7] == 1.0)
+
+    # (c) guidance_confidence scaling on b_j (col 4) with [0.2, 1.0] clamp
+    b_full = feats_exp[:, 4]
+    assert float(b_full.max()) >= 0.80
+
+    feats_half = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        macro_path=macro_path,
+        mode="EXPLORE",
+        guidance_confidence=0.5,
+        node_input_dim=11,
+        reset_macro_cursor=True,
+    )
+    assert np.allclose(feats_half[:, 4], 0.5 * b_full, atol=1e-6)
+
+    feats_clamp_low = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        macro_path=macro_path,
+        mode="EXPLORE",
+        guidance_confidence=0.05,
+        node_input_dim=11,
+        reset_macro_cursor=True,
+    )
+    assert np.allclose(feats_clamp_low[:, 4], 0.2 * b_full, atol=1e-6)
+
+    feats_clamp_high = gg.build_node_features(
+        own_pos=own_pos,
+        robot_belief=belief,
+        macro_path=macro_path,
+        mode="EXPLORE",
+        guidance_confidence=2.5,
+        node_input_dim=11,
+        reset_macro_cursor=True,
+    )
+    assert np.allclose(feats_clamp_high[:, 4], b_full, atol=1e-6)
+
+
+def test_task3_scout_heavy_only_edge_masking_without_deadlock():
+    from env.graph_generator import FSGraphGenerator
+
+    belief = np.full((240, 240), 1, dtype=np.uint8)
+    belief[20:220, 20:220] = 255
+    fr = np.zeros((0, 2), dtype=np.int32)
+
+    gg = FSGraphGenerator(robot_id=0, map_size=(240, 240), node_padding_size=200)
+    # 4 deterministic nodes: cur at (100, 100), backtrack visited at (70, 100), east (135, 100), south (100, 145)
+    coords = np.array([[100, 100], [70, 100], [135, 100], [100, 145]], dtype=np.int64)
+    gg.node_coords = coords
+    gg.node_utility = np.zeros(len(coords), dtype=np.float32)
+    gg.guidepost = np.array([[1.0], [1.0], [0.0], [0.0]], dtype=np.float32)
+    gg.visited_nodes_set = {(100, 100), (70, 100)}
+    gg._rebuild_graph_edges(coords, belief, gg.graph, max_edge_len=80.0)
+
+    feats = gg.build_node_features(own_pos=(100, 100), robot_belief=belief, node_input_dim=11)
+
+    # Case 1: Only east neighbor (135, 100) crosses heavy_only -> masked out for "light", kept for "heavy"
+    hz_partial = np.zeros((240, 240), dtype=np.uint8)
+    hz_partial[85:115, 114:124] = 2  # blocks (100,100) <-> (135,100)
+
+    ob_heavy = gg.build_graph_observation_tensors(
+        own_pos=(100, 100),
+        node_features=feats,
+        robot_clearance="heavy",
+        local_hazard_grid=hz_partial,
+        robot_belief=belief,
+    )
+    heavy_nbrs = set(ob_heavy["edge_inputs"][0, : ob_heavy["n_valid_edges"]].tolist())
+    assert heavy_nbrs == {1, 2, 3}
+
+    ob_light = gg.build_graph_observation_tensors(
+        own_pos=(100, 100),
+        node_features=feats,
+        robot_clearance="light",
+        local_hazard_grid=hz_partial,
+        robot_belief=belief,
+    )
+    light_nbrs = set(ob_light["edge_inputs"][0, : ob_light["n_valid_edges"]].tolist())
+    assert 2 not in light_nbrs  # blocked heavy_only neighbor removed
+    assert light_nbrs == {1, 3}
+    assert ob_light["n_valid_edges"] == 2
+    assert np.any(ob_light["edge_padding_mask"] == 0)
+    assert ob_light["edge_mask"][0, 2] == pytest.approx(1.0)
+
+    # Case 2: ALL outgoing edges cross heavy_only -> NEVER all-1 mask; retains visited safest backtrack edge (idx 1)
+    hz_all = np.zeros((240, 240), dtype=np.uint8)
+    hz_all[85:115, 114:124] = 2  # thick heavy_only east
+    hz_all[115:132, 85:115] = 2  # thick heavy_only south
+    hz_all[95:105, 84:87] = 2    # thin heavy_only toward visited backtrack idx 1 (70, 100)
+
+    ob_boxed = gg.build_graph_observation_tensors(
+        own_pos=(100, 100),
+        node_features=feats,
+        robot_clearance="light",
+        local_hazard_grid=hz_all,
+        robot_belief=belief,
+    )
+    assert ob_boxed["n_valid_edges"] >= 1
+    assert np.any(ob_boxed["edge_padding_mask"] == 0)
+    retained = ob_boxed["edge_inputs"][0, : ob_boxed["n_valid_edges"]].tolist()
+    assert retained == [1]  # safest lowest-heavy-count visited backtrack neighbor
+
+
+def test_task3_zero_gods_eye_leakage_unscanned_mutation_invariance():
+    from env.graph_generator import FSGraphGenerator
+    from env.topo_community import TopoCommunityManager, _extract_frontiers
+
+    belief, room_a, shield_a, hazard_a, g, coords_np = _build_two_room_semantic_scene()
+    unscanned = belief == 127
+    assert int(np.count_nonzero(unscanned)) > 10000
+
+    # World B shares identical scanned cells (belief != 127) and flips ALL unscanned cells
+    room_b = room_a.copy()
+    shield_b = shield_a.copy()
+    hazard_b = hazard_a.copy()
+    room_b[unscanned] = 1    # fake CORRIDOR right across unknown frontier!
+    shield_b[unscanned] = 99.0
+    hazard_b[unscanned] = 2  # fake HEAVY_ONLY across unscanned cells
+
+    # Also test a synthetic partial-unscanned segment in FSGraphGenerator
+    fr = _extract_frontiers(belief)
+    tm_a = TopoCommunityManager(robot_id=0, map_shape=(320, 320), min_communities=6, max_communities=12)
+    tm_b = TopoCommunityManager(robot_id=0, map_shape=(320, 320), min_communities=6, max_communities=12)
+
+    cg_a = tm_a.update(
+        g, coords_np, None, belief, (75, 150), step=0,
+        frontiers=fr,
+        local_room_grid=room_a, local_shield_grid=shield_a, local_hazard_grid=hazard_a,
+    )
+    cg_b = tm_b.update(
+        g, coords_np, None, belief, (75, 150), step=0,
+        frontiers=fr,
+        local_room_grid=room_b, local_shield_grid=shield_b, local_hazard_grid=hazard_b,
+    )
+
+    assert sorted(cg_a.nodes.keys()) == sorted(cg_b.nodes.keys())
+    for cid in cg_a.nodes:
+        na, nb = cg_a.nodes[cid], cg_b.nodes[cid]
+        assert na.dominant_room_type == nb.dominant_room_type
+        assert na.exit_degree == nb.exit_degree
+        assert na.mean_rf_shield == nb.mean_rf_shield
+        assert na.has_heavy_only == nb.has_heavy_only
+        assert na.has_debris == nb.has_debris
+        assert na.corridor_open_frontiers == nb.corridor_open_frontiers
+        assert na.known_free_m2 == nb.known_free_m2
+
+    gg_a = FSGraphGenerator(robot_id=0, map_size=(320, 320), node_padding_size=400, node_input_dim=11)
+    gg_b = FSGraphGenerator(robot_id=0, map_size=(320, 320), node_padding_size=400, node_input_dim=11)
+    gg_a.initialize_graph((75, 150), belief, fr)
+    gg_b.initialize_graph((75, 150), belief, fr)
+
+    prio_cid = next(iter(cg_a.nodes.keys()))
+    feats_a = gg_a.build_node_features(
+        own_pos=(75, 150), robot_belief=belief, macro_path=[(75.0, 150.0), (155.0, 150.0)],
+        mode="EXPLORE", guidance_confidence=0.6, fast_behavior="BACKBONE_FAST",
+        local_room_grid=room_a, local_shield_grid=shield_a, local_hazard_grid=hazard_a,
+        zone_priority_cids=[prio_cid], community_graph=cg_a, robot_clearance="light",
+        reset_macro_cursor=True,
+    )
+    feats_b = gg_b.build_node_features(
+        own_pos=(75, 150), robot_belief=belief, macro_path=[(75.0, 150.0), (155.0, 150.0)],
+        mode="EXPLORE", guidance_confidence=0.6, fast_behavior="BACKBONE_FAST",
+        local_room_grid=room_b, local_shield_grid=shield_b, local_hazard_grid=hazard_b,
+        zone_priority_cids=[prio_cid], community_graph=cg_b, robot_clearance="light",
+        reset_macro_cursor=True,
+    )
+    assert np.array_equal(feats_a, feats_b)
+
+    ob_a = gg_a.build_graph_observation_tensors(
+        (75, 150), feats_a, robot_clearance="light", local_hazard_grid=hazard_a, robot_belief=belief
+    )
+    ob_b = gg_b.build_graph_observation_tensors(
+        (75, 150), feats_b, robot_clearance="light", local_hazard_grid=hazard_b, robot_belief=belief
+    )
+    for key in ("node_inputs", "edge_inputs", "edge_padding_mask", "edge_mask"):
+        assert np.array_equal(ob_a[key], ob_b[key])
+
+
