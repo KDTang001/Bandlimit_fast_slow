@@ -711,6 +711,9 @@ def test_slow_plan_schema_guided_json_and_system_prompt_alignment():
         assert "HOLD_RELAY" in res["error_message"] or "ValidationError" in res["error_message"]
     finally:
         planner.close()
+
+
+def test_llm_slow_planner_non_blocking_async_execution():
     planner = LLMSlowPlanner(
         base_url=VLLM_BASE_URL,
         model_name=VLLM_MODEL_NAME,
