@@ -47,3 +47,8 @@ venv/
 ENV/
 .worktrees/
 .superpowers/
+
+# ProcTHOR-10K raw archives & prebuilt raster caches
+data/procthor-10k/*.jsonl*
+data/procthor-10k/*.npz
+data/procthor-10k/cache/
