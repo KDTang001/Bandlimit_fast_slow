@@ -262,7 +262,7 @@ class RewardShaper:
 
         # 1. Determine tour head g_head
         g_head: Optional[Tuple[float, float]] = None
-        if mode == "RENDEZVOUS" and rendezvous_pos is not None:
+        if mode in ("RENDEZVOUS", "CLOSURE_RDV") and rendezvous_pos is not None:
             g_head = (float(rendezvous_pos[0]), float(rendezvous_pos[1]))
         else:
             sub_clusters = self.extract_frontier_subclusters(frontiers, community_node=target_community)
@@ -375,6 +375,10 @@ class RewardShaper:
         map_area: float = 250000.0,
         done: bool = False,
         next_node_explore_util: float = 0.0,
+        fast_behavior: str = "BALANCED_SWEEP",
+        entered_heavy_hazard: bool = False,
+        zone_priority_gain: float = 0.0,
+        exit_degree_bonus: float = 0.0,
     ) -> Tuple[float, Dict[str, float]]:
         """Compute full shaped step reward r_t and diagnostic breakdown."""
         w_star, g_head = self.compute_expert_waypoint(
@@ -423,8 +427,28 @@ class RewardShaper:
         r_rdv = 0.0
         if delta_m_synced_cells > 0:
             r_rdv = min(float(delta_m_synced_cells) / max(0.03 * float(map_area), 1.0), 2.5)
-            if mode == "RENDEZVOUS":
+            if mode in ("RENDEZVOUS", "CLOSURE_RDV"):
                 r_rdv *= 1.5
+
+        # Behavior-conditioned & physical hazard avoidance shaping (privileged RL training only)
+        beh = str(fast_behavior or "BALANCED_SWEEP").strip().upper()
+        z_gain = float(np.clip(float(zone_priority_gain), -1.0, 1.0))
+        e_bonus = float(np.clip(float(exit_degree_bonus), 0.0, 1.0))
+        if beh == "BACKBONE_FAST":
+            stride_bonus = (
+                0.15 * max(0.0, 1.0 - d_t / 60.0)
+                if (is_aligned and float(step_dist) >= 30.0)
+                else 0.0
+            )
+            r_behavior = 0.35 * z_gain + 0.25 * e_bonus + stride_bonus
+        elif beh == "THOROUGH_CLOSURE":
+            closure_fr = 0.30 * min(float(max(0, newly_observed_frontiers)), 15.0) / 15.0
+            closure_sync = 0.25 if (delta_m_synced_cells > 0 and mode == "CLOSURE_RDV") else 0.0
+            r_behavior = closure_fr + 0.20 * z_gain + closure_sync
+        else:
+            r_behavior = 0.15 * z_gain + 0.10 * e_bonus
+
+        r_hazard = -0.60 if entered_heavy_hazard else 0.0
 
         r_team = float(self.config.team_completion_bonus) if done else 0.0
         dist_pen = float(self.config.lambda_dist) * float(step_dist)
@@ -433,6 +457,8 @@ class RewardShaper:
             float(self.config.lambda_explore) * r_explore
             + float(self.config.lambda_dev) * r_dev
             + float(self.config.lambda_rdv) * r_rdv
+            + r_behavior
+            + r_hazard
             - dist_pen
             + r_team
         )
@@ -442,6 +468,8 @@ class RewardShaper:
             "r_dev": float(r_dev),
             "d_t": float(d_t),
             "r_rdv": float(r_rdv),
+            "r_behavior": float(r_behavior),
+            "r_hazard": float(r_hazard),
             "dist_pen": float(dist_pen),
             "r_team": float(r_team),
             "w_star_x": float(w_star[0]),

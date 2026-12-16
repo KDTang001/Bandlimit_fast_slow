@@ -1,21 +1,23 @@
-"""Decentralized Fast-Slow Multi-Robot Exploration Environment (R1/R2/R3/R4).
+"""Decentralized Fast-Slow Multi-Robot Exploration Environment (R1/R2/R3/R4/ProcTHOR).
 
 Strictly enforces decentralized observability:
-- `ground_truth` is ONLY used for LiDAR physics (`sensor_work`), team metrics
-  (`explored_rate`, `overlap_ratio`, `steps_to_95_coverage`), and training-only
-  `RewardShaper`.
+- `ground_truth` (and ProcTHOR GT room/shield/hazard layers) are ONLY used for
+  LiDAR physics (`_fast_sensor_scan`), physical radio propagation (`CommChannel`),
+  evaluator metrics (`explored_rate`, `all_explored_rate`, `steps_to_full_merge`),
+  and training-only `RewardShaper`.
 - Robots, policies, community managers, graph generators, and slow planners
-  operate strictly on robot i's own `robot_belief`, high-BW `CommChannel`
-  merges, and narrowband 24-bit packets / DDCL F^co.
+  operate strictly on robot i's own `robot_belief` + scanned `known_*_grids`,
+  high-BW `CommChannel` merges, and narrowband 32-bit/24-bit packets / DDCL F^co.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import torch
@@ -36,23 +38,50 @@ from config.fs_config import (  # noqa: E402
     FSConfig,
     K_SIZE,
     MAX_TEAMMATES,
+    NODE_INPUT_DIM,
+    SCENARIO_DIRECTIVES,
     SENSOR_RANGE,
     CommConfig,
+    RobotRoleSpec,
+    ScenarioDirective,
     get_comm_config,
+    get_default_team_roles,
+    get_role_spec,
 )
 from env.comm_channel import (  # noqa: E402
+    ANOMALY_BLOCKED_HEAVY,
+    ANOMALY_DEEP_WING,
+    ANOMALY_FRONTIERS_CLEARED,
+    ANOMALY_HEAVY_RF_SHIELD,
+    ANOMALY_NONE,
+    ANOMALY_STALL_NEED_ASSIST,
+    MODE_CLOSURE_RDV,
     MODE_EXPLORE,
     MODE_RENDEZVOUS,
     CommChannel,
     CommStepResult,
-    encode_packet,
     dequantize_xy,
+    encode_packet,
+    encode_semantic_packet,
     quantize_eta,
+    quantize_eta_or_stall,
     quantize_gain_lvl,
+    quantize_known_free,
     quantize_xy,
 )
-from env.graph_generator import FSGraphGenerator  # noqa: E402
+from env.graph_generator import (  # noqa: E402
+    FSGraphGenerator,
+    _segment_heavy_only_info,
+)
 from env.topo_community import TopoCommunityManager, _extract_frontiers  # noqa: E402
+from maps.procthor_adapter import (  # noqa: E402
+    HAZARD_DEBRIS_SLOW,
+    HAZARD_HEAVY_ONLY,
+    HAZARD_SAFE,
+    ROOM_ID_TO_NAME,
+    ProcTHORBuilding,
+    canonicalize_room_type,
+)
 from planner.mock_slow_planner import MockSlowPlanner, SlowPlan, _astar_community_path  # noqa: E402
 
 
@@ -66,7 +95,7 @@ def _fast_sensor_scan(
     sensor_range: float,
     ground_truth: np.ndarray,
     *beliefs: np.ndarray,
-) -> None:
+) -> Tuple[np.ndarray, np.ndarray]:
     """Vectorized 720-ray LiDAR scan matching native sensor.py physics (~80x faster)."""
     h, w = ground_truth.shape[:2]
     x0 = float(round(float(robot_position[0])))
@@ -93,6 +122,44 @@ def _fast_sensor_scan(
     vals_v = vals[valid].astype(np.uint8)
     for b in beliefs:
         b[ys_v, xs_v] = vals_v
+    return ys_v, xs_v
+
+
+def _segment_has_debris(
+    start: Sequence[float],
+    end: Sequence[float],
+    hazard_grid: np.ndarray,
+) -> bool:
+    """Return True if any pixel along Bresenham segment carries HAZARD_DEBRIS_SLOW."""
+    h, w = hazard_grid.shape[:2]
+    x0 = int(round(float(start[0])))
+    y0 = int(round(float(start[1])))
+    x1 = int(round(float(end[0])))
+    y1 = int(round(float(end[1])))
+    if not (0 <= x0 < w and 0 <= y0 < h and 0 <= x1 < w and 0 <= y1 < h):
+        return False
+
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    x, y = x0, y0
+    error = dx - dy
+    x_inc = 1 if x1 > x0 else -1
+    y_inc = 1 if y1 > y0 else -1
+    dx *= 2
+    dy *= 2
+
+    while 0 <= x < w and 0 <= y < h:
+        if int(hazard_grid[y, x]) == HAZARD_DEBRIS_SLOW:
+            return True
+        if x == x1 and y == y1:
+            break
+        if error > 0:
+            x += x_inc
+            error -= dy
+        else:
+            y += y_inc
+            error += dx
+    return False
 
 
 def _find_frontiers_downsampled(robot_belief: np.ndarray, resolution: int = 4) -> np.ndarray:
@@ -152,9 +219,14 @@ class FastSlowEnv:
         enable_reconnect_refl: bool = True,
         enable_lipschitz_portal: bool = True,
         enable_ddcl: Optional[bool] = None,
-        done_explored_thresh: float = 0.98,
+        done_explored_thresh: float = 0.95,
         topo_update_interval: int = 4,
         record_history: bool = False,
+        building: Optional[ProcTHORBuilding] = None,
+        team_roles: Optional[Sequence[str]] = None,
+        mission_directive: Optional[Union[str, ScenarioDirective]] = None,
+        enable_surprise_comm: Optional[bool] = None,
+        packet_bits: int = 32,
     ) -> None:
         self.n_agent = int(n_agent)
         self.fs_config = fs_config if fs_config is not None else FSConfig()
@@ -173,6 +245,19 @@ class FastSlowEnv:
         self.topo_update_interval = max(1, int(topo_update_interval))
         self.record_history = bool(record_history)
 
+        self.packet_bits = int(packet_bits)
+        if self.packet_bits not in (24, 32):
+            raise ValueError(f"packet_bits must be 24 or 32, got {packet_bits}")
+
+        if enable_surprise_comm is not None:
+            self.enable_surprise_comm = bool(enable_surprise_comm)
+        elif comm_config is not None:
+            self.enable_surprise_comm = bool(getattr(comm_config, "enable_surprise_gate", False))
+        elif fs_config is not None and bool(getattr(fs_config.comm, "enable_surprise_gate", False)):
+            self.enable_surprise_comm = True
+        else:
+            self.enable_surprise_comm = bool(building is not None)
+
         self._base_comm_config = (
             comm_config
             if comm_config is not None
@@ -180,24 +265,31 @@ class FastSlowEnv:
                 regime=regime,
                 enable_narrowband=self.enable_tom_packet,
                 enable_ddcl=self.enable_ddcl,
+                packet_bits=self.packet_bits,
+                enable_surprise_gate=self.enable_surprise_comm,
             )
         )
 
-        # Resolve map source
+        # Resolve map source (ProcTHORBuilding takes precedence if provided)
+        self.building: Optional[ProcTHORBuilding] = building
         self.map_dir = map_dir
         self.map_path = map_path
         self.map_index = int(map_index)
         self.map_name = "custom"
-        self.ground_truth, self.start_position = self._init_ground_truth(
+        self._apply_map_source(
             map_dir=map_dir,
             map_path=map_path,
             map_index=map_index,
             ground_truth_array=ground_truth_array,
             start_position=start_position,
+            building=building,
         )
-        self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
-        self.map_area = float(self.map_h * self.map_w)
-        self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+
+        # Heterogeneous team roles & mission directive
+        self._custom_team_roles: bool = team_roles is not None
+        self._explicit_mission_directive = mission_directive
+        self._init_team_roles(team_roles)
+        self._init_mission_directive(mission_directive)
 
         # Pluggable slow planner, reflection manager, reward shaper
         self.slow_planner = (
@@ -224,6 +316,101 @@ class FastSlowEnv:
         )
 
         self._init_episode_state()
+
+    def _init_team_roles(self, team_roles: Optional[Sequence[str]]) -> None:
+        if team_roles is not None:
+            if len(team_roles) != self.n_agent:
+                raise ValueError(f"Expected {self.n_agent} team_roles, got {len(team_roles)}")
+            resolved_specs = [get_role_spec(r) for r in team_roles]
+        elif self.building is not None:
+            resolved_specs = [get_role_spec(r) for r in get_default_team_roles(self.n_agent)]
+        else:
+            resolved_specs = [get_role_spec("HEAVY") for _ in range(self.n_agent)]
+
+        self.role_specs: List[RobotRoleSpec] = resolved_specs
+        self.team_roles: List[str] = [rs.name for rs in resolved_specs]
+        self._robot_rf_bonus_px: List[float] = [float(rs.rf_bonus_px or 0.0) for rs in resolved_specs]
+
+    def _init_mission_directive(
+        self, mission_directive: Optional[Union[str, ScenarioDirective]]
+    ) -> None:
+        if isinstance(mission_directive, ScenarioDirective):
+            d_obj: Optional[ScenarioDirective] = mission_directive
+        elif isinstance(mission_directive, str) and mission_directive.strip():
+            key = mission_directive.strip().upper()
+            if key in SCENARIO_DIRECTIVES:
+                d_obj = SCENARIO_DIRECTIVES[key]
+            else:
+                d_obj = ScenarioDirective(
+                    directive_id="CUSTOM",
+                    title="Custom",
+                    instruction=mission_directive.strip(),
+                )
+        elif self.building is not None:
+            keys = ("A", "B", "C")
+            d_obj = SCENARIO_DIRECTIVES[keys[int(self.seed) % len(keys)]]
+        else:
+            d_obj = None
+
+        self.mission_directive: Optional[ScenarioDirective] = d_obj
+        self.mission_directive_text: str = (
+            d_obj.instruction
+            if d_obj is not None
+            else "Explore reachable areas, respect role clearance, and merge full maps across the team."
+        )
+        self.priority_room_types: Tuple[str, ...] = (
+            tuple(canonicalize_room_type(r) for r in d_obj.priority_room_types)
+            if d_obj is not None and d_obj.priority_room_types
+            else ()
+        )
+
+    def _apply_map_source(
+        self,
+        map_dir: Optional[str],
+        map_path: Optional[str],
+        map_index: int,
+        ground_truth_array: Optional[np.ndarray],
+        start_position: Optional[Sequence[int]],
+        building: Optional[ProcTHORBuilding],
+    ) -> None:
+        if building is not None:
+            self.building = building
+            self.map_name = f"{building.split}_{building.house_id}"
+            sp = start_position if start_position is not None else building.start_position
+            self.ground_truth, self.start_position = self._init_ground_truth(
+                map_dir=None,
+                map_path=None,
+                map_index=map_index,
+                ground_truth_array=building.occupancy,
+                start_position=sp,
+            )
+            self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
+            self.map_area = float(self.map_h * self.map_w)
+            self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+            self._gt_room_type_grid = np.asarray(building.room_type_grid, dtype=np.uint8).copy()
+            self._gt_rf_shield_grid = np.asarray(building.rf_shield_grid, dtype=np.float32).copy()
+            self._gt_hazard_grid = np.asarray(building.hazard_grid, dtype=np.uint8).copy()
+            self._rf_attenuation_grid: Optional[np.ndarray] = np.where(
+                self.ground_truth == 1,
+                np.maximum(self._gt_rf_shield_grid, 1.0),
+                self._gt_rf_shield_grid,
+            ).astype(np.float32)
+            return
+
+        self.ground_truth, self.start_position = self._init_ground_truth(
+            map_dir=map_dir,
+            map_path=map_path,
+            map_index=map_index,
+            ground_truth_array=ground_truth_array,
+            start_position=start_position,
+        )
+        self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
+        self.map_area = float(self.map_h * self.map_w)
+        self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+        self._gt_room_type_grid = np.zeros((self.map_h, self.map_w), dtype=np.uint8)
+        self._gt_rf_shield_grid = np.zeros((self.map_h, self.map_w), dtype=np.float32)
+        self._gt_hazard_grid = np.zeros((self.map_h, self.map_w), dtype=np.uint8)
+        self._rf_attenuation_grid = None
 
     def _init_ground_truth(
         self,
@@ -271,12 +458,86 @@ class FastSlowEnv:
         self.map_name = chosen
         return _load_ir2_map(os.path.join(map_dir, chosen))
 
+    @property
+    def known_room_grid(self) -> List[np.ndarray]:
+        """Per-robot discovered room-type overlays (revealed strictly on LiDAR scan)."""
+        return self.known_room_grids
+
+    @property
+    def known_shield_grid(self) -> List[np.ndarray]:
+        """Per-robot discovered RF-shield overlays (revealed strictly on LiDAR scan)."""
+        return self.known_shield_grids
+
+    @property
+    def known_hazard_grid(self) -> List[np.ndarray]:
+        """Per-robot discovered hazard overlays (revealed strictly on LiDAR scan)."""
+        return self.known_hazard_grids
+
+    def _reveal_local_layers(self, robot_id: int, ys_v: np.ndarray, xs_v: np.ndarray) -> None:
+        """Reveal ProcTHOR semantic overlays ONLY at pixels scanned by own LiDAR."""
+        if len(ys_v) == 0:
+            return
+        self.known_room_grids[robot_id][ys_v, xs_v] = self._gt_room_type_grid[ys_v, xs_v]
+        self.known_shield_grids[robot_id][ys_v, xs_v] = self._gt_rf_shield_grid[ys_v, xs_v]
+        self.known_hazard_grids[robot_id][ys_v, xs_v] = self._gt_hazard_grid[ys_v, xs_v]
+
+    def _scan_and_reveal_local_layers(
+        self,
+        robot_id: int,
+        pos: Sequence[float],
+    ) -> Tuple[int, int]:
+        """Run decentralized LiDAR scan and reveal local overlays only on scanned pixels."""
+        prev_self_free = int(np.count_nonzero(self.self_only_beliefs[robot_id] == 255))
+        prev_known_heavy = int(np.count_nonzero(self.known_hazard_grids[robot_id] == HAZARD_HEAVY_ONLY))
+        ys_v, xs_v = _fast_sensor_scan(
+            pos,
+            self.fs_config.sensor_range,
+            self.ground_truth,
+            self.self_only_beliefs[robot_id],
+            self.robot_beliefs[robot_id],
+        )
+        self._reveal_local_layers(robot_id, ys_v, xs_v)
+
+        if self.role_specs[robot_id].clearance == "light":
+            cur_known_heavy = int(np.count_nonzero(self.known_hazard_grids[robot_id] == HAZARD_HEAVY_ONLY))
+            if cur_known_heavy > prev_known_heavy:
+                self._pending_blockage_discovered[robot_id] = True
+                self._recent_blockage_step[robot_id] = int(self.step_count)
+
+        new_self_free = int(np.count_nonzero(self.self_only_beliefs[robot_id] == 255))
+        new_self_delta = max(0, new_self_free - prev_self_free)
+
+        prev_team_free = int(np.count_nonzero(self._team_union_belief == 255))
+        self._team_union_belief[self.self_only_beliefs[robot_id] == 1] = 1
+        self._team_union_belief[self.self_only_beliefs[robot_id] == 255] = 255
+        new_team_free = int(np.count_nonzero(self._team_union_belief == 255))
+        new_team_delta = max(0, new_team_free - prev_team_free)
+        return new_self_delta, new_team_delta
+
+    def _ensure_safe_start_pos(self, pos: np.ndarray, role_spec: RobotRoleSpec) -> np.ndarray:
+        """Ensure initial pose for light-clearance robots never sits inside HAZARD_HEAVY_ONLY."""
+        x0 = int(np.clip(int(pos[0]), 0, self.map_w - 1))
+        y0 = int(np.clip(int(pos[1]), 0, self.map_h - 1))
+        if role_spec.clearance != "light" or int(self._gt_hazard_grid[y0, x0]) != HAZARD_HEAVY_ONLY:
+            return pos.astype(np.int64)
+        sx = int(np.clip(int(self.start_position[0]), 0, self.map_w - 1))
+        sy = int(np.clip(int(self.start_position[1]), 0, self.map_h - 1))
+        if int(self.ground_truth[sy, sx]) == 255 and int(self._gt_hazard_grid[sy, sx]) != HAZARD_HEAVY_ONLY:
+            return np.array([sx, sy], dtype=np.int64)
+        safe_ys, safe_xs = np.nonzero((self.ground_truth == 255) & (self._gt_hazard_grid != HAZARD_HEAVY_ONLY))
+        if len(safe_xs) == 0:
+            return pos.astype(np.int64)
+        d2 = (safe_xs - x0) ** 2 + (safe_ys - y0) ** 2
+        best = int(np.argmin(d2))
+        return np.array([int(safe_xs[best]), int(safe_ys[best])], dtype=np.int64)
+
     def _init_episode_state(self) -> None:
         self.step_count: int = 0
         self.done: bool = False
         self.steps_to_95_coverage: Optional[int] = None
+        self.steps_to_full_merge: Optional[int] = None
 
-        # Per-robot decentralized beliefs (never shared directly except via CommChannel)
+        # Per-robot decentralized beliefs & strictly scanned semantic layers
         self.robot_beliefs: List[np.ndarray] = [
             np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
         ]
@@ -288,6 +549,15 @@ class FastSlowEnv:
         ]
         self.prev_belief_before_merge: List[np.ndarray] = [
             np.full((self.map_h, self.map_w), 127, dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.known_room_grids: List[np.ndarray] = [
+            np.zeros((self.map_h, self.map_w), dtype=np.uint8) for _ in range(self.n_agent)
+        ]
+        self.known_shield_grids: List[np.ndarray] = [
+            np.zeros((self.map_h, self.map_w), dtype=np.float32) for _ in range(self.n_agent)
+        ]
+        self.known_hazard_grids: List[np.ndarray] = [
+            np.zeros((self.map_h, self.map_w), dtype=np.uint8) for _ in range(self.n_agent)
         ]
         self.unsynced_cells: List[int] = [0 for _ in range(self.n_agent)]
 
@@ -302,6 +572,7 @@ class FastSlowEnv:
                 sensor_range=self.fs_config.sensor_range,
                 file_path=self.map_name,
                 node_padding_size=self.fs_config.node_padding_size,
+                node_input_dim=self.fs_config.node_input_dim,
             )
             for i in range(self.n_agent)
         ]
@@ -319,7 +590,7 @@ class FastSlowEnv:
             for i in range(self.n_agent)
         ]
 
-        # Initialize robot positions around start_position (exact native pattern)
+        # Initialize robot positions around start_position
         init_belief = np.full((self.map_h, self.map_w), 127, dtype=np.uint8)
         _fast_sensor_scan(
             self.start_position,
@@ -334,27 +605,31 @@ class FastSlowEnv:
             k_size=self.fs_config.k_size,
             sensor_range=self.fs_config.sensor_range,
             node_padding_size=self.fs_config.node_padding_size,
+            node_input_dim=self.fs_config.node_input_dim,
         )
         init_coords, _, _, _ = tmp_gen.initialize_graph(self.start_position, init_belief, init_frontiers)
+
+        self.last_highbw_sync_matrix: np.ndarray = np.full(
+            (self.n_agent, self.n_agent), -1, dtype=np.int32
+        )
+        for i in range(self.n_agent):
+            self.last_highbw_sync_matrix[i, i] = 0
+        self.pair_unsynced: np.ndarray = np.ones((self.n_agent, self.n_agent), dtype=bool)
+        np.fill_diagonal(self.pair_unsynced, False)
+        self._pending_blockage_discovered: List[bool] = [False for _ in range(self.n_agent)]
+        self._pending_rf_blackout_entry: List[bool] = [False for _ in range(self.n_agent)]
+        self._recent_blockage_step: List[int] = [-999 for _ in range(self.n_agent)]
+        self._recent_stall_step: List[int] = [-999 for _ in range(self.n_agent)]
 
         self.robot_positions: List[np.ndarray] = []
         for i in range(self.n_agent):
             idx = min(i, len(init_coords) - 1)
-            pos = init_coords[idx].astype(np.int64)
+            pos = self._ensure_safe_start_pos(init_coords[idx].astype(np.int64), self.role_specs[i])
             self.robot_positions.append(pos)
 
-            # Sense at robot i's own starting pose
-            _fast_sensor_scan(
-                pos,
-                self.fs_config.sensor_range,
-                self.ground_truth,
-                self.robot_beliefs[i],
-                self.self_only_beliefs[i],
-            )
-            b_i = self.robot_beliefs[i]
-            self.prev_belief_before_merge[i] = b_i.copy()
-            self._team_union_belief[b_i == 1] = 1
-            self._team_union_belief[b_i == 255] = 255
+            # Sense at robot i's own starting pose & reveal scanned local semantic layers
+            self._scan_and_reveal_local_layers(i, pos)
+            self.prev_belief_before_merge[i] = self.robot_beliefs[i].copy()
 
             fr_i = _find_frontiers_downsampled(self.robot_beliefs[i])
             self.graph_generators[i].initialize_graph(pos, self.robot_beliefs[i], fr_i)
@@ -374,6 +649,23 @@ class FastSlowEnv:
         self.last_event_b_force_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.last_rdv_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.rdv_entered_step: List[int] = [-1 for _ in range(self.n_agent)]
+
+        self.i_rdv: List[float] = [0.0 for _ in range(self.n_agent)]
+        self.fast_behaviors: List[str] = ["BALANCED_SWEEP" for _ in range(self.n_agent)]
+        self.guidance_confidences: List[float] = [1.0 for _ in range(self.n_agent)]
+        self.unseen_branch_forecasts: List[str] = ["" for _ in range(self.n_agent)]
+        self.divergence_diagnoses: List[str] = ["" for _ in range(self.n_agent)]
+        self.zone_priority_cids: List[List[int]] = [[] for _ in range(self.n_agent)]
+
+        self._move_budgets: List[float] = [
+            max(0.0, 1.0 - float(rs.speed_mult)) if float(rs.speed_mult) < 1.0 else 0.0
+            for rs in self.role_specs
+        ]
+        self._closure_last_sync_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self._closure_hub_rotation_idx: List[int] = [0 for _ in range(self.n_agent)]
+        self._prev_any_comm_link: List[bool] = [False for _ in range(self.n_agent)]
+        self.scout_heavy_only_violations: int = 0
+        self.mission_compliance_rate: float = 1.0
 
         self.teammate_intent_beliefs: List[Dict[int, Dict[str, Any]]] = [{} for _ in range(self.n_agent)]
         self.teammate_known_positions: List[List[Optional[np.ndarray]]] = [
@@ -424,6 +716,9 @@ class FastSlowEnv:
         map_index: Optional[int] = None,
         n_agent: Optional[int] = None,
         seed: Optional[int] = None,
+        building: Optional[ProcTHORBuilding] = None,
+        team_roles: Optional[Sequence[str]] = None,
+        mission_directive: Optional[Union[str, ScenarioDirective]] = None,
     ) -> None:
         """Reset environment for a new episode."""
         if seed is not None:
@@ -431,18 +726,40 @@ class FastSlowEnv:
             self.rng = np.random.default_rng(self.seed)
         if n_agent is not None:
             self.n_agent = int(n_agent)
-        if map_index is not None:
+        if building is not None:
+            self.building = building
+            self._apply_map_source(
+                map_dir=None,
+                map_path=None,
+                map_index=self.map_index,
+                ground_truth_array=None,
+                start_position=None,
+                building=building,
+            )
+        elif map_index is not None:
             self.map_index = int(map_index)
-            self.ground_truth, self.start_position = self._init_ground_truth(
+            self.building = None
+            self._apply_map_source(
                 map_dir=self.map_dir,
                 map_path=self.map_path,
                 map_index=self.map_index,
                 ground_truth_array=None,
                 start_position=None,
+                building=None,
             )
-            self.map_h, self.map_w = int(self.ground_truth.shape[0]), int(self.ground_truth.shape[1])
-            self.map_area = float(self.map_h * self.map_w)
-            self.total_gt_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+
+        if team_roles is not None:
+            self._custom_team_roles = True
+            self._init_team_roles(team_roles)
+        elif n_agent is not None or building is not None:
+            preserved = self.team_roles if (self._custom_team_roles and len(self.team_roles) == self.n_agent) else None
+            self._init_team_roles(preserved)
+
+        if mission_directive is not None:
+            self._explicit_mission_directive = mission_directive
+            self._init_mission_directive(mission_directive)
+        elif self._explicit_mission_directive is None and (seed is not None or building is not None):
+            self._init_mission_directive(None)
 
         self.comm_channel.map_shape = (self.map_h, self.map_w)
         self.comm_channel.reset(n_agents=self.n_agent, seed=self.seed)
@@ -466,7 +783,7 @@ class FastSlowEnv:
         return float(max(0, sum_self - union_cnt)) / float(union_cnt)
 
     # ------------------------------------------------------------------
-    # Slow-Loop Adoption & Deterministic switch_to_rdv_after_first_comm
+    # Slow-Loop Adoption, CLOSURE_RDV Continuity, & Role Safety
     # ------------------------------------------------------------------
 
     def _is_ideal_comm(self) -> bool:
@@ -488,13 +805,170 @@ class FastSlowEnv:
             for d in self.teammate_intent_beliefs[robot_id].values()
         )
 
+    def _get_unsynced_peers(self, robot_id: int) -> List[int]:
+        """Return peer robot IDs with which robot_id has not yet merged latest state."""
+        return [
+            k
+            for k in range(self.n_agent)
+            if k != robot_id
+            and (
+                self.pair_unsynced[robot_id][k]
+                or int(self.last_highbw_sync_matrix[robot_id, k]) < 0
+            )
+        ]
+
+    def _retask_closure_hub(
+        self,
+        robot_id: int,
+        unsynced_peers: Sequence[int],
+        rotate: bool = False,
+    ) -> bool:
+        """Update CLOSURE_RDV hub and macro_path toward remaining un-synced peer(s)."""
+        plan = self.current_plans[robot_id]
+        if plan is None or not unsynced_peers:
+            return False
+        cg = self.topo_managers[robot_id].community_graph
+        nodes = getattr(cg, "nodes", None)
+        if not nodes:
+            return False
+
+        pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
+        curr_cid = min(
+            nodes.keys(),
+            key=lambda c: math.hypot(float(nodes[c].centroid[0]) - pos_xy[0], float(nodes[c].centroid[1]) - pos_xy[1]),
+        )
+        comm_dict = {
+            cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+            for cid, cn in nodes.items()
+        }
+
+        tm_beliefs = self.teammate_intent_beliefs[robot_id]
+        peer_cids: List[int] = []
+        for peer in unsynced_peers:
+            cid_p: Optional[int] = None
+            known_pos = self.teammate_known_positions[robot_id][int(peer)]
+            if known_pos is not None:
+                cid_p = min(
+                    nodes.keys(),
+                    key=lambda c: math.hypot(
+                        float(nodes[c].centroid[0]) - float(known_pos[0]),
+                        float(nodes[c].centroid[1]) - float(known_pos[1]),
+                    ),
+                )
+            elif int(peer) in tm_beliefs:
+                tb = tm_beliefs[int(peer)]
+                mc = tb.get("matched_cid")
+                if mc is not None and int(mc) in nodes:
+                    cid_p = int(mc)
+                elif tb.get("target_coord") is not None:
+                    tc = tb["target_coord"]
+                    cid_p = min(
+                        nodes.keys(),
+                        key=lambda c: math.hypot(
+                            float(nodes[c].centroid[0]) - float(tc[0]),
+                            float(nodes[c].centroid[1]) - float(tc[1]),
+                        ),
+                    )
+            if cid_p is not None and cid_p in nodes:
+                peer_cids.append(int(cid_p))
+
+        # Build candidate hub list (peer midpoints, peer cids, central/other nodes)
+        cand_hubs: List[int] = []
+        for pc in peer_cids:
+            path_to_p = _astar_community_path(curr_cid, pc, comm_dict, cg.adj)
+            mid_c = int(path_to_p[len(path_to_p) // 2]) if len(path_to_p) >= 2 else int(pc)
+            if mid_c not in cand_hubs:
+                cand_hubs.append(mid_c)
+            if pc not in cand_hubs:
+                cand_hubs.append(pc)
+        if not cand_hubs:
+            # No teammate packet/position known yet: sort hubs by degree/centrality
+            by_deg = sorted(
+                nodes.keys(),
+                key=lambda c: (
+                    len(cg.adj.get(c, [])),
+                    -math.hypot(float(nodes[c].centroid[0]) - pos_xy[0], float(nodes[c].centroid[1]) - pos_xy[1]),
+                ),
+                reverse=True,
+            )
+            cand_hubs = [int(c) for c in by_deg]
+
+        prev_hub = plan.rendezvous_hub
+        other_hubs = [c for c in cand_hubs if c != prev_hub]
+        if rotate:
+            pool = other_hubs if other_hubs else [int(c) for c in nodes.keys() if c != prev_hub]
+            if pool:
+                idx = int(self._closure_hub_rotation_idx[robot_id]) % len(pool)
+                new_hub = int(pool[idx])
+            else:
+                new_hub = int(cand_hubs[0])
+        else:
+            new_hub = int(other_hubs[0]) if other_hubs else int(cand_hubs[0])
+
+        cid_seq = _astar_community_path(curr_cid, new_hub, comm_dict, cg.adj)
+        macro_path = [comm_dict[c]["centroid"] for c in cid_seq if c in comm_dict]
+        if not macro_path:
+            cxy = nodes[new_hub].centroid
+            macro_path = [(float(cxy[0]), float(cxy[1]))]
+
+        plan.rendezvous_hub = int(new_hub)
+        plan.target_sequence = [int(new_hub)]
+        plan.macro_path = macro_path
+        self.anchor_b_from_first[robot_id] = True
+        return bool(new_hub != prev_hub or rotate)
+
+    def _notify_missed_rdv_event_b(
+        self,
+        robot_id: int,
+        peer_id: Optional[int],
+        expected_steps: int,
+        actual_steps: int,
+    ) -> None:
+        """Record a timed-out rendezvous / missed peer closure event cleanly into ReflectionManager."""
+        if (
+            self.reflection_manager is None
+            or not self.enable_reconnect_refl
+            or not self._is_direct_reflection_manager()
+            or not hasattr(self.reflection_manager, "evaluate_event_b")
+        ):
+            return
+        tid = int(peer_id) if peer_id is not None else ((robot_id + 1) % max(1, self.n_agent))
+        if tid == robot_id and self.n_agent > 1:
+            tid = (robot_id + 1) % self.n_agent
+        tm = self.topo_managers[robot_id]
+        try:
+            self.reflection_manager.evaluate_event_b(
+                robot_id=robot_id,
+                teammate_id=tid,
+                prev_belief=self.robot_beliefs[robot_id],
+                merged_belief=self.robot_beliefs[robot_id],
+                post_merge_communities=tm.communities,
+                disconnected_steps=max(1, int(actual_steps)),
+                topo_manager=tm,
+                step=self.step_count,
+                missed_rdv_peer=tid,
+                expected_rdv_steps=int(expected_steps),
+                actual_rdv_steps=int(actual_steps),
+            )
+        except TypeError:
+            self.reflection_manager.evaluate_event_b(
+                robot_id=robot_id,
+                teammate_id=tid,
+                prev_belief=self.robot_beliefs[robot_id],
+                merged_belief=self.robot_beliefs[robot_id],
+                post_merge_communities=tm.communities,
+                disconnected_steps=max(1, int(actual_steps)),
+                topo_manager=tm,
+                step=self.step_count,
+            )
+
     def _pick_explore_fallback(
         self,
         robot_id: int,
         cg: Any,
         pos_xy: Tuple[float, float],
     ) -> Tuple[List[int], List[Tuple[float, float]]]:
-        """Select a valid frontier-bearing EXPLORE target sequence & macro path."""
+        """Select a valid frontier-bearing, clearance-safe EXPLORE target sequence & macro path."""
         if not getattr(cg, "nodes", None):
             return [], [pos_xy]
         curr_cid = min(
@@ -516,11 +990,18 @@ class FastSlowEnv:
             and tb.get("matched_cid") is not None
             and (self.step_count - int(tb.get("last_comm_step", -999))) <= 20
         }
+        is_light = self.role_specs[robot_id].clearance == "light"
         fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
+        if is_light:
+            safe_fr = [cid for cid in fr_cids if not bool(getattr(cg.nodes[cid], "has_heavy_only", False))]
+            if safe_fr:
+                fr_cids = safe_fr
+        prio_cids = set(self.zone_priority_cids[robot_id])
         if fr_cids:
             best_cid = max(
                 fr_cids,
                 key=lambda c: (0.15 if c in lower_id_cids else (0.35 if c in teammate_cids else 1.0))
+                * (1.35 if c in prio_cids else 1.0)
                 * (float(cg.nodes[c].frontier_count) + 1.0)
                 / (math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]) + 80.0),
             )
@@ -538,60 +1019,115 @@ class FastSlowEnv:
         return [int(best_cid)], macro_path
 
     def adopt_plan(self, robot_id: int, plan: SlowPlan, step: Optional[int] = None) -> None:
-        """Adopt a SlowPlan for robot_id, honoring ablation flags, RDV gates, and switch_to_rdv."""
+        """Adopt a SlowPlan cleanly without overriding planner mode except hard capabilities."""
         cur_step = self.step_count if step is None else int(step)
         prev_plan = self.current_plans[robot_id]
-        prev_mode = prev_plan.mode if prev_plan is not None else "EXPLORE"
+        prev_mode = str(prev_plan.mode).upper() if prev_plan is not None else "EXPLORE"
         is_ideal = self._is_ideal_comm()
 
-        adopted = SlowPlan(
-            mode=plan.mode if self.enable_slow_rdv else "EXPLORE",
-            target_sequence=list(plan.target_sequence),
-            rendezvous_hub=plan.rendezvous_hub if self.enable_slow_rdv else None,
-            predicted_teammate_cleared=list(plan.predicted_teammate_cleared),
-            switch_to_rdv_after_first_comm=(
-                bool(plan.switch_to_rdv_after_first_comm)
-                if (self.enable_slow_rdv and not is_ideal)
-                else False
-            ),
-            reason_summary=plan.reason_summary,
-            macro_path=list(plan.macro_path),
-            created_step=cur_step,
-        )
+        raw_mode = str(getattr(plan, "mode", "EXPLORE") or "EXPLORE").upper()
+        if raw_mode not in ("EXPLORE", "RENDEZVOUS", "CLOSURE_RDV"):
+            raw_mode = "EXPLORE"
+        if not self.enable_slow_rdv or is_ideal:
+            mode = "EXPLORE"
+            rdv_hub = None
+            switch_rdv = False
+        else:
+            mode = raw_mode
+            rdv_hub = getattr(plan, "rendezvous_hub", None)
+            switch_rdv = bool(getattr(plan, "switch_to_rdv_after_first_comm", False)) and mode == "EXPLORE"
 
-        # Gate direct RENDEZVOUS plans: block in ideal comm, cooldown, or zero surplus
-        if adopted.mode == "RENDEZVOUS":
-            rdv_allowed = (
-                self.enable_slow_rdv
-                and (not is_ideal)
-                and (prev_mode == "RENDEZVOUS" or (self._rdv_cooldown_ok(robot_id) and self._has_rdv_surplus(robot_id)))
-            )
-            if not rdv_allowed:
-                adopted.mode = "EXPLORE"
-                adopted.rendezvous_hub = None
-                adopted.switch_to_rdv_after_first_comm = False
+        fast_behavior = str(getattr(plan, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP").upper()
+        if fast_behavior not in ("BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"):
+            fast_behavior = "BALANCED_SWEEP"
+        guidance_conf = float(np.clip(float(getattr(plan, "guidance_confidence", 1.0)), 0.0, 1.0))
+        forecast = str(getattr(plan, "unseen_branch_forecast", "") or "")
+        diag = str(getattr(plan, "divergence_diagnosis", "") or "")
+        zone_cids = [int(c) for c in (getattr(plan, "zone_priority_cids", []) or [])]
+        issued_step = int(getattr(plan, "guidance_issued_step", cur_step))
+        if issued_step < 0:
+            issued_step = cur_step
 
-        # Ensure macro_path exists & points to frontier if EXPLORE fallback needed after downgrade
-        if adopted.mode == "EXPLORE" and (not self.enable_slow_rdv or plan.mode == "RENDEZVOUS"):
-            cg = self.topo_managers[robot_id].community_graph
+        sp_kwargs: Dict[str, Any] = {
+            "mode": mode,
+            "target_sequence": list(getattr(plan, "target_sequence", []) or []),
+            "rendezvous_hub": rdv_hub,
+            "predicted_teammate_cleared": list(getattr(plan, "predicted_teammate_cleared", []) or []),
+            "switch_to_rdv_after_first_comm": switch_rdv,
+            "reason_summary": str(getattr(plan, "reason_summary", "") or ""),
+            "macro_path": list(getattr(plan, "macro_path", []) or []),
+            "created_step": cur_step,
+        }
+        sp_fields = getattr(SlowPlan, "__dataclass_fields__", {})
+        extra_v2 = {
+            "fast_behavior": fast_behavior,
+            "guidance_confidence": guidance_conf,
+            "unseen_branch_forecast": forecast,
+            "divergence_diagnosis": diag,
+            "zone_priority_cids": zone_cids,
+            "guidance_issued_step": issued_step,
+        }
+        for k_v2, val_v2 in extra_v2.items():
+            if k_v2 in sp_fields:
+                sp_kwargs[k_v2] = val_v2
+        adopted = SlowPlan(**sp_kwargs)
+        for k_v2, val_v2 in extra_v2.items():
+            if not hasattr(adopted, k_v2):
+                setattr(adopted, k_v2, val_v2)
+
+        cg = self.topo_managers[robot_id].community_graph
+        pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
+        # Hard safety check: prevent light clearance robots from targeting discovered heavy-only nodes
+        if adopted.mode == "EXPLORE" and self.role_specs[robot_id].clearance == "light" and getattr(cg, "nodes", None):
+            if adopted.target_sequence:
+                head_cid = int(adopted.target_sequence[0])
+                cn = cg.nodes.get(head_cid)
+                if cn is not None and bool(getattr(cn, "has_heavy_only", False)):
+                    safe_rem = [
+                        int(c)
+                        for c in adopted.target_sequence[1:]
+                        if int(c) in cg.nodes and not bool(getattr(cg.nodes[int(c)], "has_heavy_only", False))
+                    ]
+                    if safe_rem:
+                        adopted.target_sequence = safe_rem
+                    else:
+                        adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(robot_id, cg, pos_xy)
+
+        # Ensure macro_path exists if downgraded to EXPLORE from an RDV plan
+        if adopted.mode == "EXPLORE" and raw_mode != "EXPLORE":
             has_valid_frontier = any(
                 (cid in cg.nodes and cg.nodes[cid].frontier_count > 0) for cid in adopted.target_sequence
             )
             if not has_valid_frontier and getattr(cg, "nodes", None):
-                pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
                 adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(
                     robot_id, cg, pos_xy
                 )
 
-        if adopted.mode == "RENDEZVOUS":
-            if prev_mode != "RENDEZVOUS" or self.rdv_entered_step[robot_id] < 0:
+        in_rdv = adopted.mode in ("RENDEZVOUS", "CLOSURE_RDV")
+        prev_in_rdv = prev_mode in ("RENDEZVOUS", "CLOSURE_RDV")
+        self.i_rdv[robot_id] = 1.0 if in_rdv else 0.0
+        if in_rdv:
+            if not prev_in_rdv or self.rdv_entered_step[robot_id] < 0:
                 self.rdv_entered_step[robot_id] = cur_step
+            if prev_mode != "CLOSURE_RDV" or self._closure_last_sync_step[robot_id] < 0:
+                self._closure_last_sync_step[robot_id] = self.rdv_entered_step[robot_id]
         else:
-            if prev_mode == "RENDEZVOUS":
+            if prev_in_rdv:
                 self.last_rdv_step[robot_id] = cur_step
             self.rdv_entered_step[robot_id] = -1
+            self._closure_last_sync_step[robot_id] = -1
+
+        self.fast_behaviors[robot_id] = fast_behavior
+        self.guidance_confidences[robot_id] = guidance_conf
+        self.unseen_branch_forecasts[robot_id] = forecast
+        self.divergence_diagnoses[robot_id] = diag
+        self.zone_priority_cids[robot_id] = zone_cids
 
         self.current_plans[robot_id] = adopted
+        if in_rdv and (not adopted.macro_path or adopted.rendezvous_hub is None or adopted.rendezvous_hub not in getattr(cg, "nodes", {})):
+            unsynced_peers = self._get_unsynced_peers(robot_id)
+            if unsynced_peers:
+                self._retask_closure_hub(robot_id, unsynced_peers, rotate=False)
         if hasattr(self.slow_planner, "_robot_state") and isinstance(self.slow_planner._robot_state, dict):
             prev_st = self.slow_planner._robot_state.get(robot_id, {})
             next_step = prev_st.get("next_replan_step", cur_step + 20)
@@ -668,7 +1204,7 @@ class FastSlowEnv:
                     else:
                         dist_m = 500.0
                     gain = float(d.get("unsynced_gain_lvl", 0))
-                    rdv_bonus = 2.0 if str(d.get("mode", "EXPLORE")) == "RENDEZVOUS" else 1.0
+                    rdv_bonus = 2.0 if str(d.get("mode", "EXPLORE")) in ("RENDEZVOUS", "CLOSURE_RDV") else 1.0
                     return rdv_bonus * (gain + 1.0) / (dist_m + 120.0)
 
                 best_tm = max(tm_beliefs.values(), key=_tm_rdv_score)
@@ -703,6 +1239,7 @@ class FastSlowEnv:
         if hub_cid is not None:
             plan.target_sequence = [int(hub_cid)]
         plan.macro_path = macro_path
+        self.i_rdv[robot_id] = 1.0
         self.rdv_entered_step[robot_id] = int(self.step_count)
         self.awaiting_first_comm_switch[robot_id] = False
         self.anchor_b_from_first[robot_id] = True
@@ -717,9 +1254,9 @@ class FastSlowEnv:
         )
 
     def _exit_rdv_to_explore(self, robot_id: int, reason: str) -> bool:
-        """Exit RENDEZVOUS back to EXPLORE upon sync completion or max duration."""
+        """Exit RENDEZVOUS or CLOSURE_RDV back to EXPLORE upon sync completion or max duration."""
         plan = self.current_plans[robot_id]
-        if plan is None or plan.mode != "RENDEZVOUS":
+        if plan is None or str(plan.mode).upper() not in ("RENDEZVOUS", "CLOSURE_RDV"):
             return False
         cg = self.topo_managers[robot_id].community_graph
         pos_xy = (float(self.robot_positions[robot_id][0]), float(self.robot_positions[robot_id][1]))
@@ -733,8 +1270,10 @@ class FastSlowEnv:
         plan.macro_path = macro_path
         plan.reason_summary = f"exit_rdv:{reason}"
 
+        self.i_rdv[robot_id] = 0.0
         self.last_rdv_step[robot_id] = int(self.step_count)
         self.rdv_entered_step[robot_id] = -1
+        self._closure_last_sync_step[robot_id] = -1
         self.awaiting_first_comm_switch[robot_id] = False
         self.anchor_b_from_first[robot_id] = False
         self.last_replan_step[robot_id] = int(self.step_count) - int(self.fs_config.llm.plan_interval_max)
@@ -770,8 +1309,6 @@ class FastSlowEnv:
         plan = self.current_plans[robot_id]
         if plan is None or plan.mode != "EXPLORE":
             self.awaiting_first_comm_switch[robot_id] = False
-            return False
-        if not self._rdv_cooldown_ok(robot_id):
             return False
         if not self._has_rdv_surplus(robot_id):
             return False
@@ -838,6 +1375,22 @@ class FastSlowEnv:
         cur_p = self.current_plans[robot_id]
         curr_mode = str(cur_p.mode) if (cur_p is not None and self.enable_slow_rdv) else "EXPLORE"
         delta_m_min = max(1, int(round(float(self.map_area) * float(self.fs_config.comm.delta_m_min_ratio))))
+        known_free_cells = int(np.count_nonzero(self.robot_beliefs[robot_id] == 255))
+        unsynced_peers = self._get_unsynced_peers(robot_id)
+
+        rssi_summary = "none"
+        if self.last_comm_result is not None:
+            links = (
+                self.last_comm_result.effective_link_states[robot_id]
+                if hasattr(self.last_comm_result, "effective_link_states")
+                else self.last_comm_result.link_states[robot_id]
+            )
+            hbw = sum(1 for k, st in enumerate(links) if k != robot_id and st == "HIGH_BW")
+            nbw = sum(1 for k, st in enumerate(links) if k != robot_id and st in ("NARROWBAND", "RELAY_1HOP"))
+            disc = sum(1 for k, st in enumerate(links) if k != robot_id and st in ("OFFLINE", "DISCONNECTED"))
+            rssi_summary = f"HIGH_BW={hbw},NARROWBAND={nbw},OFFLINE={disc}"
+
+        rs = self.role_specs[robot_id]
         self_state = {
             "robot_id": int(robot_id),
             "curr_cid": curr_cid,
@@ -848,10 +1401,31 @@ class FastSlowEnv:
             "last_sync_step": int(max(0, self.last_highbw_sync_step[robot_id])),
             "is_ideal_comm": bool(self._is_ideal_comm()),
             "step": int(self.step_count),
+            "role": rs.name,
+            "clearance": rs.clearance,
+            "speed_mult": float(rs.speed_mult),
+            "mission_directive": self.mission_directive_text,
+            "mission_directive_id": (
+                self.mission_directive.directive_id if self.mission_directive is not None else "NONE"
+            ),
+            "priority_room_types": list(self.priority_room_types),
+            "known_free_cells": known_free_cells,
+            "known_free_m2": round(float(known_free_cells) * 0.25, 1),
+            "local_frontier_cnt": int(len(self.frontiers[robot_id])),
+            "steps_since_last_high_bw_sync": int(max(0, self.step_count - self.last_highbw_sync_step[robot_id])),
+            "unsynced_peers": unsynced_peers,
+            "stale_peers_count": int(len(unsynced_peers)),
+            "rssi_summary": rssi_summary,
+            "fast_behavior": self.fast_behaviors[robot_id],
         }
         mates_list: List[Dict[str, Any]] = []
         for tid, tb in sorted(self.teammate_intent_beliefs[robot_id].items()):
             last_c = int(tb.get("last_comm_step", self.step_count))
+            tid_i = int(tid)
+            last_hbw_t = int(self.last_highbw_sync_matrix[robot_id, tid_i]) if tid_i < self.n_agent else -1
+            steps_since_hbw_t = (
+                max(0, int(self.step_count) - last_hbw_t) if last_hbw_t >= 0 else int(self.step_count)
+            )
             mates_list.append(
                 {
                     "rid": int(tb.get("robot_id", tid)),
@@ -860,7 +1434,15 @@ class FastSlowEnv:
                     "wx": tb.get("wx"),
                     "wy": tb.get("wy"),
                     "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
-                    "eta_bucket": int(tb.get("eta_bucket", 0)),
+                    "eta_bucket": int(tb.get("eta_or_stall", tb.get("eta_bucket", 0))),
+                    "eta_or_stall": int(tb.get("eta_or_stall", tb.get("eta_bucket", 0))),
+                    "anomaly_flag": int(tb.get("anomaly_flag", 0)),
+                    "known_free_lvl": int(tb.get("known_free_lvl", 0)),
+                    "role": str(tb.get("role", "UNKNOWN")),
+                    "clearance": str(tb.get("clearance", "unknown")),
+                    "relayed_via": tb.get("relayed_via"),
+                    "hop_delay": int(tb.get("hop_delay", 0)),
+                    "steps_since_high_bw": steps_since_hbw_t,
                     "age_steps": max(0, int(self.step_count) - last_c),
                 }
             )
@@ -1002,19 +1584,35 @@ class FastSlowEnv:
             )
             if res is not None:
                 raw = res.plan
-                mode = str(raw.mode) if self.enable_slow_rdv else "EXPLORE"
+                mode = str(raw.mode).upper() if self.enable_slow_rdv else "EXPLORE"
                 rdv_hub = raw.rendezvous_hub if self.enable_slow_rdv else None
                 switch_rdv = bool(raw.switch_to_rdv_after_first_comm) if self.enable_slow_rdv else False
-                sp = SlowPlan(
-                    mode=mode,
-                    target_sequence=list(res.ordered_target_cids or raw.target_sequence),
-                    rendezvous_hub=rdv_hub,
-                    predicted_teammate_cleared=list(raw.predicted_teammate_cleared),
-                    switch_to_rdv_after_first_comm=switch_rdv,
-                    reason_summary=str(raw.reason_summary),
-                    macro_path=list(res.macro_path),
-                    created_step=int(self._direct_submit_step.get(rid, self.step_count)),
-                )
+                sp_fields = getattr(SlowPlan, "__dataclass_fields__", {})
+                sp_kwargs: Dict[str, Any] = {
+                    "mode": mode,
+                    "target_sequence": list(res.ordered_target_cids or raw.target_sequence),
+                    "rendezvous_hub": rdv_hub,
+                    "predicted_teammate_cleared": list(raw.predicted_teammate_cleared),
+                    "switch_to_rdv_after_first_comm": switch_rdv,
+                    "reason_summary": str(raw.reason_summary),
+                    "macro_path": list(res.macro_path),
+                    "created_step": int(self._direct_submit_step.get(rid, self.step_count)),
+                }
+                extra_raw = {
+                    "fast_behavior": str(getattr(raw, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP"),
+                    "guidance_confidence": float(getattr(raw, "guidance_confidence", 1.0)),
+                    "unseen_branch_forecast": str(getattr(raw, "unseen_branch_forecast", "") or ""),
+                    "divergence_diagnosis": str(getattr(raw, "divergence_diagnosis", "") or ""),
+                    "zone_priority_cids": list(getattr(raw, "zone_priority_cids", []) or []),
+                    "guidance_issued_step": int(self._direct_submit_step.get(rid, self.step_count)),
+                }
+                for ek, ev in extra_raw.items():
+                    if ek in sp_fields:
+                        sp_kwargs[ek] = ev
+                sp = SlowPlan(**sp_kwargs)
+                for ek, ev in extra_raw.items():
+                    if not hasattr(sp, ek):
+                        setattr(sp, ek, ev)
                 self.async_llm_latency_sec += float(getattr(res, "async_llm_latency_sec", 0.0))
                 self.adopt_plan(rid, sp, step=self.step_count)
             if (
@@ -1117,17 +1715,42 @@ class FastSlowEnv:
                             communities=nodes,
                             step=self.step_count,
                         )
-            if in_flight or plan_mode == "RENDEZVOUS":
+            blockage_disc = bool(self._pending_blockage_discovered[rid])
+            rf_blackout = bool(self._pending_rf_blackout_entry[rid])
+            self._pending_blockage_discovered[rid] = False
+            self._pending_rf_blackout_entry[rid] = False
+            local_frontiers_cleared = bool(len(self.frontiers[rid]) == 0)
+            has_unsynced_peers = bool(len(self._get_unsynced_peers(rid)) > 0)
+            if in_flight or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
                 return False
-            res = self.reflection_manager.update_step(
-                step=self.step_count,
-                delta_free=delta_free,
-                target_community_id=target_cid,
-                target_frontier_count=target_frontiers,
-                geo_dist_to_target=geo_dist,
-                robot_id=rid,
-            )
-            return bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
+            target_comm_obj = nodes.get(target_cid) if (target_cid is not None and isinstance(nodes, dict)) else None
+            try:
+                res = self.reflection_manager.update_step(
+                    step=self.step_count,
+                    delta_free=delta_free,
+                    target_community_id=target_cid,
+                    target_frontier_count=target_frontiers,
+                    geo_dist_to_target=geo_dist,
+                    target_community=target_comm_obj,
+                    robot_id=rid,
+                    blockage_discovered=blockage_disc,
+                    rf_blackout_entry=rf_blackout,
+                    local_frontiers_cleared=local_frontiers_cleared,
+                    has_unsynced_peers=has_unsynced_peers,
+                )
+            except TypeError:
+                res = self.reflection_manager.update_step(
+                    step=self.step_count,
+                    delta_free=delta_free,
+                    target_community_id=target_cid,
+                    target_frontier_count=target_frontiers,
+                    geo_dist_to_target=geo_dist,
+                    robot_id=rid,
+                )
+            force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
+            if force_re and str(getattr(res, "trigger_reason", "")) in ("STALL", "REPEATED_FAIL"):
+                self._recent_stall_step[rid] = int(self.step_count)
+            return force_re
 
         if hasattr(self.reflection_manager, "check_event_a"):
             try:
@@ -1165,19 +1788,38 @@ class FastSlowEnv:
             tm = self.topo_managers[rid]
             for peer in reconnected_peers:
                 tid = int(peer)
-                last_s = self._rm_last_sync_step.get((rid, tid), 0)
+                last_hbw = int(self.last_highbw_sync_matrix[rid, tid]) if tid < self.n_agent else -1
+                last_s = self._rm_last_sync_step.get((rid, tid), max(0, last_hbw))
                 disc_steps = max(1, int(self.step_count) - last_s)
                 self._rm_last_sync_step[(rid, tid)] = int(self.step_count)
-                ev_b = self.reflection_manager.evaluate_event_b(
-                    robot_id=rid,
-                    teammate_id=tid,
-                    prev_belief=self.prev_belief_before_merge[rid],
-                    merged_belief=self.robot_beliefs[rid],
-                    post_merge_communities=tm.communities,
-                    disconnected_steps=disc_steps,
-                    topo_manager=tm,
-                    step=self.step_count,
-                )
+                tb = self.teammate_intent_beliefs[rid].get(tid, {})
+                tm_role = str(tb.get("role", "UNKNOWN")).upper()
+                speed_bias_out: Optional[float] = None
+                if tm_role in ("SCOUT", "RELAY", "HEAVY"):
+                    speed_bias_out = float(get_role_spec(tm_role).speed_mult)
+                try:
+                    ev_b = self.reflection_manager.evaluate_event_b(
+                        robot_id=rid,
+                        teammate_id=tid,
+                        prev_belief=self.prev_belief_before_merge[rid],
+                        merged_belief=self.robot_beliefs[rid],
+                        post_merge_communities=tm.communities,
+                        disconnected_steps=disc_steps,
+                        topo_manager=tm,
+                        step=self.step_count,
+                        teammate_speed_bias_out=speed_bias_out,
+                    )
+                except TypeError:
+                    ev_b = self.reflection_manager.evaluate_event_b(
+                        robot_id=rid,
+                        teammate_id=tid,
+                        prev_belief=self.prev_belief_before_merge[rid],
+                        merged_belief=self.robot_beliefs[rid],
+                        post_merge_communities=tm.communities,
+                        disconnected_steps=disc_steps,
+                        topo_manager=tm,
+                        step=self.step_count,
+                    )
                 if bool(getattr(ev_b, "force_replan", getattr(ev_b, "triggered", False))):
                     any_force = True
             return any_force
@@ -1197,6 +1839,14 @@ class FastSlowEnv:
 
     def _update_communities_and_slow_plans(self) -> None:
         """Update per-robot TopoCommunityManager & poll/invoke slow planners."""
+        slow_sig = inspect.signature(self.slow_planner.update) if hasattr(self.slow_planner, "update") else None
+        slow_params = set(slow_sig.parameters.keys()) if slow_sig is not None else set()
+        slow_accepts_kwargs = (
+            any(p.kind == inspect.Parameter.VAR_KEYWORD for p in slow_sig.parameters.values())
+            if slow_sig is not None
+            else False
+        )
+
         for i in range(self.n_agent):
             gg = self.graph_generators[i]
             tm = self.topo_managers[i]
@@ -1209,10 +1859,6 @@ class FastSlowEnv:
                 and plan.target_sequence[0] in tm.communities
                 and tm.communities[plan.target_sequence[0]].frontier_count == 0
             ):
-                # For async LLM planners, advance seamlessly along the multi-stop TSP tour
-                # when the next stop still has frontiers, is unclaimed by a lower-ID teammate,
-                # and is not substantially farther than a newly revealed nearby frontier.
-                # Synchronous planners (MockSlowPlanner) always replan immediately at 0 latency.
                 is_async_planner = hasattr(self.slow_planner, "submit_plan_request")
                 remaining_stops = [
                     cid for cid in plan.target_sequence[1:]
@@ -1242,7 +1888,6 @@ class FastSlowEnv:
                     if (not next_claimed) and d_next <= max(200.0, 1.5 * d_min_unclaimed):
                         should_replan = False
 
-                    # Advance plan/macro_path immediately (either continuing tour or bridging async flight)
                     plan.target_sequence = remaining_stops
                     cg_cur = tm.community_graph
                     if getattr(cg_cur, "nodes", None):
@@ -1289,22 +1934,40 @@ class FastSlowEnv:
                     guidepost=gg.guidepost,
                     frontiers=self.frontiers[i],
                     visited_coords=gg.visited_nodes_set,
+                    local_room_grid=self.known_room_grids[i],
+                    local_shield_grid=self.known_shield_grids[i],
+                    local_hazard_grid=self.known_hazard_grids[i],
                 )
 
             cg = tm.community_graph
             pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
 
-            # Enforce max 15-step RENDEZVOUS duration or ideal-comm RDV exit before replan check
-            if plan is not None and plan.mode == "RENDEZVOUS":
+            # Enforce ideal-comm RDV exit or max 15-step normal RENDEZVOUS duration (CLOSURE_RDV continues across peers)
+            if plan is not None and plan.mode in ("RENDEZVOUS", "CLOSURE_RDV"):
                 entered = self.rdv_entered_step[i] if self.rdv_entered_step[i] >= 0 else plan.created_step
-                if self._is_ideal_comm() or (self.step_count - entered) >= 15:
-                    self._exit_rdv_to_explore(
+                if self._is_ideal_comm():
+                    self._exit_rdv_to_explore(i, reason="ideal_comm")
+                    plan = self.current_plans[i]
+                elif plan.mode == "RENDEZVOUS" and (self.step_count - entered) >= 15:
+                    unsynced_peers = self._get_unsynced_peers(i)
+                    self._notify_missed_rdv_event_b(
                         i,
-                        reason="ideal_comm" if self._is_ideal_comm() else "max_rdv_steps",
+                        peer_id=unsynced_peers[0] if unsynced_peers else None,
+                        expected_steps=15,
+                        actual_steps=int(self.step_count - entered),
                     )
+                    self._exit_rdv_to_explore(i, reason="max_rdv_steps")
                     plan = self.current_plans[i]
 
-            # Async LLM slow planner path (R3/R4) vs synchronous MockSlowPlanner (R2)
+            unsynced_peers = self._get_unsynced_peers(i)
+            closure_needed = bool(
+                len(self.frontiers[i]) == 0
+                and len(unsynced_peers) > 0
+                and not self._is_ideal_comm()
+                and self.enable_slow_rdv
+            )
+
+            # Async LLM slow planner path (R3/R4) vs synchronous MockSlowPlanner/HeuristicSlowPlanner
             if hasattr(self.slow_planner, "poll_completed_plan") and hasattr(
                 self.slow_planner, "submit_plan_request"
             ):
@@ -1315,20 +1978,15 @@ class FastSlowEnv:
                     and getattr(self.reflection_manager, "is_periodic_only", False)
                 )
 
-                # Event A check via ReflectionManager (adapter or direct)
                 event_a_trigger = (
                     False
                     if periodic_only
                     else self._check_event_a_trigger(i, cg, pos_xy, in_flight=in_flight_i)
                 )
 
-                # Decentralized asynchronous phase staggering for initial multi-community LLM plan:
-                # avoids wasting 5 lockstep LLM calls on a 1-community step-0 room and eliminates
-                # simultaneous step-6 blind races so each robot observes prior robots' 24-bit packets.
                 init_phase = 5 + 2 * i
                 has_submitted_llm = self.last_replan_step[i] >= 0
 
-                # Deterministic decentralized bootstrap plan before first async LLM plan arrives
                 need_bootstrap = (
                     self.current_plans[i] is None
                     or (
@@ -1378,10 +2036,14 @@ class FastSlowEnv:
                             self.current_plans[i] is None
                             or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 2)
                         )
-                        # Only interrupt an active multi-stop tour on genuine stall (after >=14 steps)
-                        # or complete tour exhaustion — prevents false mid-corridor aborts.
+                        fast_closure_due = bool(
+                            closure_needed
+                            and (self.current_plans[i] is None or self.current_plans[i].mode == "EXPLORE")
+                            and (self.step_count - self.last_replan_step[i]) >= 4
+                        )
                         should_submit = (
                             periodic_due
+                            or fast_closure_due
                             or (plan_exhausted and (self.step_count - self.last_replan_step[i]) >= 8)
                             or (min_gap_ok and (event_a_trigger or target_cleared))
                         )
@@ -1395,28 +2057,45 @@ class FastSlowEnv:
                         force=False,
                     )
             else:
-                try:
-                    new_plan = self.slow_planner.update(
-                        robot_id=i,
-                        community_graph=cg,
-                        own_pos=pos_xy,
-                        step=self.step_count,
-                        teammate_beliefs=self.teammate_intent_beliefs[i],
-                        known_teammate_positions=self.teammate_known_positions[i],
-                    )
-                except TypeError:
-                    new_plan = self.slow_planner.update(
-                        robot_id=i,
-                        community_graph=cg,
-                        own_pos=pos_xy,
-                        step=self.step_count,
-                        teammate_beliefs=self.teammate_intent_beliefs[i],
-                    )
-                if self.current_plans[i] is None or (
-                    new_plan.created_step == self.step_count
-                    and new_plan is not self.current_plans[i]
+                local_gain_lvl = quantize_gain_lvl(
+                    self.unsynced_cells[i],
+                    max(4.0 * self.map_area * DELTA_M_MIN_RATIO, 0.02 * self.map_area),
+                )
+                extra_kwargs = {
+                    "known_teammate_positions": self.teammate_known_positions[i],
+                    "robot_clearance": self.role_specs[i].clearance,
+                    "allow_rendezvous": self.enable_slow_rdv,
+                    "is_ideal_comm": self._is_ideal_comm(),
+                    "local_frontier_cnt": int(len(self.frontiers[i])),
+                    "local_unsynced_area_ratio": float(self.unsynced_cells[i]) / max(1.0, self.map_area),
+                    "local_unsynced_gain_lvl": int(local_gain_lvl),
+                    "steps_since_sync": int(max(0, self.step_count - self.last_highbw_sync_step[i])),
+                    "force_replan": bool(
+                        closure_needed and (self.current_plans[i] is None or self.current_plans[i].mode == "EXPLORE")
+                    ),
+                }
+                call_kwargs: Dict[str, Any] = {
+                    "robot_id": i,
+                    "community_graph": cg,
+                    "own_pos": pos_xy,
+                    "step": self.step_count,
+                    "teammate_beliefs": self.teammate_intent_beliefs[i],
+                }
+                for ek, ev in extra_kwargs.items():
+                    if slow_accepts_kwargs or ek in slow_params:
+                        call_kwargs[ek] = ev
+                if not (
+                    plan is not None
+                    and plan.mode == "CLOSURE_RDV"
+                    and len(self.frontiers[i]) == 0
+                    and len(unsynced_peers) > 0
                 ):
-                    self.adopt_plan(i, new_plan, step=self.step_count)
+                    new_plan = self.slow_planner.update(**call_kwargs)
+                    if self.current_plans[i] is None or (
+                        new_plan.created_step == self.step_count
+                        and new_plan is not self.current_plans[i]
+                    ):
+                        self.adopt_plan(i, new_plan, step=self.step_count)
 
             # Lipschitz Geodesic Portal Check (rho > 1.8)
             plan = self.current_plans[i]
@@ -1451,9 +2130,10 @@ class FastSlowEnv:
         surplus_targets: List[Dict[str, Any]] = []
         plan = self.current_plans[robot_id]
         tm_comm = self.topo_managers[robot_id].communities
+        in_rdv = plan is not None and str(plan.mode).upper() in ("RENDEZVOUS", "CLOSURE_RDV")
 
         rdv_pos: Optional[Tuple[float, float]] = None
-        if plan is not None and plan.mode == "RENDEZVOUS" and plan.rendezvous_hub is not None:
+        if in_rdv and plan.rendezvous_hub is not None:
             if plan.rendezvous_hub in tm_comm:
                 c = tm_comm[plan.rendezvous_hub].centroid
                 rdv_pos = (float(c[0]), float(c[1]))
@@ -1473,21 +2153,34 @@ class FastSlowEnv:
 
             gain_lvl = int(tb.get("unsynced_gain_lvl", 0))
             dm = float(self.unsynced_cells[robot_id]) if self.unsynced_cells[robot_id] >= delta_m_min else 0.0
-            if t_pos is not None and (dm >= delta_m_min or gain_lvl >= 1):
+            peer_needs_closure = bool(plan is not None and plan.mode == "CLOSURE_RDV" and self.pair_unsynced[robot_id][k])
+            if t_pos is not None and (dm >= delta_m_min or gain_lvl >= 1 or peer_needs_closure):
+                dm_eff = max(dm, float(delta_m_min)) if peer_needs_closure else dm
                 surplus_targets.append(
-                    {"robot_id": k, "target_pos": t_pos, "delta_m": dm, "unsynced_gain_lvl": gain_lvl}
+                    {"robot_id": k, "target_pos": t_pos, "delta_m": dm_eff, "unsynced_gain_lvl": max(gain_lvl, 1 if peer_needs_closure else 0)}
                 )
-                if rdv_pos is None:
+                if rdv_pos is None and in_rdv:
                     rdv_pos = t_pos
 
         return surplus_targets, rdv_pos
 
     def _assemble_single_obs(self, robot_id: int) -> Dict[str, Any]:
-        """Build local 8-dim graph features & observation tensors for robot_id."""
+        """Build local 11-dim graph features & observation tensors for robot_id."""
         gg = self.graph_generators[robot_id]
         plan = self.current_plans[robot_id]
-        mode = plan.mode if (plan is not None and self.enable_slow_rdv) else "EXPLORE"
+        mode = str(plan.mode).upper() if (plan is not None and self.enable_slow_rdv) else "EXPLORE"
         macro_path = plan.macro_path if plan is not None else None
+
+        issued_step = (
+            int(getattr(plan, "guidance_issued_step", self.plan_adopted_step[robot_id]))
+            if plan is not None
+            else self.plan_adopted_step[robot_id]
+        )
+        if issued_step < 0:
+            issued_step = self.plan_adopted_step[robot_id]
+        stale_steps = max(0, int(self.step_count) - int(issued_step))
+        raw_conf = float(self.guidance_confidences[robot_id])
+        eff_conf = float(np.clip(raw_conf * math.exp(-0.015 * float(stale_steps)), 0.2, 1.0))
 
         narrowband_anchors = [
             tb["target_coord"]
@@ -1506,14 +2199,49 @@ class FastSlowEnv:
             mode=mode,
             rendezvous_target=rdv_pos,
             anchor_b_from_first=self.anchor_b_from_first[robot_id],
+            guidance_confidence=eff_conf,
+            fast_behavior=self.fast_behaviors[robot_id],
+            local_room_grid=self.known_room_grids[robot_id],
+            local_shield_grid=self.known_shield_grids[robot_id],
+            local_hazard_grid=self.known_hazard_grids[robot_id],
+            zone_priority_cids=self.zone_priority_cids[robot_id],
+            robot_clearance=self.role_specs[robot_id].clearance,
+            community_graph=self.topo_managers[robot_id].community_graph,
+            topo_manager=self.topo_managers[robot_id],
+            priority_room_types=self.priority_room_types,
+            node_input_dim=self.fs_config.node_input_dim,
         )
         self.anchor_b_from_first[robot_id] = False
-        obs = gg.build_graph_observation_tensors(self.robot_positions[robot_id], node_feats)
+        obs = gg.build_graph_observation_tensors(
+            self.robot_positions[robot_id],
+            node_feats,
+            robot_clearance=self.role_specs[robot_id].clearance,
+            local_hazard_grid=self.known_hazard_grids[robot_id],
+            robot_belief=self.robot_beliefs[robot_id],
+        )
         obs["node_features_raw"] = node_feats
         obs["mode"] = mode
+        obs["i_rdv"] = float(self.i_rdv[robot_id])
+        obs["guidance_confidence_decayed"] = float(eff_conf)
         obs["f_co_neighbors"] = np.zeros((MAX_TEAMMATES, CO_FEATURE_DIM), dtype=np.float32)
         obs["coop_padding_mask"] = np.ones((1, MAX_TEAMMATES), dtype=np.float32)
         return obs
+
+    def _compute_local_anomaly_flag(self, robot_id: int) -> int:
+        """Infer compact 3-bit semantic anomaly flag strictly from robot_id's local state."""
+        if (self.step_count - self._recent_blockage_step[robot_id]) <= 3:
+            return ANOMALY_BLOCKED_HEAVY
+        if len(self.frontiers[robot_id]) == 0 and len(self._get_unsynced_peers(robot_id)) > 0:
+            return ANOMALY_FRONTIERS_CLEARED
+        if len(self.frontiers[robot_id]) >= 12 and self.last_highbw_sync_step[robot_id] < max(0, self.step_count - 30):
+            return ANOMALY_DEEP_WING
+        px = int(np.clip(int(self.robot_positions[robot_id][0]), 0, self.map_w - 1))
+        py = int(np.clip(int(self.robot_positions[robot_id][1]), 0, self.map_h - 1))
+        if self._pending_rf_blackout_entry[robot_id] or float(self.known_shield_grids[robot_id][py, px]) >= 0.4:
+            return ANOMALY_HEAVY_RF_SHIELD
+        if (self.step_count - self._recent_stall_step[robot_id]) <= 3:
+            return ANOMALY_STALL_NEED_ASSIST
+        return ANOMALY_NONE
 
     def prepare_step_observations(
         self,
@@ -1551,14 +2279,19 @@ class FastSlowEnv:
                 f_co_vectors.append(np.zeros(CO_FEATURE_DIM, dtype=np.float32))
                 cached_enc.append(None)
 
-        # Stage 2: Build 24-bit strategic intent packets & run CommChannel
+        # Stage 2: Build 32-bit/24-bit zero-GT strategic intent packets & run CommChannel
         pkts: List[bytes] = []
         gg_nodes_list: List[List[Tuple[int, int]]] = []
+        delta_m_min = self.map_area * DELTA_M_MIN_RATIO
+        max_unsynced_gain = max(4.0 * delta_m_min, 0.02 * self.map_area)
         for i in range(self.n_agent):
             plan = self.current_plans[i]
             tm = self.topo_managers[i]
             tx, ty = float(self.robot_positions[i][0]), float(self.robot_positions[i][1])
-            if plan is not None and plan.target_sequence:
+            if plan is not None and plan.mode in ("RENDEZVOUS", "CLOSURE_RDV") and plan.rendezvous_hub in tm.communities:
+                cxy = tm.communities[plan.rendezvous_hub].centroid
+                tx, ty = float(cxy[0]), float(cxy[1])
+            elif plan is not None and plan.target_sequence:
                 tcid = plan.target_sequence[0]
                 if tcid in tm.communities:
                     cxy = tm.communities[tcid].centroid
@@ -1567,8 +2300,6 @@ class FastSlowEnv:
                 tx, ty = float(plan.macro_path[0][0]), float(plan.macro_path[0][1])
 
             qx, qy = quantize_xy(tx, ty, self.map_w, self.map_h)
-            delta_m_min = self.map_area * DELTA_M_MIN_RATIO
-            max_unsynced_gain = max(4.0 * delta_m_min, 0.02 * self.map_area)
             gain_lvl = quantize_gain_lvl(self.unsynced_cells[i], 4.0 * max_unsynced_gain)
             path_len = (
                 sum(
@@ -1579,8 +2310,32 @@ class FastSlowEnv:
                 else math.hypot(tx - self.robot_positions[i][0], ty - self.robot_positions[i][1])
             )
             eta_b = quantize_eta(path_len / 16.0)
-            mode_bit = MODE_RENDEZVOUS if (plan is not None and plan.mode == "RENDEZVOUS") else MODE_EXPLORE
-            pkts.append(encode_packet(i, mode_bit, qx, qy, gain_lvl, eta_b))
+            plan_mode_u = str(plan.mode).upper() if plan is not None else "EXPLORE"
+            if plan_mode_u == "CLOSURE_RDV":
+                mode_bit = MODE_CLOSURE_RDV
+            elif plan_mode_u == "RENDEZVOUS":
+                mode_bit = MODE_RENDEZVOUS
+            else:
+                mode_bit = MODE_EXPLORE
+
+            if self.packet_bits == 24:
+                pkts.append(encode_packet(i, mode_bit, qx, qy, gain_lvl, eta_b))
+            else:
+                known_free_cnt = int(np.count_nonzero(self.robot_beliefs[i] == 255))
+                known_free_lvl = quantize_known_free(known_free_cnt, self.map_area)
+                anomaly_flag = self._compute_local_anomaly_flag(i)
+                pkts.append(
+                    encode_semantic_packet(
+                        robot_id=i,
+                        mode=mode_bit,
+                        qx=qx,
+                        qy=qy,
+                        unsynced_gain_lvl=gain_lvl,
+                        eta_or_stall=eta_b,
+                        anomaly_flag=anomaly_flag,
+                        known_free_lvl=known_free_lvl,
+                    )
+                )
             gg_nodes_list.append(
                 [(int(p[0]), int(p[1])) for p in self.graph_generators[i].global_graph_nodes]
             )
@@ -1593,23 +2348,28 @@ class FastSlowEnv:
             intent_packets=pkts,
             f_co_vectors=f_co_vectors,
             multi_hop_merge=True,
+            rf_attenuation_grid=self._rf_attenuation_grid,
+            robot_roles=self.team_roles,
+            agent_clearance_rf_px=self._robot_rf_bonus_px,
+            surprise_gate=self.enable_surprise_comm,
+            wall_mask=(self.ground_truth == 1) if self.building is not None else None,
         )
         self.last_comm_result = comm_res
 
-        # Stage 3: Process merges, Event B, 24-bit reverse matching, & switch_to_rdv
-        # Compute multi-hop HIGH_BW connected components (matching CommChannel belief union)
+        # Stage 3: Process merges, semantic layer union, Event B, packet decode, & RDV continuity
         hbw_comps = CommChannel._connected_components_from_high_bw(comm_res.link_states)
         comp_by_robot: Dict[int, List[int]] = {}
         for comp in hbw_comps:
             for r_idx in comp:
                 comp_by_robot[r_idx] = comp
 
-        # Snapshot pre-update global_graph_nodes so HIGH_BW peers share full sparse roadmaps
-        # (already accounted for in CommChannel's 48 bits/node high-BW bandwidth log!)
         pre_stage3_gg_nodes: List[List[Tuple[int, int]]] = [
             [(int(p[0]), int(p[1])) for p in self.graph_generators[r].global_graph_nodes]
             for r in range(self.n_agent)
         ]
+        pre_room_grids = [g.copy() for g in self.known_room_grids]
+        pre_shield_grids = [g.copy() for g in self.known_shield_grids]
+        pre_hazard_grids = [g.copy() for g in self.known_hazard_grids]
 
         for i in range(self.n_agent):
             self.prev_belief_before_merge[i] = self.robot_beliefs[i].copy()
@@ -1617,10 +2377,34 @@ class FastSlowEnv:
             delta_sum = int(comm_res.delta_m_matrix[i].sum())
             self.last_delta_m_synced[i] = delta_sum
 
-            # Update known teammate positions & share full global_graph_nodes across HIGH_BW component
             comp_i = comp_by_robot.get(i, [i])
+            if delta_sum > 0:
+                for k_out in range(self.n_agent):
+                    if k_out != i and k_out not in comp_i:
+                        self.pair_unsynced[i][k_out] = True
+
+            any_semantic_merged = False
             if len(comp_i) > 1:
                 self.last_highbw_sync_step[i] = int(self.step_count)
+                for k_in in comp_i:
+                    if k_in != i:
+                        self.last_highbw_sync_matrix[i, k_in] = int(self.step_count)
+                        self.pair_unsynced[i][k_in] = False
+                        self.known_room_grids[i] = np.where(
+                            self.known_room_grids[i] == 0, pre_room_grids[k_in], self.known_room_grids[i]
+                        )
+                        self.known_shield_grids[i] = np.maximum(
+                            self.known_shield_grids[i], pre_shield_grids[k_in]
+                        )
+                        self.known_hazard_grids[i] = np.maximum(
+                            self.known_hazard_grids[i], pre_hazard_grids[k_in]
+                        )
+                any_semantic_merged = bool(
+                    not np.array_equal(self.known_room_grids[i], pre_room_grids[i])
+                    or not np.array_equal(self.known_shield_grids[i], pre_shield_grids[i])
+                    or not np.array_equal(self.known_hazard_grids[i], pre_hazard_grids[i])
+                )
+
             for k in range(self.n_agent):
                 if k == i:
                     continue
@@ -1632,13 +2416,22 @@ class FastSlowEnv:
                     for gn in pre_stage3_gg_nodes[k]:
                         self.synced_route_nodes[i].append(gn)
 
+            has_any_link_now = any(
+                comm_res.link_states[i][k] in ("HIGH_BW", "NARROWBAND")
+                for k in range(self.n_agent)
+                if k != i
+            )
+            if self._prev_any_comm_link[i] and not has_any_link_now:
+                self._pending_rf_blackout_entry[i] = True
+            self._prev_any_comm_link[i] = has_any_link_now
+
             if delta_sum > 0:
                 self.robot_beliefs[i] = merged_b.copy()
                 self.frontiers[i] = _find_frontiers_downsampled(self.robot_beliefs[i])
                 self.last_global_sync_beliefs[i] = merged_b.copy()
                 self.unsynced_cells[i] = 0
 
-            # Decode received 24-bit packets
+            # Decode received 32-bit/24-bit packets
             comm_rx_any = False
             for k, pkt_dict in comm_res.received_packets[i].items():
                 comm_rx_any = True
@@ -1647,22 +2440,52 @@ class FastSlowEnv:
                 matched_cid, target_coord, in_unk = self.topo_managers[i].match_coord_to_community(
                     wx, wy, self.robot_beliefs[i]
                 )
+                m_val = int(pkt_dict.get("mode", MODE_EXPLORE))
+                if m_val == MODE_CLOSURE_RDV:
+                    pkt_mode_str = "CLOSURE_RDV"
+                elif m_val == MODE_RENDEZVOUS:
+                    pkt_mode_str = "RENDEZVOUS"
+                else:
+                    pkt_mode_str = "EXPLORE"
+                eta_val = int(pkt_dict.get("eta_or_stall", pkt_dict.get("eta_bucket", 0)))
+                k_int = int(k)
+                role_k = str(
+                    pkt_dict.get("role")
+                    or (self.team_roles[k_int] if 0 <= k_int < len(self.team_roles) else "UNKNOWN")
+                )
+                clearance_k = str(
+                    pkt_dict.get("clearance")
+                    or (
+                        self.role_specs[k_int].clearance
+                        if 0 <= k_int < len(self.role_specs)
+                        else "unknown"
+                    )
+                )
                 self.teammate_intent_beliefs[i][k] = {
-                    "robot_id": int(k),
-                    "mode": "RENDEZVOUS" if pkt_dict["mode"] == MODE_RENDEZVOUS else "EXPLORE",
+                    "robot_id": k_int,
+                    "mode": pkt_mode_str,
                     "wx": float(wx),
                     "wy": float(wy),
                     "matched_cid": int(matched_cid),
                     "target_coord": target_coord,
                     "in_unknown": bool(in_unk),
-                    "unsynced_gain_lvl": int(pkt_dict["unsynced_gain_lvl"]),
-                    "eta_bucket": int(pkt_dict["eta_bucket"]),
+                    "unsynced_gain_lvl": int(pkt_dict.get("unsynced_gain_lvl", 0)),
+                    "eta_bucket": eta_val,
+                    "eta_or_stall": eta_val,
+                    "anomaly_flag": int(pkt_dict.get("anomaly_flag", 0)),
+                    "known_free_lvl": int(pkt_dict.get("known_free_lvl", 0)),
+                    "role": role_k,
+                    "clearance": clearance_k,
+                    "relayed_via": pkt_dict.get("relayed_via"),
+                    "hop_delay": int(pkt_dict.get("hop_delay", 0)),
+                    "packet_bits": int(pkt_dict.get("packet_bits", self.packet_bits)),
                     "last_comm_step": int(self.step_count),
                 }
 
             # Update graph & post-merge communities before Event B evaluates/submits forced replan
             reconnected_with = [k for (ri, k) in comm_res.reconnected_pairs if ri == i]
             graph_updated_stage3 = False
+            topo_updated_stage3 = False
             if reconnected_with:
                 if delta_sum > 0 or self.synced_route_nodes[i]:
                     self.graph_generators[i].update_decentralized_graph(
@@ -1686,7 +2509,11 @@ class FastSlowEnv:
                     guidepost=gg_i.guidepost,
                     frontiers=self.frontiers[i],
                     visited_coords=gg_i.visited_nodes_set,
+                    local_room_grid=self.known_room_grids[i],
+                    local_shield_grid=self.known_shield_grids[i],
+                    local_hazard_grid=self.known_hazard_grids[i],
                 )
+                topo_updated_stage3 = True
 
             # Reconnection & Event B reflection check
             if reconnected_with:
@@ -1710,14 +2537,11 @@ class FastSlowEnv:
                     cur_p_b = self.current_plans[i]
                     target_invalidated = (
                         cur_p_b is None
-                        or cur_p_b.mode == "RENDEZVOUS"
+                        or cur_p_b.mode in ("RENDEZVOUS", "CLOSURE_RDV")
                         or not cur_p_b.target_sequence
                         or int(cur_p_b.target_sequence[0]) not in cg_post.nodes
                         or int(cg_post.nodes[int(cur_p_b.target_sequence[0])].frontier_count) == 0
                     )
-                    # Immediate 0-step local pruning on reconnect: if high-BW merge invalidated
-                    # robot i's EXPLORE target, immediately drop cleared stops and pivot to the
-                    # nearest unclaimed frontier locally while async Event-B LLM replans in parallel.
                     if (
                         cur_p_b is not None
                         and cur_p_b.mode == "EXPLORE"
@@ -1775,10 +2599,64 @@ class FastSlowEnv:
                             force=False,
                         )
 
-            # Exit RENDEZVOUS -> EXPLORE if high-BW sync completed or max 15 RDV steps reached
+            # CLOSURE_RDV multi-peer closure continuity vs normal RENDEZVOUS completion/timeout
             exited_rdv = False
+            hub_rotated = False
             cur_plan_i = self.current_plans[i]
-            if cur_plan_i is not None and cur_plan_i.mode == "RENDEZVOUS":
+            if cur_plan_i is not None and cur_plan_i.mode == "CLOSURE_RDV":
+                entered = (
+                    self.rdv_entered_step[i]
+                    if self.rdv_entered_step[i] >= 0
+                    else cur_plan_i.created_step
+                )
+                if self._closure_last_sync_step[i] < 0:
+                    self._closure_last_sync_step[i] = entered
+                if reconnected_with or len(comp_i) > 1:
+                    self._closure_last_sync_step[i] = int(self.step_count)
+                unsynced_peers = self._get_unsynced_peers(i)
+                if self._is_ideal_comm():
+                    exited_rdv = self._exit_rdv_to_explore(i, reason="ideal_comm")
+                elif not unsynced_peers:
+                    exited_rdv = self._exit_rdv_to_explore(i, reason="closure_all_peers_synced")
+                else:
+                    if reconnected_with or delta_sum > 0:
+                        if self._retask_closure_hub(i, unsynced_peers, rotate=False):
+                            hub_rotated = True
+                        self.events_log.append(
+                            {
+                                "step": int(self.step_count),
+                                "event": "closure_rdv_continue_partial_sync",
+                                "robot_id": int(i),
+                                "synced_peers": list(comp_i),
+                                "remaining_unsynced_peers": list(unsynced_peers),
+                                "new_hub_cid": self.current_plans[i].rendezvous_hub if self.current_plans[i] else None,
+                            }
+                        )
+                    elif (self.step_count - self._closure_last_sync_step[i]) >= 20:
+                        primary_peer = int(
+                            unsynced_peers[self._closure_hub_rotation_idx[i] % len(unsynced_peers)]
+                        )
+                        self._notify_missed_rdv_event_b(
+                            i,
+                            peer_id=primary_peer,
+                            expected_steps=20,
+                            actual_steps=int(self.step_count - self._closure_last_sync_step[i]),
+                        )
+                        self._closure_hub_rotation_idx[i] += 1
+                        self._closure_last_sync_step[i] = int(self.step_count)
+                        if self._retask_closure_hub(i, unsynced_peers, rotate=True):
+                            hub_rotated = True
+                        self.events_log.append(
+                            {
+                                "step": int(self.step_count),
+                                "event": "closure_rdv_hub_rotated",
+                                "robot_id": int(i),
+                                "missed_peer": primary_peer,
+                                "remaining_unsynced_peers": list(unsynced_peers),
+                                "rotated_hub_cid": self.current_plans[i].rendezvous_hub if self.current_plans[i] else None,
+                            }
+                        )
+            elif cur_plan_i is not None and cur_plan_i.mode == "RENDEZVOUS":
                 entered = (
                     self.rdv_entered_step[i]
                     if self.rdv_entered_step[i] >= 0
@@ -1796,6 +2674,14 @@ class FastSlowEnv:
                 )
                 timed_out = (self.step_count - entered) >= 15
                 if highbw_synced or timed_out:
+                    if timed_out and not highbw_synced:
+                        unsynced_peers = self._get_unsynced_peers(i)
+                        self._notify_missed_rdv_event_b(
+                            i,
+                            peer_id=unsynced_peers[0] if unsynced_peers else None,
+                            expected_steps=15,
+                            actual_steps=int(self.step_count - entered),
+                        )
                     exited_rdv = self._exit_rdv_to_explore(
                         i,
                         reason="highbw_sync_complete" if highbw_synced else "max_rdv_steps",
@@ -1809,9 +2695,9 @@ class FastSlowEnv:
                 just_highbw_synced=just_highbw_synced,
             )
 
-            # Update graph & observation tensors if belief merged, RDV exited, or RDV switched
-            if delta_sum > 0 or switched or exited_rdv:
-                if delta_sum > 0 and not graph_updated_stage3:
+            # Update graph & observation tensors if belief merged, semantic layers merged, RDV exited/switched, or hub rotated
+            if delta_sum > 0 or any_semantic_merged or switched or exited_rdv or hub_rotated:
+                if (delta_sum > 0 or self.synced_route_nodes[i]) and not graph_updated_stage3:
                     self.graph_generators[i].update_decentralized_graph(
                         own_pos=self.robot_positions[i],
                         robot_belief=self.robot_beliefs[i],
@@ -1821,6 +2707,22 @@ class FastSlowEnv:
                         step=self.step_count,
                     )
                     self.synced_route_nodes[i].clear()
+                if (delta_sum > 0 or any_semantic_merged) and not topo_updated_stage3:
+                    gg_i = self.graph_generators[i]
+                    self.topo_managers[i].update(
+                        global_graph=gg_i.global_graph,
+                        node_coords=gg_i.node_coords,
+                        node_utility=gg_i.node_utility,
+                        robot_belief=self.robot_beliefs[i],
+                        own_pos=self.robot_positions[i],
+                        step=self.step_count,
+                        guidepost=gg_i.guidepost,
+                        frontiers=self.frontiers[i],
+                        visited_coords=gg_i.visited_nodes_set,
+                        local_room_grid=self.known_room_grids[i],
+                        local_shield_grid=self.known_shield_grids[i],
+                        local_hazard_grid=self.known_hazard_grids[i],
+                    )
                 base_obs[i] = self._assemble_single_obs(i)
                 if policy_net is not None:
                     ob = base_obs[i]
@@ -1850,9 +2752,72 @@ class FastSlowEnv:
             base_obs[i]["f_co_neighbors"] = f_co_nbrs
             base_obs[i]["coop_padding_mask"] = coop_mask
             base_obs[i]["cached_encoded"] = cached_enc[i]
+            self.all_explored_rate[i] = float(np.count_nonzero(self.robot_beliefs[i] == 255)) / float(
+                self.total_gt_free
+            )
+
+        self.explored_rate = self.compute_team_explored_rate()
+        min_ind_rate = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
+        if self.steps_to_full_merge is None and min_ind_rate >= self.done_explored_thresh:
+            self.steps_to_full_merge = int(self.step_count)
+        if self.step_count > 0 and min_ind_rate >= self.done_explored_thresh:
+            self.done = True
 
         self._last_prepared_obs = base_obs
         return base_obs
+
+    def _pick_scout_bonus_step(
+        self,
+        robot_id: int,
+        gg: FSGraphGenerator,
+        prev_pos: np.ndarray,
+        cur_pos: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        """Pick one safe forward non-debris neighbor hop for fast SCOUT micro-step."""
+        if gg.graph is None or gg.node_coords is None or len(gg.node_coords) <= 1:
+            return None
+        cur_idx = gg.find_closest_index_from_coords(gg.node_coords.astype(float), cur_pos.astype(float))
+        edges = getattr(gg.graph, "edges", {})
+        cur_pt = gg.node_coords[cur_idx]
+        cur_key = (int(cur_pt[0]), int(cur_pt[1]))
+        nbr_map = edges.get(cur_key, {})
+        if not nbr_map:
+            nbr_map = edges.get(int(cur_idx), {})
+        if not nbr_map:
+            return None
+        heading = cur_pos.astype(float) - prev_pos.astype(float)
+        h_norm = float(np.linalg.norm(heading))
+        if h_norm < 1e-6:
+            return None
+        heading = heading / h_norm
+
+        best_pos: Optional[np.ndarray] = None
+        best_score = -1e9
+        for nb_key in nbr_map.keys():
+            if isinstance(nb_key, tuple) and len(nb_key) >= 2:
+                if nb_key == cur_key:
+                    continue
+                cand = np.array([int(nb_key[0]), int(nb_key[1])], dtype=np.int64)
+                nb_idx = gg.find_closest_index_from_coords(gg.node_coords.astype(float), cand.astype(float))
+            else:
+                nb_idx = int(nb_key)
+                if nb_idx == int(cur_idx) or nb_idx >= len(gg.node_coords):
+                    continue
+                cand = gg.node_coords[nb_idx].astype(np.int64)
+            step_vec = cand.astype(float) - cur_pos.astype(float)
+            dist = float(np.linalg.norm(step_vec))
+            if dist < 1.0:
+                continue
+            has_heavy, _, _ = _segment_heavy_only_info(cur_pos, cand, self._gt_hazard_grid)
+            if has_heavy or _segment_has_debris(cur_pos, cand, self._gt_hazard_grid):
+                continue
+            cos_sim = float(np.dot(step_vec / dist, heading))
+            util = float(gg.node_utility[int(nb_idx)]) if gg.node_utility is not None else 0.0
+            score = cos_sim + 0.02 * util
+            if cos_sim > 0.0 and score > best_score:
+                best_score = score
+                best_pos = cand
+        return best_pos
 
     def step(
         self,
@@ -1867,22 +2832,79 @@ class FastSlowEnv:
         newly_revealed_team_per_robot: List[int] = []
         newly_observed_frontiers_per_robot: List[int] = []
         next_node_utils: List[float] = []
+        entered_heavy_per_robot: List[bool] = []
+        zone_prio_gains: List[float] = []
+        exit_deg_bonuses: List[float] = []
 
-        # Move each robot & run decentralized LiDAR sensing
         for i in range(self.n_agent):
             gg = self.graph_generators[i]
+            rs = self.role_specs[i]
             obs_i = self._last_prepared_obs[i] if self._last_prepared_obs is not None else None
             if obs_i is not None:
                 a_idx = int(np.clip(int(action_indices[i]), 0, self.fs_config.k_size - 1))
                 target_node_idx = int(obs_i["edge_inputs"][0, a_idx])
                 target_node_idx = int(np.clip(target_node_idx, 0, len(gg.node_coords) - 1))
-                next_pos = gg.node_coords[target_node_idx].astype(np.int64)
+                cand_pos = gg.node_coords[target_node_idx].astype(np.int64)
             else:
                 cur_idx = gg.find_closest_index_from_coords(gg.node_coords.astype(float), prev_positions[i].astype(float))
-                next_pos = gg.node_coords[cur_idx].astype(np.int64)
+                cand_pos = gg.node_coords[cur_idx].astype(np.int64)
                 target_node_idx = cur_idx
 
-            d_step = float(np.linalg.norm(next_pos.astype(float) - prev_positions[i].astype(float)))
+            # Check hard light-clearance block on HAZARD_HEAVY_ONLY
+            has_heavy, _, _ = _segment_heavy_only_info(prev_positions[i], cand_pos, self._gt_hazard_grid)
+            blocked_heavy = bool(rs.clearance == "light" and has_heavy)
+            entered_heavy_per_robot.append(blocked_heavy)
+            new_self_delta = 0
+            new_team_delta = 0
+
+            if blocked_heavy:
+                self.scout_heavy_only_violations += 1
+                self._pending_blockage_discovered[i] = True
+                self._recent_blockage_step[i] = int(self.step_count)
+                next_pos = prev_positions[i].copy()
+                d_step = 0.0
+                ns, nt = self._scan_and_reveal_local_layers(i, next_pos)
+                new_self_delta += ns
+                new_team_delta += nt
+            else:
+                hits_debris = _segment_has_debris(prev_positions[i], cand_pos, self._gt_hazard_grid)
+                debris_mult = 0.5 if (hits_debris and rs.name != "HEAVY") else 1.0
+                eff_speed = float(rs.speed_mult) * debris_mult
+                self._move_budgets[i] += eff_speed
+
+                if self._move_budgets[i] >= 1.0:
+                    next_pos = cand_pos
+                    self._move_budgets[i] -= 1.0
+                    d_step = float(np.linalg.norm(next_pos.astype(float) - prev_positions[i].astype(float)))
+                    ns, nt = self._scan_and_reveal_local_layers(i, next_pos)
+                    new_self_delta += ns
+                    new_team_delta += nt
+
+                    # Extra micro-step when fast robot (e.g., SCOUT 1.25x) accumulates >= 1.0 extra budget
+                    if self._move_budgets[i] >= 1.0 and d_step > 1.0:
+                        bonus_pos = self._pick_scout_bonus_step(i, gg, prev_positions[i], next_pos)
+                        if bonus_pos is not None:
+                            d_step += float(np.linalg.norm(bonus_pos.astype(float) - next_pos.astype(float)))
+                            next_pos = bonus_pos
+                            ns2, nt2 = self._scan_and_reveal_local_layers(i, next_pos)
+                            new_self_delta += ns2
+                            new_team_delta += nt2
+                        self._move_budgets[i] -= 1.0
+                else:
+                    next_pos = prev_positions[i].copy()
+                    d_step = 0.0
+                    ns, nt = self._scan_and_reveal_local_layers(i, next_pos)
+                    new_self_delta += ns
+                    new_team_delta += nt
+
+                if np.array_equal(cand_pos, prev_positions[i]):
+                    self._move_budgets[i] = min(self._move_budgets[i], 1.5)
+
+            if new_self_delta > 0:
+                for k_peer in range(self.n_agent):
+                    if k_peer != i:
+                        self.pair_unsynced[i][k_peer] = True
+
             step_dists.append(d_step)
             self.travel_dists[i] += d_step
             self.robot_positions[i] = next_pos
@@ -1892,28 +2914,43 @@ class FastSlowEnv:
             next_u = float(gg.node_utility[target_node_idx]) if gg.node_utility is not None else 0.0
             next_node_utils.append(next_u)
 
-            # Own LiDAR scan against ground_truth (single vectorized pass updates both beliefs)
-            _fast_sensor_scan(
-                next_pos,
-                self.fs_config.sensor_range,
-                self.ground_truth,
-                self.self_only_beliefs[i],
-                self.robot_beliefs[i],
-            )
+            # Privileged behavior shaping telemetry (zone_priority_gain & exit_degree_bonus)
+            prio_gain_i = 0.0
+            nx = int(np.clip(int(next_pos[0]), 0, self.map_w - 1))
+            ny = int(np.clip(int(next_pos[1]), 0, self.map_h - 1))
+            r_name = canonicalize_room_type(ROOM_ID_TO_NAME.get(int(self.known_room_grids[i][ny, nx]), "unknown"))
+            in_prio_room = bool(self.priority_room_types and r_name in self.priority_room_types)
+            tm_comm = self.topo_managers[i].communities
+            in_prio_cid = False
+            if self.zone_priority_cids[i] and tm_comm:
+                nearest_c = min(
+                    tm_comm.keys(),
+                    key=lambda c: math.hypot(
+                        float(tm_comm[c].centroid[0]) - float(next_pos[0]),
+                        float(tm_comm[c].centroid[1]) - float(next_pos[1]),
+                    ),
+                )
+                in_prio_cid = int(nearest_c) in self.zone_priority_cids[i]
+            if new_self_delta > 0 and (in_prio_room or in_prio_cid):
+                prio_gain_i = min(1.0, float(new_self_delta) / 200.0)
+            zone_prio_gains.append(prio_gain_i)
+
+            exit_bonus_i = 0.0
+            if gg.graph is not None and hasattr(gg.graph, "edges"):
+                cand_pt = gg.node_coords[int(target_node_idx)]
+                cand_key = (int(cand_pt[0]), int(cand_pt[1]))
+                deg = len(gg.graph.edges.get(cand_key, gg.graph.edges.get(int(target_node_idx), {})))
+                if deg >= 3:
+                    exit_bonus_i = min(1.0, float(deg - 2) / 6.0)
+            exit_deg_bonuses.append(exit_bonus_i)
 
             # Update unsynced cells relative to last global sync
             self.unsynced_cells[i] = int(
                 np.count_nonzero((self.robot_beliefs[i] != 127) & (self.last_global_sync_beliefs[i] == 127))
             )
+            newly_revealed_team_per_robot.append(new_team_delta)
 
-            # Update team union (strictly for metrics & training RewardShaper)
-            prev_team_free = int(np.count_nonzero(self._team_union_belief == 255))
-            self._team_union_belief[self.self_only_beliefs[i] == 1] = 1
-            self._team_union_belief[self.self_only_beliefs[i] == 255] = 255
-            new_team_free = int(np.count_nonzero(self._team_union_belief == 255))
-            newly_revealed_team_per_robot.append(max(0, new_team_free - prev_team_free))
-
-            # Update decentralized frontiers & graph
+            # Update decentralized frontiers
             old_fr = self.frontiers[i]
             new_fr = _find_frontiers_downsampled(self.robot_beliefs[i])
             self.frontiers[i] = new_fr
@@ -1925,38 +2962,38 @@ class FastSlowEnv:
                 obs_fr_cnt = len(old_fr)
             newly_observed_frontiers_per_robot.append(max(0, obs_fr_cnt))
 
-            # Save pre-step graph for reward_shaper if needed BEFORE updating?
-            # Actually compute reward BEFORE rebuilding graph if RewardShaper needs prev_pos's graph,
-            # OR update graph after computing reward! Let's compute reward right here before updating gg!
-
         self.step_count += 1
         self.explored_rate = self.compute_team_explored_rate()
         self.all_explored_rate = [
             float(np.count_nonzero(self.robot_beliefs[i] == 255)) / float(self.total_gt_free)
             for i in range(self.n_agent)
         ]
+        min_ind_rate = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
         self.overlap_ratio = self.compute_overlap_ratio()
+        self.mission_compliance_rate = float(
+            max(0.0, 1.0 - float(self.scout_heavy_only_violations) / float(max(1, self.step_count)))
+        )
 
         if self.steps_to_95_coverage is None and self.explored_rate >= 0.95:
             self.steps_to_95_coverage = int(self.step_count)
+        if self.steps_to_full_merge is None and min_ind_rate >= self.done_explored_thresh:
+            self.steps_to_full_merge = int(self.step_count)
 
-        self.done = bool(
-            self.explored_rate >= self.done_explored_thresh or self.step_count >= self.max_steps
-        )
-        team_completed = bool(self.explored_rate >= self.done_explored_thresh)
+        team_completed = bool(min_ind_rate >= self.done_explored_thresh)
+        self.done = bool(team_completed or self.step_count >= self.max_steps)
 
         # Compute step rewards (before updating graphs so local_graph reflects prev_pos!)
         rewards: List[float] = []
         for i in range(self.n_agent):
             if self.enable_reward_shaping and self.reward_shaper is not None:
                 plan = self.current_plans[i]
-                mode = plan.mode if plan is not None else "EXPLORE"
+                mode = str(plan.mode).upper() if plan is not None else "EXPLORE"
                 tm_nodes = self.topo_managers[i].communities
                 t_comm = None
                 rdv_pos = None
                 if plan is not None and plan.target_sequence and plan.target_sequence[0] in tm_nodes:
                     t_comm = tm_nodes[plan.target_sequence[0]]
-                if mode == "RENDEZVOUS" and plan is not None and plan.rendezvous_hub in tm_nodes:
+                if mode in ("RENDEZVOUS", "CLOSURE_RDV") and plan is not None and plan.rendezvous_hub in tm_nodes:
                     cxy = tm_nodes[plan.rendezvous_hub].centroid
                     rdv_pos = (float(cxy[0]), float(cxy[1]))
 
@@ -1977,6 +3014,10 @@ class FastSlowEnv:
                     map_area=self.map_area,
                     done=team_completed,
                     next_node_explore_util=next_node_utils[i],
+                    fast_behavior=self.fast_behaviors[i],
+                    entered_heavy_hazard=entered_heavy_per_robot[i],
+                    zone_priority_gain=zone_prio_gains[i],
+                    exit_degree_bonus=exit_deg_bonuses[i],
                 )
                 rewards.append(r_i)
             else:
@@ -2004,6 +3045,7 @@ class FastSlowEnv:
                     "step": int(self.step_count),
                     "positions": [(float(p[0]), float(p[1])) for p in self.robot_positions],
                     "explored_rate": float(self.explored_rate),
+                    "min_ind_explored_rate": float(min_ind_rate),
                     "overlap_ratio": float(self.overlap_ratio),
                 }
             )
@@ -2013,6 +3055,8 @@ class FastSlowEnv:
 
     def get_episode_metrics(self) -> Dict[str, Any]:
         """Return full episode metrics dictionary."""
+        min_ind_rate = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
+        all_merged_ok = bool(min_ind_rate >= self.done_explored_thresh)
         return {
             "steps": int(self.step_count),
             "n_agent": int(self.n_agent),
@@ -2020,6 +3064,8 @@ class FastSlowEnv:
             "regime": self.regime,
             "explored_rate": float(self.explored_rate),
             "mean_ind_explored_rate": float(np.mean(self.all_explored_rate)),
+            "min_ind_explored_rate": float(min_ind_rate),
+            "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
             "max_travel_dist": float(max(self.travel_dists)) if self.travel_dists else 0.0,
             "mean_travel_dist": float(np.mean(self.travel_dists)) if self.travel_dists else 0.0,
             "overlap_ratio": float(self.overlap_ratio),
@@ -2028,12 +3074,20 @@ class FastSlowEnv:
                 if self.steps_to_95_coverage is not None
                 else int(self.max_steps)
             ),
+            "steps_to_full_merge": (
+                int(self.steps_to_full_merge)
+                if self.steps_to_full_merge is not None
+                else int(self.max_steps)
+            ),
+            "mission_compliance_rate": float(self.mission_compliance_rate),
+            "scout_heavy_only_violations": int(self.scout_heavy_only_violations),
+            "team_roles": list(self.team_roles),
             "bits_per_step": float(self.comm_channel.get_mean_bits_per_step()),
             "total_bits": int(self.comm_channel.get_total_bits()),
             "llm_calls": int(self.llm_calls),
             "blocking_wait_sec": float(self.blocking_wait_sec),
             "async_llm_latency_sec": float(self.async_llm_latency_sec),
-            "success": bool(self.explored_rate >= 0.95),
+            "success": all_merged_ok,
         }
 
     def run_episode(
@@ -2109,9 +3163,8 @@ class FastSlowEnv:
                 next_obs_list = [self._assemble_single_obs(i) for i in range(self.n_agent)]
 
             if collect_experience and buffer is not None and next_obs_list is not None:
-                # Use terminal done only when episode actually completed exploration,
-                # or use done flag directly (team_completed vs timeout).
-                term_done = 1 if (self.explored_rate >= self.done_explored_thresh) else 0
+                min_ind = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
+                term_done = 1 if (min_ind >= self.done_explored_thresh) else 0
                 for i in range(self.n_agent):
                     ob = obs_list[i]
                     nob = next_obs_list[i]

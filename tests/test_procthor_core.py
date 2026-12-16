@@ -53,8 +53,8 @@ from env.comm_channel import (  # noqa: E402
 
 
 def test_role_specs_directives_and_ruling_constants():
-    # Ruling #1: NODE_INPUT_DIM stays 8 in Task 1 while SEMANTIC_NODE_INPUT_DIM is 11
-    assert NODE_INPUT_DIM == 8
+    # Ruling #1 (Task 5 atomic promotion): NODE_INPUT_DIM == SEMANTIC_NODE_INPUT_DIM == 11
+    assert NODE_INPUT_DIM == 11
     assert SEMANTIC_NODE_INPUT_DIM == 11
     assert WALL_ATTEN_PX == 14.0
     assert SURPRISE_HEARTBEAT_STEPS == 8
@@ -906,5 +906,502 @@ def test_task3_zero_gods_eye_leakage_unscanned_mutation_invariance():
     )
     for key in ("node_inputs", "edge_inputs", "edge_padding_mask", "edge_mask"):
         assert np.array_equal(ob_a[key], ob_b[key])
+
+
+# ---------------------------------------------------------------------------
+# Task 5: 11-Dim Warm-Start, ProcTHOR Physics/Closure Env, & Strict Check-Done
+# ---------------------------------------------------------------------------
+
+
+def test_task5_warm_start_6dim_and_8dim_to_11dim_exact_logits():
+    import torch
+    from model import PolicyNet
+    from model.attention_net import (
+        AttentionPolicyNet,
+        AttentionQNet,
+        warm_start_from_ir2_checkpoint,
+    )
+
+    # (a) 6-dim IR2 checkpoint -> 11-dim AttentionPolicyNet & AttentionQNet
+    ir2_ckpt_path = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
+    assert os.path.exists(ir2_ckpt_path), f"Missing IR2 checkpoint: {ir2_ckpt_path}"
+    ir2_ckpt = torch.load(ir2_ckpt_path, map_location="cpu", weights_only=False)
+
+    ir2_net = PolicyNet(6, 128).eval()
+    ir2_net.load_state_dict(ir2_ckpt["policy_model"])
+
+    p11_from_ir2 = AttentionPolicyNet(node_input_dim=11).eval()
+    q1_from_ir2 = AttentionQNet(node_input_dim=11).eval()
+    q2_from_ir2 = AttentionQNet(node_input_dim=11).eval()
+    st_ir2 = warm_start_from_ir2_checkpoint(
+        p11_from_ir2, q_net1=q1_from_ir2, q_net2=q2_from_ir2, ir2_checkpoint_path=ir2_ckpt_path
+    )
+    assert st_ir2["src_input_dim"] == 6
+    assert st_ir2["dst_input_dim"] == 11
+    w_emb_ir2 = p11_from_ir2.graph_encoder.initial_embedding.weight.detach()
+    assert torch.all(w_emb_ir2[:, 4] == 0.0)
+    assert torch.all(w_emb_ir2[:, 6] == 0.0)
+    assert torch.all(w_emb_ir2[:, 7:] == 0.0)
+
+    torch.manual_seed(11)
+    bsz, n_nodes, k_size = 2, 12, 30
+    x6 = torch.rand(bsz, n_nodes, 6)
+    x6[:, :, 3] = 0.0  # IR2 surplus col zero when map_surplus_col=False
+    x11_from_6 = torch.zeros(bsz, n_nodes, 11)
+    x11_from_6[:, :, 0] = x6[:, :, 0] - 0.5
+    x11_from_6[:, :, 1] = x6[:, :, 1] - 0.5
+    x11_from_6[:, :, 2] = x6[:, :, 4]  # guidepost -> visited
+    x11_from_6[:, :, 3] = x6[:, :, 2]  # u
+    x11_from_6[:, :, 5] = x6[:, :, 5]  # occupied -> e
+
+    edge_inputs = torch.zeros(bsz, 1, k_size, dtype=torch.long)
+    edge_inputs[:, 0, :5] = torch.arange(1, 6, dtype=torch.long)
+    edge_padding_mask = torch.ones(bsz, 1, k_size, dtype=torch.long)
+    edge_padding_mask[:, 0, :5] = 0
+    current_index = torch.zeros(bsz, 1, 1, dtype=torch.long)
+    edge_mask = torch.zeros(bsz, n_nodes, n_nodes)
+    node_pad = torch.zeros(bsz, 1, n_nodes, dtype=torch.long)
+
+    with torch.no_grad():
+        lp_ir2 = ir2_net(x6, edge_inputs, current_index, node_pad, edge_padding_mask, edge_mask)
+        lp_11_from_ir2 = p11_from_ir2(
+            x11_from_6,
+            edge_inputs,
+            current_index,
+            node_padding_mask=node_pad,
+            edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask,
+            f_co_neighbors=torch.randn(bsz, 5, 32),
+            coop_padding_mask=torch.zeros(bsz, 1, 5),
+        )
+        assert torch.allclose(lp_11_from_ir2, lp_ir2, atol=1e-6)
+        q_ir2_out = q1_from_ir2(
+            x11_from_6,
+            edge_inputs,
+            current_index,
+            node_padding_mask=node_pad,
+            edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask,
+        )
+        assert q_ir2_out.shape == (bsz, k_size, 1) and torch.isfinite(q_ir2_out).all()
+
+    # Also verify map_surplus_col=True exact step-0 logits when IR2 col 3 is non-zero
+    p11_surp = AttentionPolicyNet(node_input_dim=11).eval()
+    warm_start_from_ir2_checkpoint(p11_surp, ir2_checkpoint_path=ir2_ckpt_path, map_surplus_col=True)
+    x6_full = torch.rand(bsz, n_nodes, 6)
+    x11_full = torch.zeros(bsz, n_nodes, 11)
+    x11_full[:, :, 0] = x6_full[:, :, 0] - 0.5
+    x11_full[:, :, 1] = x6_full[:, :, 1] - 0.5
+    x11_full[:, :, 2] = x6_full[:, :, 4]
+    x11_full[:, :, 3] = x6_full[:, :, 2]
+    x11_full[:, :, 5] = x6_full[:, :, 5]
+    x11_full[:, :, 6] = x6_full[:, :, 3]
+    with torch.no_grad():
+        lp_ir2_full = ir2_net(x6_full, edge_inputs, current_index, node_pad, edge_padding_mask, edge_mask)
+        lp_11_surp = p11_surp(
+            x11_full,
+            edge_inputs,
+            current_index,
+            node_padding_mask=node_pad,
+            edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask,
+            f_co_neighbors=torch.randn(bsz, 5, 32),
+            coop_padding_mask=torch.zeros(bsz, 1, 5),
+        )
+        assert torch.allclose(lp_11_surp, lp_ir2_full, atol=1e-5)
+
+    # (b) 8-dim FS v1 checkpoint -> 11-dim AttentionPolicyNet & AttentionQNet (with active coop)
+    fs_ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
+    assert os.path.exists(fs_ckpt_path), f"Missing FS v1 checkpoint: {fs_ckpt_path}"
+    fs_ckpt = torch.load(fs_ckpt_path, map_location="cpu", weights_only=False)
+
+    p8 = AttentionPolicyNet(node_input_dim=8).eval()
+    q1_8 = AttentionQNet(node_input_dim=8).eval()
+    p8.load_state_dict(fs_ckpt["policy_model"])
+    q1_8.load_state_dict(fs_ckpt["q_net1_model"])
+
+    p11 = AttentionPolicyNet(node_input_dim=11).eval()
+    q1_11 = AttentionQNet(node_input_dim=11).eval()
+    q2_11 = AttentionQNet(node_input_dim=11).eval()
+    st_fs = warm_start_from_ir2_checkpoint(
+        p11, q_net1=q1_11, q_net2=q2_11, ir2_checkpoint_path=fs_ckpt_path
+    )
+    assert st_fs["src_input_dim"] == 8
+    assert st_fs["dst_input_dim"] == 11
+    assert torch.all(p11.graph_encoder.initial_embedding.weight.detach()[:, 8:] == 0.0)
+    assert torch.all(q1_11.graph_encoder.initial_embedding.weight.detach()[:, 8:] == 0.0)
+    assert torch.all(q2_11.graph_encoder.initial_embedding.weight.detach()[:, 8:] == 0.0)
+
+    x8 = torch.randn(bsz, n_nodes, 8)
+    x11_zero_new = torch.cat([x8, torch.zeros(bsz, n_nodes, 3)], dim=-1)
+    f_co = torch.rand(bsz, 5, 32) * 2.0 - 1.0
+    coop_mask = torch.tensor([[[0.0, 0.0, 1.0, 1.0, 1.0]]] * bsz, dtype=torch.float32)
+
+    with torch.no_grad():
+        lp8 = p8(
+            x8, edge_inputs, current_index,
+            node_padding_mask=node_pad, edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask, f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        lp11 = p11(
+            x11_zero_new, edge_inputs, current_index,
+            node_padding_mask=node_pad, edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask, f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        assert torch.allclose(lp11, lp8, atol=1e-6)
+
+        q8_out = q1_8(
+            x8, edge_inputs, current_index,
+            node_padding_mask=node_pad, edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask, f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        q11_out = q1_11(
+            x11_zero_new, edge_inputs, current_index,
+            node_padding_mask=node_pad, edge_padding_mask=edge_padding_mask,
+            edge_mask=edge_mask, f_co_neighbors=f_co, coop_padding_mask=coop_mask,
+        )
+        assert torch.allclose(q11_out, q8_out, atol=1e-6)
+
+
+def _make_synthetic_procthor_building() -> "ProcTHORBuilding":
+    from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
+    from maps.procthor_adapter import (
+        HAZARD_DEBRIS_SLOW,
+        HAZARD_HEAVY_ONLY,
+        ROOM_TYPE_IDS,
+        ProcTHORBuilding,
+    )
+
+    h, w = 320, 320
+    occ = np.full((h, w), WALL_VAL, dtype=np.uint8)
+    occ[20:300, 20:300] = FREE_VAL
+    # Dividing wall at x in [170, 178] with a 36-px doorway at y in [142, 178]
+    occ[20:142, 170:178] = WALL_VAL
+    occ[178:300, 170:178] = WALL_VAL
+    occ[78:103, 78:103] = START_VAL
+
+    room = np.zeros((h, w), dtype=np.uint8)
+    room[20:300, 20:170] = ROOM_TYPE_IDS["CORRIDOR"]
+    room[142:178, 170:178] = ROOM_TYPE_IDS["CORRIDOR"]
+    room[20:300, 178:300] = ROOM_TYPE_IDS["UTILITY_STORAGE"]
+
+    rf = np.zeros((h, w), dtype=np.float32)
+    rf[20:142, 170:178] = 4.0
+    rf[178:300, 170:178] = 4.0
+
+    hz = np.zeros((h, w), dtype=np.uint8)
+    # Debris strip inside west corridor x in [120, 145], y in [20, 140]
+    hz[20:140, 120:145] = HAZARD_DEBRIS_SLOW
+    # Heavy-only doorway at x in [168, 180], y in [140, 180]
+    hz[140:180, 168:180] = HAZARD_HEAVY_ONLY
+
+    return ProcTHORBuilding(
+        house_id="syn_t5",
+        split="test",
+        occupancy=occ,
+        room_type_grid=room,
+        rf_shield_grid=rf,
+        hazard_grid=hz,
+        start_position=(90, 90),
+        num_rooms=2,
+        map_h=h,
+        map_w=w,
+    )
+
+
+def test_task5_procthor_env_physics_roles_32bit_and_stale_confidence():
+    from env.comm_channel import MODE_CLOSURE_RDV
+    from env.fs_env import FastSlowEnv
+    from maps.procthor_adapter import HAZARD_DEBRIS_SLOW, HAZARD_HEAVY_ONLY
+    from planner.mock_slow_planner import SlowPlan
+    from planner.reflection_manager import ReflectionManager
+
+    b = _make_synthetic_procthor_building()
+    rm = ReflectionManager(memory_maxlen=5, window_size=10)
+    env = FastSlowEnv(
+        n_agent=4,
+        building=b,
+        regime="range_12m_drop50",
+        mission_directive="B",
+        seed=17,
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    assert list(env.team_roles) == ["RELAY", "SCOUT", "SCOUT", "HEAVY"]
+    assert env.packet_bits == 32
+    assert env.enable_surprise_comm is True
+
+    # Scanned overlays strictly zero on unscanned cells (robot_belief == 127)
+    for i in range(4):
+        unk = env.robot_beliefs[i] == 127
+        assert np.all(env.known_room_grids[i][unk] == 0)
+        assert np.all(env.known_shield_grids[i][unk] == 0.0)
+        assert np.all(env.known_hazard_grids[i][unk] == 0)
+
+    # Separate robot 3 (HEAVY) far into east room so packets & surplus exist, and check EXPLORE s_j == 0
+    env.robot_positions[3] = np.array([240, 220], dtype=np.int64)
+    env.unsynced_cells[0] = int(env.map_area * 0.15)
+    env.unsynced_cells[3] = int(env.map_area * 0.15)
+    obs0 = env.prepare_step_observations()
+    assert obs0[0]["node_inputs"].shape[1] == 11
+    assert obs0[0]["node_features_raw"].shape[1] == 11
+    assert np.all(obs0[0]["node_features_raw"][:, 6] == 0.0)
+    assert np.all(obs0[0]["node_features_raw"][:, 7] == 0.0)
+
+    # Verify 32-bit packet metadata stored in teammate_intent_beliefs (for nearby connected peers 0..2)
+    tb_01 = env.teammate_intent_beliefs[0].get(1)
+    assert tb_01 is not None
+    assert tb_01["role"] == "SCOUT"
+    assert tb_01["clearance"] == "light"
+    assert "known_free_lvl" in tb_01
+    assert "anomaly_flag" in tb_01
+
+    # Verify time-decayed guidance_confidence clamped [0.2, 1.0]
+    cids0 = sorted(env.topo_managers[0].communities.keys())
+    p_conf = SlowPlan(
+        mode="EXPLORE",
+        target_sequence=[cids0[0]],
+        rendezvous_hub=None,
+        predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False,
+        reason_summary="conf_decay_test",
+        macro_path=[(90.0, 90.0), (150.0, 90.0)],
+        created_step=0,
+        fast_behavior="BACKBONE_FAST",
+        guidance_confidence=0.9,
+    )
+    env.adopt_plan(0, p_conf, step=0)
+    env.last_highbw_sync_step[0] = 0
+    env.step_count = 0
+    b_fresh = env._assemble_single_obs(0)["node_features_raw"][:, 4].copy()
+    env.step_count = 40
+    b_stale = env._assemble_single_obs(0)["node_features_raw"][:, 4].copy()
+    assert float(b_fresh.max()) > 0.0
+    assert float(b_stale.max()) < float(b_fresh.max())
+    assert float(b_stale.max()) >= 0.2 * float(b_fresh.max()) - 1e-5
+
+    # Verify SCOUT physical blockage against HAZARD_HEAVY_ONLY + ReflectionManager blockage_discovered
+    env_blk = FastSlowEnv(
+        n_agent=3,
+        building=b,
+        team_roles=("RELAY", "SCOUT", "HEAVY"),
+        regime="range_25m",
+        seed=5,
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+    )
+    rm.reset()
+    # Place SCOUT (robot 1) just west of heavy_only doorway (158, 160), HEAVY (robot 2) too
+    env_blk.robot_positions[1] = np.array([158, 160], dtype=np.int64)
+    env_blk.robot_positions[2] = np.array([158, 160], dtype=np.int64)
+    for rid in (1, 2):
+        env_blk._scan_and_reveal_local_layers(rid, env_blk.robot_positions[rid])
+        fr = np.zeros((0, 2), dtype=np.int32)
+        env_blk.graph_generators[rid].node_coords = np.array([[158, 160], [184, 160], [140, 160]], dtype=np.int64)
+        env_blk.graph_generators[rid].node_utility = np.zeros(3, dtype=np.float32)
+        env_blk.graph_generators[rid].guidepost = np.zeros((3, 1), dtype=np.float32)
+        env_blk.graph_generators[rid]._rebuild_graph_edges(
+            env_blk.graph_generators[rid].node_coords,
+            env_blk.robot_beliefs[rid],
+            env_blk.graph_generators[rid].graph,
+            max_edge_len=80.0,
+        )
+    obs_blk = env_blk.prepare_step_observations()
+    # Re-apply deterministic synthetic edge across the heavy_only doorway after prepare_step_observations
+    for rid in (1, 2):
+        env_blk.graph_generators[rid].node_coords = np.array([[158, 160], [184, 160], [140, 160]], dtype=np.int64)
+        env_blk.graph_generators[rid].node_utility = np.zeros(3, dtype=np.float32)
+        env_blk.graph_generators[rid].guidepost = np.zeros((3, 1), dtype=np.float32)
+        env_blk.graph_generators[rid]._rebuild_graph_edges(
+            env_blk.graph_generators[rid].node_coords,
+            env_blk.robot_beliefs[rid],
+            env_blk.graph_generators[rid].graph,
+            max_edge_len=80.0,
+        )
+    obs_blk[1]["edge_inputs"][0, 0] = 1
+    obs_blk[2]["edge_inputs"][0, 0] = 1
+    env_blk._last_prepared_obs = obs_blk
+    env_blk.step([0, 0, 0])
+    # SCOUT blocked (stayed at [158, 160]), HEAVY crossed cleanly to [184, 160]!
+    assert tuple(env_blk.robot_positions[1]) == (158, 160)
+    assert tuple(env_blk.robot_positions[2]) == (184, 160)
+    assert env_blk.scout_heavy_only_violations >= 1
+    # Next reflection check delivers blockage_discovered=True to ReflectionManager
+    assert env_blk._pending_blockage_discovered[1] is True
+    assert env_blk._check_event_a_trigger(1, env_blk.topo_managers[1].community_graph, (158.0, 160.0), in_flight=False) is True
+    assert any("Blk" in m or "Blocked" in m for m in rm.get_memories(1))
+
+    # Verify debris slowdown (0.5x for SCOUT/RELAY, 1.0x for HEAVY) & SCOUT 1.25x speed over 4 clear steps
+    env_spd = FastSlowEnv(
+        n_agent=3,
+        building=b,
+        team_roles=("RELAY", "SCOUT", "HEAVY"),
+        regime="ideal",
+        seed=9,
+        enable_lipschitz_portal=False,
+    )
+    # Put all 3 in debris zone (x=126, y=60) and step along x=136 (inside HAZARD_DEBRIS_SLOW)
+    for rid in range(3):
+        env_spd.robot_positions[rid] = np.array([126, 60], dtype=np.int64)
+        env_spd._move_budgets[rid] = 0.0
+        env_spd.graph_generators[rid].node_coords = np.array([[126, 60], [136, 60]], dtype=np.int64)
+        env_spd.graph_generators[rid].node_utility = np.zeros(2, dtype=np.float32)
+        env_spd.graph_generators[rid].guidepost = np.zeros((2, 1), dtype=np.float32)
+        env_spd.graph_generators[rid]._rebuild_graph_edges(
+            env_spd.graph_generators[rid].node_coords, env_spd.robot_beliefs[rid], env_spd.graph_generators[rid].graph
+        )
+    env_spd._last_prepared_obs = [
+        {"edge_inputs": np.array([[1] + [0] * 29], dtype=np.int64), "node_features_raw": np.zeros((2, 11), dtype=np.float32)}
+        for _ in range(3)
+    ]
+    env_spd.step([0, 0, 0])
+    # HEAVY (1.0x) moves immediately in 1 step across debris; SCOUT (0.625x) & RELAY (0.425x) pause!
+    assert tuple(env_spd.robot_positions[2]) == (136, 60)
+    assert tuple(env_spd.robot_positions[0]) == (126, 60)
+    assert tuple(env_spd.robot_positions[1]) == (126, 60)
+
+    # Clear-floor speed: over 4 steps, SCOUT gets 5 hops (1.25x) vs HEAVY 4 hops
+    env_clr = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        team_roles=("SCOUT", "HEAVY"),
+        regime="ideal",
+        seed=12,
+        enable_lipschitz_portal=False,
+    )
+    # Build 8-node clear corridor line y=240, x=40..145 (no debris, no heavy_only)
+    line_coords = np.array([[40 + 15 * k, 240] for k in range(8)], dtype=np.int64)
+    for rid in (0, 1):
+        env_clr._scan_and_reveal_local_layers(rid, np.array([75, 240], dtype=np.int64))
+        env_clr._scan_and_reveal_local_layers(rid, np.array([120, 240], dtype=np.int64))
+        env_clr.robot_positions[rid] = np.array([40, 240], dtype=np.int64)
+        env_clr._move_budgets[rid] = 0.0
+        env_clr.graph_generators[rid].node_coords = line_coords.copy()
+        env_clr.graph_generators[rid].node_utility = np.zeros(len(line_coords), dtype=np.float32)
+        env_clr.graph_generators[rid].guidepost = np.zeros((len(line_coords), 1), dtype=np.float32)
+        env_clr.graph_generators[rid]._rebuild_graph_edges(
+            line_coords, env_clr.robot_beliefs[rid], env_clr.graph_generators[rid].graph, max_edge_len=20.0
+        )
+        env_clr.adopt_plan(
+            rid,
+            SlowPlan(
+                mode="EXPLORE",
+                target_sequence=[0],
+                rendezvous_hub=None,
+                predicted_teammate_cleared=[],
+                switch_to_rdv_after_first_comm=False,
+                reason_summary="spd",
+                macro_path=[(40.0, 240.0), (145.0, 240.0)],
+                created_step=0,
+            ),
+            step=0,
+        )
+    for st in range(4):
+        obs_c = []
+        for rid in (0, 1):
+            env_clr.graph_generators[rid].node_coords = line_coords.copy()
+            env_clr.graph_generators[rid].node_utility = np.zeros(len(line_coords), dtype=np.float32)
+            env_clr.graph_generators[rid].guidepost = np.zeros((len(line_coords), 1), dtype=np.float32)
+            env_clr.graph_generators[rid]._rebuild_graph_edges(
+                line_coords, env_clr.robot_beliefs[rid], env_clr.graph_generators[rid].graph, max_edge_len=20.0
+            )
+            cur_i = env_clr.graph_generators[rid].find_closest_index_from_coords(
+                line_coords.astype(float), env_clr.robot_positions[rid].astype(float)
+            )
+            nxt_i = min(len(line_coords) - 1, cur_i + 1)
+            obs_c.append({"edge_inputs": np.array([[nxt_i] + [cur_i] * 29], dtype=np.int64), "node_features_raw": np.zeros((len(line_coords), 11), dtype=np.float32)})
+        env_clr._last_prepared_obs = obs_c
+        env_clr.step([0, 0])
+    # After 4 steps on clear ground: SCOUT advanced 5 hops (40 + 5*15 = 115), HEAVY advanced 4 hops (40 + 4*15 = 100)
+    assert int(env_clr.robot_positions[0][0]) == 115
+    assert int(env_clr.robot_positions[1][0]) == 100
+
+
+def test_task5_strict_per_robot_closure_check_done():
+    from env.fs_env import FastSlowEnv
+    from model.attention_net import AttentionPolicyNet
+
+    gt = np.full((180, 180), 255, dtype=np.int32)
+    gt[0:2, :] = 1
+    gt[-2:, :] = 1
+    gt[:, 0:2] = 1
+    gt[:, -2:] = 1
+
+    env = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt,
+        start_position=(40, 40),
+        regime="range_8m_blackout30",
+        max_steps=40,
+        seed=42,
+        done_explored_thresh=0.95,
+        enable_lipschitz_portal=False,
+    )
+    # Robots 0, 1, 2 collectively cover >= 96% of gt free space (team_union >= 0.96),
+    # while robot 3 sits disconnected with < 50% individual belief!
+    for rid in (0, 1, 2):
+        env.robot_beliefs[rid][2:178, 2:178] = 255
+        env.self_only_beliefs[rid][2:178, 2:178] = 255
+    env._team_union_belief[2:178, 2:178] = 255
+    env.robot_beliefs[3][:] = 127
+    env.robot_beliefs[3][2:80, 2:80] = 255
+    env.self_only_beliefs[3][:] = 127
+    env.self_only_beliefs[3][2:80, 2:80] = 255
+    env.robot_positions[0] = np.array([40, 40], dtype=np.int64)
+    env.robot_positions[1] = np.array([45, 40], dtype=np.int64)
+    env.robot_positions[2] = np.array([40, 45], dtype=np.int64)
+    env.robot_positions[3] = np.array([150, 150], dtype=np.int64)
+
+    env.prepare_step_observations()
+    _, done_partial, info_partial = env.step([0, 0, 0, 0])
+    assert info_partial["explored_rate"] >= 0.96
+    assert info_partial["min_ind_explored_rate"] < 0.95
+    assert done_partial is False
+    assert env.done is False
+    assert info_partial["success"] is False
+    assert info_partial["all_merged_success_rate"] == 0.0
+
+    # Also verify run_episode term_done == 0 when team_union >= 0.96 but min_ind < 0.95
+    env_re = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt,
+        start_position=(40, 40),
+        regime="range_8m_blackout30",
+        max_steps=2,
+        seed=42,
+        done_explored_thresh=0.95,
+        enable_lipschitz_portal=False,
+    )
+    for rid in (0, 1, 2):
+        env_re.robot_beliefs[rid][2:178, 2:178] = 255
+        env_re.self_only_beliefs[rid][2:178, 2:178] = 255
+    env_re._team_union_belief[2:178, 2:178] = 255
+    env_re.robot_beliefs[3][:] = 127
+    env_re.robot_beliefs[3][100:178, 100:178] = 255
+    env_re.self_only_beliefs[3][:] = 127
+    env_re.self_only_beliefs[3][100:178, 100:178] = 255
+    env_re.robot_positions[3] = np.array([150, 150], dtype=np.int64)
+    env_re.graph_generators[3].initialize_graph(
+        env_re.robot_positions[3],
+        env_re.robot_beliefs[3],
+        np.zeros((0, 2), dtype=np.int32),
+    )
+    out_re = env_re.run_episode(policy_net=AttentionPolicyNet(), greedy=True, collect_experience=True)
+    assert out_re["metrics"]["success"] is False
+    assert out_re["metrics"]["explored_rate"] >= 0.96
+    assert all(float(t.item()) == 0.0 for t in out_re["buffer"][10])
+
+    # Now bring robot 3 within HIGH_BW range (<= 32 px) of robot 0 -> all merged beliefs reach >= 0.95
+    env.robot_positions[3] = env.robot_positions[0].copy()
+    env.prepare_step_observations()
+    _, done_full, info_full = env.step([0, 0, 0, 0])
+    assert info_full["min_ind_explored_rate"] >= 0.95
+    assert done_full is True
+    assert env.done is True
+    assert info_full["success"] is True
+    assert info_full["all_merged_success_rate"] == 1.0
+    assert info_full["steps_to_full_merge"] in (1, 2)
+
 
 

@@ -34,7 +34,7 @@ from config.fs_config import (
 )
 from env.fs_env import FastSlowEnv, _find_frontiers_downsampled
 from env.graph_generator import FSGraphGenerator
-from model.attention_net import AttentionPolicyNet
+from model.attention_net import AttentionPolicyNet, warm_start_from_ir2_checkpoint
 from planner.mock_slow_planner import MockSlowPlanner, SlowPlan
 from train_and_eval.reward_shaper import RewardShaper, greedy_nn_2opt
 
@@ -101,7 +101,7 @@ def test_fs_graph_generator_8dim_features_b_field_and_i_rdv():
         mode="EXPLORE",
         reset_macro_cursor=True,
     )
-    assert feats_exp.ndim == 2 and feats_exp.shape[1] == NODE_INPUT_DIM == 8
+    assert feats_exp.ndim == 2 and feats_exp.shape[1] == NODE_INPUT_DIM == 11
     assert feats_exp.dtype == np.float32
     assert np.isfinite(feats_exp).all()
 
@@ -330,6 +330,66 @@ def test_reward_shaper_deviation_penalty_exact_formula():
     r_sat, _ = shaper.compute_deviation_penalty((400.0, 100.0), (100.0, 100.0), d_n=d_n)
     expected_sat = -(math.exp(2.0) - 1.0) / (math.e - 1.0)
     assert r_sat == pytest.approx(expected_sat, rel=1e-6)
+
+
+def test_reward_shaper_behavior_and_hazard_terms():
+    from graph import Graph
+
+    g = Graph()
+    for u in ((20, 20), (60, 20), (20, 60)):
+        g.add_node(u)
+    g.add_edge((20, 20), (60, 20), 40.0)
+    g.add_edge((60, 20), (20, 20), 40.0)
+    g.add_edge((20, 20), (20, 60), 40.0)
+    g.add_edge((20, 60), (20, 20), 40.0)
+    coords = np.array([[20, 20], [60, 20], [20, 60]], dtype=np.float64)
+
+    shaper = RewardShaper()
+    r_base, _ = shaper.compute_step_reward(
+        (20, 20), (60, 20), 40.0, 80, 4, g, coords, mode="EXPLORE", rendezvous_pos=(60, 20)
+    )
+    r_backbone, info_bb = shaper.compute_step_reward(
+        (20, 20),
+        (60, 20),
+        40.0,
+        80,
+        4,
+        g,
+        coords,
+        mode="EXPLORE",
+        fast_behavior="BACKBONE_FAST",
+        zone_priority_gain=1.0,
+        exit_degree_bonus=1.0,
+    )
+    assert info_bb["r_behavior"] > 0.0
+    assert r_backbone > r_base
+
+    r_thorough, info_th = shaper.compute_step_reward(
+        (20, 20),
+        (60, 20),
+        40.0,
+        80,
+        10,
+        g,
+        coords,
+        mode="CLOSURE_RDV",
+        rendezvous_pos=(60, 20),
+        delta_m_synced_cells=4000,
+        fast_behavior="THOROUGH_CLOSURE",
+        zone_priority_gain=0.5,
+    )
+    assert info_th["r_behavior"] > 0.0
+    assert info_th["r_rdv"] > 0.0
+
+    r_safe, info_safe = shaper.compute_step_reward(
+        (20, 20), (60, 20), 40.0, 80, 4, g, coords, mode="EXPLORE", entered_heavy_hazard=False
+    )
+    r_haz, info_haz = shaper.compute_step_reward(
+        (20, 20), (60, 20), 40.0, 80, 4, g, coords, mode="EXPLORE", entered_heavy_hazard=True
+    )
+    assert info_safe["r_hazard"] == 0.0
+    assert info_haz["r_hazard"] < 0.0
+    assert r_haz < r_safe
 
 
 def test_reward_shaper_lipschitz_portal_and_b_reset():
@@ -572,7 +632,7 @@ def test_rl_training_log_and_checkpoint_loading():
     for fname in ("checkpoint.pth", "checkpoint_best.pth"):
         ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", fname)
         assert os.path.exists(ckpt_path), f"Missing checkpoint: {ckpt_path}"
-        ckpt = torch.load(ckpt_path, map_location="cpu")
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         assert "policy_model" in ckpt
         net = AttentionPolicyNet(
             node_input_dim=NODE_INPUT_DIM,
@@ -581,7 +641,11 @@ def test_rl_training_log_and_checkpoint_loading():
             k_size=K_SIZE,
             max_teammates=MAX_TEAMMATES,
         )
-        net.load_state_dict(ckpt["policy_model"])
+        src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
+        if src_dim == NODE_INPUT_DIM:
+            net.load_state_dict(ckpt["policy_model"])
+        else:
+            warm_start_from_ir2_checkpoint(net, ir2_checkpoint_path=ckpt_path, map_location="cpu")
         net.eval()
 
 
@@ -593,7 +657,7 @@ def test_directed_long_range_guidance_corridor_decoy():
     # Use the latest fine-tuned Fast-RL checkpoint (ep 570, mean_exp25=0.7456)
     ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,
         embedding_dim=EMBEDDING_DIM,
@@ -601,7 +665,11 @@ def test_directed_long_range_guidance_corridor_decoy():
         k_size=K_SIZE,
         max_teammates=MAX_TEAMMATES,
     )
-    net.load_state_dict(ckpt["policy_model"])
+    src_dim = int(ckpt["policy_model"]["graph_encoder.initial_embedding.weight"].shape[1])
+    if src_dim == NODE_INPUT_DIM:
+        net.load_state_dict(ckpt["policy_model"])
+    else:
+        warm_start_from_ir2_checkpoint(net, ir2_checkpoint_path=ckpt_path, map_location="cpu")
     net.eval()
 
     gt, _, start_xy, target_xy = _build_corridor_decoy_map(480)

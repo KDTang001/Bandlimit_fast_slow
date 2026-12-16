@@ -9,7 +9,7 @@ from typing import Dict, Optional, Tuple
 # ---------------------------------------------------------------------------
 PX_PER_M: float = 4.0
 
-NODE_INPUT_DIM: int = 8
+NODE_INPUT_DIM: int = 11
 SEMANTIC_NODE_INPUT_DIM: int = 11
 EMBEDDING_DIM: int = 128
 CO_FEATURE_DIM: int = 32

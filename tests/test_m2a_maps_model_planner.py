@@ -18,6 +18,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from config.fs_config import NODE_INPUT_DIM
 from maps.dungeon_generator import (
     FREE_VAL,
     START_VAL,
@@ -83,9 +84,15 @@ def test_verify_map_bfs_rejects_invalid_and_disconnected_maps():
 # 2. model/attention_net.py Black-Box Tests
 # ---------------------------------------------------------------------------
 
-def _make_dummy_graph_tensors(bsz: int = 2, n_nodes: int = 16, k_size: int = 30, n_tm: int = 5):
+def _make_dummy_graph_tensors(
+    bsz: int = 2,
+    n_nodes: int = 16,
+    k_size: int = 30,
+    n_tm: int = 5,
+    node_input_dim: int = NODE_INPUT_DIM,
+):
     torch.manual_seed(0)
-    node_inputs = torch.randn(bsz, n_nodes, 8)
+    node_inputs = torch.randn(bsz, n_nodes, node_input_dim)
     edge_inputs = torch.zeros(bsz, 1, k_size, dtype=torch.long)
     edge_padding_mask = torch.ones(bsz, 1, k_size, dtype=torch.long)
     for b in range(bsz):
@@ -101,8 +108,12 @@ def _make_dummy_graph_tensors(bsz: int = 2, n_nodes: int = 16, k_size: int = 30,
 
 
 def test_attention_policy_and_q_net_forward_split_and_fco_bounds():
-    policy = AttentionPolicyNet(node_input_dim=8, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5)
-    qnet = AttentionQNet(node_input_dim=8, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5)
+    policy = AttentionPolicyNet(
+        node_input_dim=NODE_INPUT_DIM, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5
+    )
+    qnet = AttentionQNet(
+        node_input_dim=NODE_INPUT_DIM, embedding_dim=128, co_feature_dim=32, k_size=30, max_teammates=5
+    )
     policy.eval()
     qnet.eval()
 

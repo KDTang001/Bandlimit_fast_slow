@@ -1,7 +1,8 @@
 """Communication-aware Attention Policy and Q Networks for Fast-Slow MARL.
 
 Supports:
-- 8-dim extended node features: [dx, dy, visited, u, b, e, s, I_RDV]
+- 8-dim / 11-dim extended node features:
+  [dx, dy, visited, u, b, e, s, I_RDV, (zone_priority, fast_behavior, rf_risk)]
 - 6-layer Transformer GraphEncoder + 1-layer SelfStateDecoder
 - Bounded [-1, 1] collaborative feature encoding (encode_coop_feature) for DDCL
 - Permutation-invariant CooperativeDecoder with fixed max_teammates padding and
@@ -17,6 +18,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+
+from config.fs_config import NODE_INPUT_DIM
 
 
 class SingleHeadAttention(nn.Module):
@@ -240,7 +243,7 @@ class Decoder(nn.Module):
 
 
 class GraphEncoder(nn.Module):
-    def __init__(self, node_input_dim: int = 8, embedding_dim: int = 128, n_head: int = 8, n_layer: int = 6):
+    def __init__(self, node_input_dim: int = NODE_INPUT_DIM, embedding_dim: int = 128, n_head: int = 8, n_layer: int = 6):
         super().__init__()
         self.initial_embedding = nn.Linear(node_input_dim, embedding_dim)
         self.encoder = Encoder(embedding_dim=embedding_dim, n_head=n_head, n_layer=n_layer)
@@ -377,7 +380,7 @@ def _normalize_edge_mask(
 class AttentionPolicyNet(nn.Module):
     def __init__(
         self,
-        node_input_dim: int = 8,
+        node_input_dim: int = NODE_INPUT_DIM,
         embedding_dim: int = 128,
         co_feature_dim: int = 32,
         k_size: int = 30,
@@ -500,7 +503,7 @@ class AttentionPolicyNet(nn.Module):
 class AttentionQNet(nn.Module):
     def __init__(
         self,
-        node_input_dim: int = 8,
+        node_input_dim: int = NODE_INPUT_DIM,
         embedding_dim: int = 128,
         co_feature_dim: int = 32,
         k_size: int = 30,
@@ -598,29 +601,74 @@ def _transfer_ir2_backbone(
     src_sd: Dict[str, torch.Tensor],
     policy_src_sd: Optional[Dict[str, torch.Tensor]] = None,
     map_surplus_col: bool = False,
-) -> Dict[str, int]:
-    """Transfer pretrained IR2 6-dim backbone weights into 8-dim AttentionPolicyNet / AttentionQNet.
+) -> Dict[str, Any]:
+    """Transfer pretrained 6-dim IR2 or 8-dim FS v1 weights into 11-dim AttentionPolicyNet / AttentionQNet.
 
-    Exact input feature column permutation:
-      IR2 6-dim : [0:x, 1:y, 2:u, 3:rdv_util, 4:guidepost, 5:occupied]
-      FS  8-dim : [0:dx, 1:dy, 2:visited, 3:u, 4:b, 5:e, 6:s, 7:I_RDV]
-
-    New cross-scale guidance channels (b, s [unless map_surplus_col=True], I_RDV) are
-    strictly zero-initialized, initial_embedding.bias is shifted by +0.5*(w_x + w_y) to
-    compensate for relative (dx, dy) centering vs IR2's [0, 1] absolute coordinates, and
-    cooperative_decoder's residual output projections (w_out, feedForward[2]) are zero-
-    initialized so step-0 forward behavior preserves native IR2 exploration exactly while
-    allowing immediate non-zero gradients into all new branches.
+    Supports:
+      1. FS v1/v2 hierarchical checkpoints (`graph_encoder.initial_embedding.weight`, e.g. 8 -> 11):
+         Slices `initial_embedding.weight[:, :src_dim]`, zero-initializes `[src_dim:]`, and
+         transfers all matching backbone, SelfStateDecoder, coop_feature_encoder,
+         CooperativeDecoder, pointer, and Q-head weights verbatim.
+      2. Native IR2 flat 6-dim checkpoints (`initial_embedding.weight`):
+         Maps `[0:x, 1:y, 2:u, 3:rdv_util, 4:guidepost, 5:occupied]` ->
+         `[0:dx, 1:dy, 2:visited, 3:u, 4:b(=0), 5:e, 6:s, 7:I_RDV(=0), 8..10(=0)]`,
+         shifts `initial_embedding.bias` by `+0.5*(w_x + w_y)`, and zero-initializes
+         CooperativeDecoder residual output projections for exact step-0 logit identity.
     """
     copied = 0
     zeroed = 0
 
     with torch.no_grad():
-        # 1. initial_embedding: (128, 6) -> (128, 8) with exact column permutation
-        w_src = src_sd["initial_embedding.weight"]
-        b_src = src_sd["initial_embedding.bias"]
         w_dst = target_net.graph_encoder.initial_embedding.weight
         b_dst = target_net.graph_encoder.initial_embedding.bias
+        dst_dim = int(w_dst.shape[1])
+
+        if "graph_encoder.initial_embedding.weight" in src_sd:
+            w_src = src_sd["graph_encoder.initial_embedding.weight"]
+            b_src = src_sd["graph_encoder.initial_embedding.bias"]
+            src_dim = int(w_src.shape[1])
+            if src_dim > dst_dim:
+                raise ValueError(
+                    f"Cannot lift {src_dim}-dim checkpoint into smaller {dst_dim}-dim network"
+                )
+            w_dst.zero_()
+            w_dst[:, :src_dim].copy_(w_src)
+            b_dst.copy_(b_src)
+            copied += 2
+
+            dst_sd = target_net.state_dict()
+            for k, dst_t in dst_sd.items():
+                if k in (
+                    "graph_encoder.initial_embedding.weight",
+                    "graph_encoder.initial_embedding.bias",
+                ):
+                    continue
+                if k in src_sd and src_sd[k].shape == dst_t.shape:
+                    dst_t.copy_(src_sd[k])
+                    copied += 1
+
+            return {
+                "copied_tensors": copied,
+                "zeroed_residual_tensors": zeroed,
+                "src_input_dim": src_dim,
+                "dst_input_dim": dst_dim,
+                "source_format": "fs",
+            }
+
+        if "initial_embedding.weight" not in src_sd:
+            raise KeyError(
+                "Unsupported checkpoint format: expected 'initial_embedding.weight' or "
+                "'graph_encoder.initial_embedding.weight'"
+            )
+
+        # 1. Native IR2 initial_embedding: (128, 6) -> (128, 8|11) with exact column permutation
+        w_src = src_sd["initial_embedding.weight"]
+        b_src = src_sd["initial_embedding.bias"]
+        src_dim = int(w_src.shape[1])
+        if src_dim > dst_dim or dst_dim < 6:
+            raise ValueError(
+                f"Cannot lift {src_dim}-dim IR2 checkpoint into {dst_dim}-dim network"
+            )
 
         w_dst.zero_()
         w_dst[:, 0].copy_(w_src[:, 0])  # dx <- x
@@ -631,8 +679,9 @@ def _transfer_ir2_backbone(
         w_dst[:, 5].copy_(w_src[:, 5])  # e <- occupied
         if map_surplus_col:
             w_dst[:, 6].copy_(w_src[:, 3])  # optional s <- rdv_util
-        # col 7 (I_RDV): strictly zero-initialized
-        b_dst.copy_(b_src + 0.5 * w_src[:, 0] + 0.5 * w_src[:, 1])
+        # col 7 (I_RDV) and cols 8..dst_dim-1: strictly zero-initialized
+        b_shift = b_src.double() + 0.5 * w_src[:, 0].double() + 0.5 * w_src[:, 1].double()
+        b_dst.copy_(b_shift.to(dtype=b_dst.dtype))
         copied += 2
 
         # 2. 6-layer GraphEncoder Transformer backbone: encoder.* -> graph_encoder.encoder.*
@@ -672,7 +721,13 @@ def _transfer_ir2_backbone(
             layer.feedForward[2].bias.zero_()
             zeroed += 3
 
-    return {"copied_tensors": copied, "zeroed_residual_tensors": zeroed}
+    return {
+        "copied_tensors": copied,
+        "zeroed_residual_tensors": zeroed,
+        "src_input_dim": src_dim,
+        "dst_input_dim": dst_dim,
+        "source_format": "ir2",
+    }
 
 
 def warm_start_from_ir2_checkpoint(
@@ -683,17 +738,21 @@ def warm_start_from_ir2_checkpoint(
     map_location: Union[str, torch.device] = "cpu",
     map_surplus_col: bool = False,
 ) -> Dict[str, Any]:
-    """Warm-start Bandlimit_fast_slow AttentionPolicyNet (+ Q-nets) from pretrained IR2 checkpoint."""
+    """Warm-start Bandlimit_fast_slow AttentionPolicyNet (+ Q-nets) from 6-dim IR2 or 8-dim FS checkpoint."""
     ckpt = torch.load(ir2_checkpoint_path, map_location=map_location, weights_only=False)
     policy_sd = ckpt["policy_model"]
+    pol_stats = _transfer_ir2_backbone(
+        policy_net, policy_sd, policy_src_sd=policy_sd, map_surplus_col=map_surplus_col
+    )
     stats: Dict[str, Any] = {
         "source_path": str(ir2_checkpoint_path),
         "source_episode": int(ckpt.get("episode", 0)),
         "map_surplus_col": bool(map_surplus_col),
+        "src_input_dim": int(pol_stats["src_input_dim"]),
+        "dst_input_dim": int(pol_stats["dst_input_dim"]),
+        "source_format": str(pol_stats["source_format"]),
+        "policy": pol_stats,
     }
-    stats["policy"] = _transfer_ir2_backbone(
-        policy_net, policy_sd, policy_src_sd=policy_sd, map_surplus_col=map_surplus_col
-    )
     if q_net1 is not None and "q_net1_model" in ckpt:
         stats["q_net1"] = _transfer_ir2_backbone(
             q_net1, ckpt["q_net1_model"], policy_src_sd=policy_sd, map_surplus_col=map_surplus_col

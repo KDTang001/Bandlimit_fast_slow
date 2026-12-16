@@ -20,7 +20,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from config.fs_config import FSConfig
+from config.fs_config import NODE_INPUT_DIM, FSConfig
 from env.comm_channel import (
     decode_packet,
     dequantize_ddcl,
@@ -151,6 +151,120 @@ def test_probe1_zero_gods_eye_bit_identical_during_blackout():
     obs_a1 = env_a.prepare_step_observations()
     obs_b1 = env_b.prepare_step_observations()
     assert np.array_equal(env_a.robot_beliefs[0], env_b.robot_beliefs[0])
+    assert np.array_equal(obs_a1[0]["node_features_raw"], obs_b1[0]["node_features_raw"])
+
+
+def test_probe1_procthor_unscanned_room_hazard_shield_invariance():
+    """Strengthened Probe 1: ProcTHOR unscanned room_type/hazard/rf_shield & GT mutations leave robot 0 bit-identical."""
+    from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
+    from maps.procthor_adapter import (
+        HAZARD_DEBRIS_SLOW,
+        HAZARD_HEAVY_ONLY,
+        ROOM_TYPE_IDS,
+        ProcTHORBuilding,
+    )
+
+    h, w = 360, 360
+    def _build_procthor_variant(mutate_unscanned: bool) -> ProcTHORBuilding:
+        occ = np.full((h, w), WALL_VAL, dtype=np.uint8)
+        occ[20:340, 20:340] = FREE_VAL
+        occ[68:93, 68:93] = START_VAL
+        # Scanned divider wall only on far east (unscanned from (80,80))
+        room = np.full((h, w), ROOM_TYPE_IDS["CORRIDOR"], dtype=np.uint8)
+        room[occ == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+        rf = np.zeros((h, w), dtype=np.float32)
+        hz = np.zeros((h, w), dtype=np.uint8)
+        if mutate_unscanned:
+            # Flip far unobserved quadrant (r > 180px from (80, 80))
+            yy, xx = np.ogrid[:h, :w]
+            far = ((xx - 80.0) ** 2 + (yy - 80.0) ** 2) > (175.0 ** 2)
+            far_free = far & (occ == FREE_VAL)
+            occ[far_free & ((xx % 20) < 6)] = WALL_VAL
+            room[far_free] = ROOM_TYPE_IDS["UTILITY_STORAGE"]
+            rf[far_free] = 7.5
+            hz[far_free] = HAZARD_HEAVY_ONLY
+            hz[far & ((yy % 30) == 0) & (occ == FREE_VAL)] = HAZARD_DEBRIS_SLOW
+        return ProcTHORBuilding(
+            house_id="probe1_syn",
+            split="test",
+            occupancy=occ,
+            room_type_grid=room,
+            rf_shield_grid=rf,
+            hazard_grid=hz,
+            start_position=(80, 80),
+            num_rooms=4,
+            map_h=h,
+            map_w=w,
+        )
+
+    cfg = FSConfig.for_regime("range_8m_blackout30")
+    env_a = FastSlowEnv(
+        n_agent=4,
+        building=_build_procthor_variant(False),
+        team_roles=("RELAY", "SCOUT", "SCOUT", "HEAVY"),
+        regime="range_8m_blackout30",
+        fs_config=cfg,
+        mission_directive="B",
+        seed=321,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    env_b = FastSlowEnv(
+        n_agent=4,
+        building=_build_procthor_variant(True),
+        team_roles=("RELAY", "SCOUT", "SCOUT", "HEAVY"),
+        regime="range_8m_blackout30",
+        fs_config=cfg,
+        mission_directive="B",
+        seed=321,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+
+    for e in (env_a, env_b):
+        for k in (1, 2, 3):
+            e.robot_positions[k] = np.array([300, 300], dtype=np.int64)
+            e.teammate_known_positions[0][k] = None
+        e.teammate_intent_beliefs[0].clear()
+
+    obs_a0 = env_a.prepare_step_observations()
+    obs_b0 = env_b.prepare_step_observations()
+
+    assert np.array_equal(env_a.known_room_grids[0], env_b.known_room_grids[0])
+    assert np.array_equal(env_a.known_shield_grids[0], env_b.known_shield_grids[0])
+    assert np.array_equal(env_a.known_hazard_grids[0], env_b.known_hazard_grids[0])
+    assert np.array_equal(obs_a0[0]["node_features_raw"], obs_b0[0]["node_features_raw"])
+    assert np.array_equal(obs_a0[0]["node_inputs"], obs_b0[0]["node_inputs"])
+    assert np.array_equal(obs_a0[0]["edge_inputs"], obs_b0[0]["edge_inputs"])
+    assert np.array_equal(obs_a0[0]["edge_mask"], obs_b0[0]["edge_mask"])
+
+    tm_a, tm_b = env_a.topo_managers[0], env_b.topo_managers[0]
+    assert sorted(tm_a.communities.keys()) == sorted(tm_b.communities.keys())
+    for cid, ca in tm_a.communities.items():
+        cb = tm_b.communities[cid]
+        assert ca.dominant_room_type == cb.dominant_room_type
+        assert ca.has_heavy_only == cb.has_heavy_only
+        assert ca.has_debris == cb.has_debris
+        assert ca.mean_rf_shield == cb.mean_rf_shield
+
+    planner = LLMSlowPlanner()
+    try:
+        st_a = {"robot_id": 0, "role": "RELAY", "curr_cid": None, "own_pos": tuple(env_a.robot_positions[0]), "mode": "EXPLORE", "step": 0}
+        st_b = {"robot_id": 0, "role": "RELAY", "curr_cid": None, "own_pos": tuple(env_b.robot_positions[0]), "mode": "EXPLORE", "step": 0}
+        assert planner.build_messages(st_a, tm_a.community_graph, [], []) == planner.build_messages(
+            st_b, tm_b.community_graph, [], []
+        )
+    finally:
+        planner.close()
+
+    acts = [int(np.flatnonzero(obs_a0[i]["edge_padding_mask"].reshape(-1) == 0)[0]) for i in range(4)]
+    env_a.step(acts)
+    env_b.step(acts)
+    obs_a1 = env_a.prepare_step_observations()
+    obs_b1 = env_b.prepare_step_observations()
+    assert np.array_equal(env_a.robot_beliefs[0], env_b.robot_beliefs[0])
+    assert np.array_equal(env_a.known_room_grids[0], env_b.known_room_grids[0])
+    assert np.array_equal(env_a.known_hazard_grids[0], env_b.known_hazard_grids[0])
     assert np.array_equal(obs_a1[0]["node_features_raw"], obs_b1[0]["node_features_raw"])
 
 
@@ -472,7 +586,7 @@ def test_probe4_lipschitz_rho_threshold_and_degenerate_graphs():
     net = AttentionPolicyNet()
     net.eval()
     n_nodes, k_size = 12, 30
-    node_in = torch.randn(1, n_nodes, 8)
+    node_in = torch.randn(1, n_nodes, NODE_INPUT_DIM)
     edge_in = torch.zeros(1, k_size, 1, dtype=torch.long)
     edge_in[0, :n_nodes, 0] = torch.arange(n_nodes)
     cur_idx = torch.tensor([[[0]]], dtype=torch.long)
@@ -583,14 +697,14 @@ def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
 
 
 def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
-    """Verify RDV stability when hub frontier_count==0, ideal exclusion, and sync/15-step exits."""
+    """Verify zero mode overrides, ideal exclusion, RDV exits, and CLOSURE_RDV multi-peer continuity."""
     from planner.mock_slow_planner import SlowPlan
 
     hybrid_maps = sorted(glob.glob(os.path.join(PROJECT_ROOT, "DungeonMaps", "test", "hybrid", "*.png")))
     assert hybrid_maps
     map_path = hybrid_maps[0]
 
-    # (a) Hub frontier_count == 0 stability over steps 1..14 and max 15-step exit
+    # (a) Zero Python cooldown/surplus mode override + Hub frontier_count == 0 stability + max 15-step RDV exit
     cfg_25 = FSConfig.for_regime("range_25m")
     env = FastSlowEnv(
         map_path=map_path,
@@ -613,11 +727,13 @@ def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
     tm0 = env.topo_managers[0]
     hub_cid = sorted(tm0.communities.keys())[0]
     tm0.communities[hub_cid].frontier_count = 0
-    env.unsynced_cells[0] = int(env.map_area * 0.05)
+    # Zero unsynced_cells and recent last_rdv_step (< 50 steps) must NOT suppress planner's RENDEZVOUS mode
+    env.unsynced_cells[0] = 0
+    env.last_rdv_step[0] = -5
     env.teammate_intent_beliefs[0][1] = {
         "robot_id": 1,
         "matched_cid": hub_cid,
-        "unsynced_gain_lvl": 5,
+        "unsynced_gain_lvl": 0,
         "target_coord": tuple(tm0.communities[hub_cid].centroid),
     }
 
@@ -629,13 +745,14 @@ def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
             rendezvous_hub=hub_cid,
             predicted_teammate_cleared=[],
             switch_to_rdv_after_first_comm=False,
-            reason_summary="probe_rdv",
+            reason_summary="probe_rdv_no_override",
             macro_path=[tuple(tm0.communities[hub_cid].centroid)],
             created_step=0,
         ),
         step=0,
     )
     assert env.current_plans[0].mode == "RENDEZVOUS"
+    assert env.i_rdv[0] == 1.0
 
     for st in range(1, 15):
         env.step_count = st
@@ -646,6 +763,7 @@ def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
     env.step_count = 15
     env._update_communities_and_slow_plans()
     assert env.current_plans[0].mode == "EXPLORE"
+    assert env.i_rdv[0] == 0.0
     assert any(e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "max_rdv_steps" for e in env.events_log)
 
     # (b) ideal regime exclusion
@@ -726,6 +844,116 @@ def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
         e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "highbw_sync_complete"
         for e in env_sync.events_log
     )
+
+    # (d) CLOSURE_RDV multi-peer closure continuity + 20-step missed_rdv_timeout Event B + hub rotation
+    gt_open = np.full((360, 360), 255, dtype=np.int32)
+    gt_open[0:2, :] = 1
+    gt_open[-2:, :] = 1
+    gt_open[:, 0:2] = 1
+    gt_open[:, -2:] = 1
+    # 4 quadrants with wide 60px doorways so TopoCommunityManager yields distinct NW/NE/SE/SW hubs
+    gt_open[178:182, :140] = 1
+    gt_open[178:182, 220:] = 1
+    gt_open[:140, 178:182] = 1
+    gt_open[220:, 178:182] = 1
+    rm_cls = ReflectionManager(memory_maxlen=5, window_size=10)
+    env_cls = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt_open,
+        start_position=(50, 50),
+        regime="range_25m",
+        fs_config=cfg_25,
+        seed=77,
+        reflection_manager=rm_cls,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    # Robot 0 already cleared all its belief (no frontiers) across all 4 quadrants except peers 1, 2, 3
+    env_cls.robot_beliefs[0] = gt_open.astype(np.uint8)
+    env_cls.self_only_beliefs[0] = gt_open.astype(np.uint8)
+    env_cls.frontiers[0] = np.zeros((0, 2), dtype=np.int32)
+    for vp in ((50, 50), (280, 50), (300, 300), (50, 310)):
+        env_cls.graph_generators[0].update_decentralized_graph(
+            own_pos=np.array(vp, dtype=np.int64),
+            robot_belief=env_cls.robot_beliefs[0],
+            frontiers=env_cls.frontiers[0],
+            known_teammate_positions=[],
+            step=0,
+        )
+    env_cls.robot_positions[0] = np.array([50, 50], dtype=np.int64)
+    env_cls.robot_positions[1] = np.array([280, 50], dtype=np.int64)
+    env_cls.robot_positions[2] = np.array([300, 300], dtype=np.int64)
+    env_cls.robot_positions[3] = np.array([50, 310], dtype=np.int64)
+    env_cls.prepare_step_observations()
+
+    cids_cls = sorted(env_cls.topo_managers[0].communities.keys())
+    assert len(cids_cls) >= 3
+    cid_p1 = min(cids_cls, key=lambda c: math.hypot(env_cls.topo_managers[0].communities[c].centroid[0] - 280, env_cls.topo_managers[0].communities[c].centroid[1] - 50))
+    cid_p2 = min(cids_cls, key=lambda c: math.hypot(env_cls.topo_managers[0].communities[c].centroid[0] - 300, env_cls.topo_managers[0].communities[c].centroid[1] - 300))
+    cid_p3 = min(cids_cls, key=lambda c: math.hypot(env_cls.topo_managers[0].communities[c].centroid[0] - 50, env_cls.topo_managers[0].communities[c].centroid[1] - 310))
+    assert len({cid_p1, cid_p2, cid_p3}) >= 2
+    env_cls.teammate_intent_beliefs[0][1] = {"robot_id": 1, "matched_cid": cid_p1, "unsynced_gain_lvl": 6, "known_free_lvl": 15, "target_coord": (280.0, 50.0), "last_comm_step": 0}
+    env_cls.teammate_intent_beliefs[0][2] = {"robot_id": 2, "matched_cid": cid_p2, "unsynced_gain_lvl": 7, "known_free_lvl": 18, "target_coord": (300.0, 300.0), "last_comm_step": 0}
+    env_cls.teammate_intent_beliefs[0][3] = {"robot_id": 3, "matched_cid": cid_p3, "unsynced_gain_lvl": 8, "known_free_lvl": 19, "target_coord": (50.0, 310.0), "last_comm_step": 0}
+    for k in (1, 2, 3):
+        env_cls.pair_unsynced[0, k] = True
+
+    env_cls.adopt_plan(
+        0,
+        SlowPlan(
+            mode="CLOSURE_RDV",
+            target_sequence=[cid_p1],
+            rendezvous_hub=cid_p1,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="closure_multi_peer",
+            macro_path=[tuple(env_cls.topo_managers[0].communities[cid_p1].centroid)],
+            created_step=1,
+            fast_behavior="THOROUGH_CLOSURE",
+        ),
+        step=1,
+    )
+    assert env_cls.current_plans[0].mode == "CLOSURE_RDV"
+    assert env_cls.i_rdv[0] == 1.0
+
+    # Meet ONLY teammate 1 in HIGH_BW while teammates 2 & 3 stay far away and un-synced:
+    # Robot 0 MUST NOT exit CLOSURE_RDV to EXPLORE!
+    env_cls.step_count = 2
+    env_cls.robot_positions[1] = np.array([55, 50], dtype=np.int64)
+    obs_after_1 = env_cls.prepare_step_observations()
+    assert len(env_cls.frontiers[0]) == 0
+    assert env_cls.current_plans[0].mode == "CLOSURE_RDV"
+    assert env_cls.i_rdv[0] == 1.0
+    assert env_cls.current_plans[0].rendezvous_hub != cid_p1
+    assert float(obs_after_1[0]["node_features_raw"][:, 6].max()) > 0.0
+    assert np.all(obs_after_1[0]["node_features_raw"][:, 7] == 1.0)
+
+    # Move robot 1 away and advance 20 steps without any sync -> triggers missed_rdv_timeout Event B + hub rotation!
+    hub_before_rot = env_cls.current_plans[0].rendezvous_hub
+    env_cls.robot_positions[1] = np.array([280, 50], dtype=np.int64)
+    for st in range(3, 24):
+        env_cls.step_count = st
+        env_cls.prepare_step_observations()
+        assert env_cls.current_plans[0].mode == "CLOSURE_RDV"
+
+    assert any(
+        ev.get("event") == "closure_rdv_hub_rotated" for ev in env_cls.events_log
+    ), "Expected CLOSURE_RDV hub rotation after 20-step no-sync timeout"
+    assert any("MissRDV" in m for m in rm_cls.get_memories(0)), f"Expected missed_rdv_timeout memory, got {rm_cls.get_memories(0)}"
+    assert env_cls.current_plans[0].rendezvous_hub != hub_before_rot
+
+    # Once all peers sync together (within HIGH_BW <= 100 px) with 0 frontiers, CLOSURE_RDV completes!
+    env_cls.step_count = 25
+    env_cls.robot_positions[1] = np.array([55, 50], dtype=np.int64)
+    env_cls.robot_positions[2] = np.array([50, 55], dtype=np.int64)
+    env_cls.robot_positions[3] = np.array([55, 55], dtype=np.int64)
+    for k in (0, 1, 2, 3):
+        env_cls.unsynced_cells[k] = 0
+    for k in (1, 2, 3):
+        env_cls.robot_beliefs[k][2:358, 2:358] = 255
+        env_cls.teammate_intent_beliefs[0][k]["unsynced_gain_lvl"] = 0
+    env_cls.prepare_step_observations()
+    assert env_cls.current_plans[0].mode == "EXPLORE"
 
 
 def test_probe7_reward_shaper_lambda_dev_scaling():
