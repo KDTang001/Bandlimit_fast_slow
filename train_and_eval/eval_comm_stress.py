@@ -1095,9 +1095,70 @@ def run_ir2_episode(
         if np.any(newly_seen):
             known_hazard_grids[rid][newly_seen] = gt_hazard_grid[newly_seen]
 
+    def _merge_known_hazards(group_ids: Sequence[int]) -> None:
+        if len(group_ids) <= 1:
+            return
+        merged_hz = known_hazard_grids[int(group_ids[0])].copy()
+        for gid in group_ids[1:]:
+            merged_hz = np.maximum(merged_hz, known_hazard_grids[int(gid)])
+        for gid in group_ids:
+            known_hazard_grids[int(gid)] = merged_hz.copy()
+
+    def _pick_ir2_scout_bonus_step(
+        rid: int,
+        prev_p: np.ndarray,
+        cur_p: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        node_coords = env.all_node_coords[rid]
+        graph_dict = env.all_graph[rid]
+        node_util = env.all_node_utility[rid]
+        if node_coords is None or graph_dict is None or len(node_coords) <= 1:
+            return None
+        cur_idx = int(env.find_index_from_coords(cur_p, rid))
+        cur_pt = node_coords[cur_idx]
+        nbr_edges = graph_dict.get(tuple(cur_pt), {})
+        if not nbr_edges:
+            return None
+        heading = cur_p.astype(np.float64) - prev_p.astype(np.float64)
+        h_norm = float(np.linalg.norm(heading))
+        if h_norm < 1e-6:
+            return None
+        heading = heading / h_norm
+
+        best_pos: Optional[np.ndarray] = None
+        best_score = -1e9
+        local_hazard = known_hazard_grids[rid]
+        local_belief = env.all_robot_belief[rid][rid]
+        for edge in nbr_edges.values():
+            cand = np.asarray(edge.to_node, dtype=cur_pt.dtype)
+            step_vec = cand.astype(np.float64) - cur_p.astype(np.float64)
+            dist = float(np.linalg.norm(step_vec))
+            if dist < 1.0:
+                continue
+            has_hz, _, _ = _segment_heavy_only_info(
+                cur_p, cand, local_hazard, robot_belief=local_belief
+            )
+            if has_hz or _segment_has_debris(cur_p, cand, local_hazard):
+                continue
+            cos_sim = float(np.dot(step_vec / dist, heading))
+            nb_idx = int(env.find_index_from_coords(cand, rid))
+            util = float(node_util[nb_idx]) if node_util is not None and nb_idx < len(node_util) else 0.0
+            score = cos_sim + 0.02 * util
+            if cos_sim > 0.0 and score > best_score:
+                best_score = score
+                best_pos = cand.copy()
+        return best_pos
+
     for i in range(n_agent):
         idx = min(i, len(env.all_node_coords[i]) - 1)
         pos = env.all_node_coords[i][idx]
+        if role_specs[i].clearance == "light" and int(gt_hazard_grid[int(pos[1]), int(pos[0])]) == HAZARD_HEAVY_ONLY:
+            safe_cands = [
+                c for c in env.all_node_coords[i]
+                if int(gt_hazard_grid[int(c[1]), int(c[0])]) != HAZARD_HEAVY_ONLY
+            ]
+            if safe_cands:
+                pos = safe_cands[0]
         robot_list.append(NativeRobot(robot_id=i, position=pos, plot=False))
         all_robot_positions.append(pos)
         old_sb = self_only_beliefs[i].copy()
@@ -1115,6 +1176,7 @@ def run_ir2_episode(
         for rs in role_specs
     ]
     scout_heavy_only_violations = 0
+    scout_bonus_moves = 0
 
     trajectories: List[List[Tuple[float, float]]] = [
         [(float(p[0]), float(p[1]))] for p in all_robot_positions
@@ -1162,28 +1224,30 @@ def run_ir2_episode(
             edge_inputs.append([int(env.find_index_from_coords(np.array(e.to_node), rid)) for e in n_edges])
 
         bias_mat = _calc_edge_mask(edge_inputs)
-        edge_mask_t = torch.from_numpy(bias_mat).float().unsqueeze(0)
 
         if cur_node_idx >= len(edge_inputs):
             return None, False
         raw_nbrs = list(edge_inputs[cur_node_idx])
         if role_specs[rid].clearance == "light":
-            safe_nbrs = [
+            other_safe_nbrs = [
                 nb
                 for nb in raw_nbrs
-                if not _segment_heavy_only_info(
+                if nb != cur_node_idx
+                and not _segment_heavy_only_info(
                     robot_pos,
                     env.all_node_coords[rid][nb],
                     known_hazard_grids[rid],
+                    robot_belief=env.all_robot_belief[rid][rid],
                 )[0]
             ]
-            if safe_nbrs:
-                if cur_node_idx not in safe_nbrs:
-                    raw_nbrs = [cur_node_idx] + safe_nbrs
-                else:
-                    raw_nbrs = safe_nbrs
-            else:
-                raw_nbrs = [cur_node_idx] if cur_node_idx in raw_nbrs else (raw_nbrs[:1] if raw_nbrs else [cur_node_idx])
+            kept_set = set(other_safe_nbrs[: max(0, K_SIZE - 1)]) | {cur_node_idx}
+            for nb in raw_nbrs:
+                if nb not in kept_set:
+                    bias_mat[cur_node_idx, nb] = 1.0
+            bias_mat[cur_node_idx, cur_node_idx] = 0.0
+            raw_nbrs = [cur_node_idx] + other_safe_nbrs
+
+        edge_mask_t = torch.from_numpy(bias_mat).float().unsqueeze(0)
 
         valid_edge = raw_nbrs[:K_SIZE]
         if not valid_edge:
@@ -1247,6 +1311,9 @@ def run_ir2_episode(
                 scout_heavy_only_violations += 1
                 next_pos = robot.robot_position
                 dist_tr = 0.0
+                old_sb = self_only_beliefs[rid].copy()
+                _fast_sensor_scan(next_pos, env.sensor_range, env.ground_truth, self_only_beliefs[rid], pre_step_beliefs[rid], team_union_belief)
+                _reveal_scanned_hazards(rid, old_sb, self_only_beliefs[rid])
             else:
                 hits_debris = _segment_has_debris(prev_pos, cand_pos, gt_hazard_grid)
                 debris_mult = 0.5 if (hits_debris and rs.name != "HEAVY") else 1.0
@@ -1255,9 +1322,57 @@ def run_ir2_episode(
                     next_pos = cand_pos
                     move_budgets[rid] -= 1.0
                     dist_tr = float(np.linalg.norm(np.asarray(next_pos, dtype=np.float64) - prev_pos))
+                    old_sb = self_only_beliefs[rid].copy()
+                    _fast_sensor_scan(
+                        next_pos,
+                        env.sensor_range,
+                        env.ground_truth,
+                        self_only_beliefs[rid],
+                        pre_step_beliefs[rid],
+                        team_union_belief,
+                        env.all_robot_belief[rid][rid],
+                    )
+                    _reveal_scanned_hazards(rid, old_sb, self_only_beliefs[rid])
+
+                    moves_made = 1
+                    while move_budgets[rid] >= 1.0 and moves_made < 2 and dist_tr > 1.0:
+                        bonus_pos = _pick_ir2_scout_bonus_step(rid, prev_pos, np.asarray(next_pos, dtype=np.float64))
+                        if bonus_pos is None:
+                            break
+                        b_heavy, _, _ = _segment_heavy_only_info(next_pos, bonus_pos, gt_hazard_grid)
+                        if rs.clearance == "light" and b_heavy:
+                            break
+                        b_debris = _segment_has_debris(next_pos, bonus_pos, gt_hazard_grid)
+                        if b_debris and rs.name != "HEAVY":
+                            break
+                        mid_idx = int(env.find_index_from_coords(next_pos, rid))
+                        if mid_idx < len(env.all_graph_generator[rid].nodes_list):
+                            env.all_graph_generator[rid].nodes_list[mid_idx].set_visited()
+                        env.all_graph_generator[rid].route_node.append(copy.deepcopy(next_pos))
+                        dist_tr += float(
+                            np.linalg.norm(np.asarray(bonus_pos, dtype=np.float64) - np.asarray(next_pos, dtype=np.float64))
+                        )
+                        next_pos = bonus_pos
+                        move_budgets[rid] -= 1.0
+                        moves_made += 1
+                        scout_bonus_moves += 1
+                        old_sb2 = self_only_beliefs[rid].copy()
+                        _fast_sensor_scan(
+                            next_pos,
+                            env.sensor_range,
+                            env.ground_truth,
+                            self_only_beliefs[rid],
+                            pre_step_beliefs[rid],
+                            team_union_belief,
+                            env.all_robot_belief[rid][rid],
+                        )
+                        _reveal_scanned_hazards(rid, old_sb2, self_only_beliefs[rid])
                 else:
                     next_pos = robot.robot_position
                     dist_tr = 0.0
+                    old_sb = self_only_beliefs[rid].copy()
+                    _fast_sensor_scan(next_pos, env.sensor_range, env.ground_truth, self_only_beliefs[rid], pre_step_beliefs[rid], team_union_belief)
+                    _reveal_scanned_hazards(rid, old_sb, self_only_beliefs[rid])
 
             robot.travel_dist += dist_tr
             robot.robot_position = next_pos
@@ -1266,14 +1381,13 @@ def run_ir2_episode(
             env.all_robot_positions_step_updated[rid][rid] = step_idx
             trajectories[rid].append((float(next_pos[0]), float(next_pos[1])))
 
-            old_sb = self_only_beliefs[rid].copy()
-            _fast_sensor_scan(next_pos, env.sensor_range, env.ground_truth, self_only_beliefs[rid], pre_step_beliefs[rid], team_union_belief)
-            _reveal_scanned_hazards(rid, old_sb, self_only_beliefs[rid])
-
             ok, _, _ = env.single_robot_step(rid, all_robot_positions, seed, step_idx, dist_tr)
             if not ok:
                 astar_failed = True
                 break
+            for group_ids in getattr(env, "group_ids_list", None) or ():
+                if rid in group_ids:
+                    _merge_known_hazards(group_ids)
 
         gg_nodes = []
         for i in range(n_agent):
@@ -1295,6 +1409,8 @@ def run_ir2_episode(
             agent_clearance_rf_px=rf_bonuses,
             wall_mask=wall_mask,
         )
+        for comp in CommChannel._connected_components_from_high_bw(comm_res.link_states):
+            _merge_known_hazards(comp)
         reconnect_events += len(comm_res.reconnected_pairs)
 
         steps_taken = step_idx + 1
@@ -1337,6 +1453,7 @@ def run_ir2_episode(
         "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
         "mission_compliance_rate": float(mission_compliance),
         "scout_heavy_only_violations": int(scout_heavy_only_violations),
+        "scout_bonus_moves": int(scout_bonus_moves),
         "success": all_merged_ok,
         "max_travel_dist": float(max(travel_dists)) if travel_dists else 0.0,
         "mean_travel_dist": float(np.mean(travel_dists)) if travel_dists else 0.0,
@@ -1525,7 +1642,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     greedy=greedy,
                     record_history=is_showcase,
                 )
-                row = {
+                raw_row = {
                     "config": config_name,
                     "regime": regime,
                     "seed_idx": scenario["seed_idx"],
@@ -1537,6 +1654,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     "max_steps": scenario["max_steps"],
                     **ep_out["metrics"],
                 }
+                row = {k: raw_row[k] for k in EPISODE_CSV_FIELDS}
                 res_item: Dict[str, Any] = {"row": row}
                 if is_showcase:
                     res_item["showcase"] = {
@@ -1922,12 +2040,15 @@ def run_benchmark(args: argparse.Namespace) -> None:
     showcase_pool: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
     existing_keys = set()
+    key_to_row_idx: Dict[Tuple[str, str, int], int] = {}
     if args.resume and os.path.isfile(episodes_csv_path):
         with open(episodes_csv_path, "r", newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for r in reader:
+                k_row = (str(r["config"]), str(r["regime"]), int(r["seed_idx"]))
+                key_to_row_idx[k_row] = len(all_episode_rows)
                 all_episode_rows.append(r)
-                existing_keys.add((r["config"], r["regime"], int(r["seed_idx"])))
+                existing_keys.add(k_row)
         print(f"[eval_comm_stress] Resuming with {len(all_episode_rows)} existing episodes.", flush=True)
 
     t0_all = time.perf_counter()
@@ -1935,9 +2056,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
     write_header = not (args.resume and os.path.isfile(episodes_csv_path))
     csv_mode = "a" if (args.resume and os.path.isfile(episodes_csv_path)) else "w"
+    replaced_existing = False
 
     with open(episodes_csv_path, csv_mode, newline="", encoding="utf-8") as ep_f:
-        writer = csv.DictWriter(ep_f, fieldnames=EPISODE_CSV_FIELDS)
+        writer = csv.DictWriter(ep_f, fieldnames=EPISODE_CSV_FIELDS, extrasaction="ignore")
         if write_header:
             writer.writeheader()
             ep_f.flush()
@@ -1949,7 +2071,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 for sc in worker_scenarios:
                     key = (cfg, reg, int(sc["seed_idx"]))
                     is_sc = ((reg, int(sc["seed_idx"])) in showcase_target_set and cfg in ("IR2", "Ours"))
-                    if key in existing_keys and not is_sc:
+                    if key in existing_keys and not (is_sc and getattr(args, "refresh_showcase", False)):
                         continue
                     tasks.append({"regime": reg, "scenario": sc})
 
@@ -1978,20 +2100,28 @@ def run_benchmark(args: argparse.Namespace) -> None:
             print(f"\n[Config: {cfg}] Launching {len(tasks)} episodes across {n_workers} workers...", flush=True)
             cfg_rows: List[Dict[str, Any]] = []
 
+            def _record_item(item: Dict[str, Any]) -> None:
+                nonlocal replaced_existing
+                row = item["row"]
+                key = (str(row["config"]), str(row["regime"]), int(row["seed_idx"]))
+                if key in key_to_row_idx:
+                    all_episode_rows[key_to_row_idx[key]] = row
+                    replaced_existing = True
+                else:
+                    key_to_row_idx[key] = len(all_episode_rows)
+                    all_episode_rows.append(row)
+                    existing_keys.add(key)
+                    writer.writerow(row)
+                cfg_rows.append(row)
+                if "showcase" in item:
+                    sc_sid = int(item["showcase"]["scenario"]["seed_idx"])
+                    showcase_pool[(cfg, sc_sid)] = item["showcase"]
+
             if n_workers == 1:
                 batch_outs = [_run_fs_config_worker(batches[0], worker_cfg)]
                 for items in batch_outs:
                     for item in items:
-                        row = item["row"]
-                        key = (row["config"], row["regime"], int(row["seed_idx"]))
-                        if key not in existing_keys:
-                            writer.writerow(row)
-                            all_episode_rows.append(row)
-                            existing_keys.add(key)
-                        cfg_rows.append(row)
-                        if "showcase" in item:
-                            sc_sid = int(item["showcase"]["scenario"]["seed_idx"])
-                            showcase_pool[(cfg, sc_sid)] = item["showcase"]
+                        _record_item(item)
                     ep_f.flush()
             else:
                 with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
@@ -1999,16 +2129,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                     for fut in as_completed(futs):
                         items = fut.result()
                         for item in items:
-                            row = item["row"]
-                            key = (row["config"], row["regime"], int(row["seed_idx"]))
-                            if key not in existing_keys:
-                                writer.writerow(row)
-                                all_episode_rows.append(row)
-                                existing_keys.add(key)
-                            cfg_rows.append(row)
-                            if "showcase" in item:
-                                sc_sid = int(item["showcase"]["scenario"]["seed_idx"])
-                                showcase_pool[(cfg, sc_sid)] = item["showcase"]
+                            _record_item(item)
                         ep_f.flush()
 
             cfg_wall = time.perf_counter() - t_cfg0
@@ -2025,6 +2146,12 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 f"s_merge={mean_sfm:.1f} overlap={mean_ovl:.3f} closure={cls_sum} fallbacks={fb_sum}",
                 flush=True,
             )
+
+    if replaced_existing:
+        with open(episodes_csv_path, "w", newline="", encoding="utf-8") as rw_f:
+            rw_writer = csv.DictWriter(rw_f, fieldnames=EPISODE_CSV_FIELDS, extrasaction="ignore")
+            rw_writer.writeheader()
+            rw_writer.writerows(all_episode_rows)
 
     selected_sc_sid = showcase_seed_ids[0]
     found_rdv_succ = False
@@ -2065,11 +2192,15 @@ def run_benchmark(args: argparse.Namespace) -> None:
             try:
                 with open(sc_json_path, "r", encoding="utf-8") as old_jf:
                     old_j = json.load(old_jf)
-                if isinstance(old_j.get("configs"), dict):
+                if (
+                    old_j.get("regime") == showcase_target[0]
+                    and int(old_j.get("seed_idx", -1)) == int(showcase_target[1])
+                    and isinstance(old_j.get("configs"), dict)
+                ):
                     json_payload["configs"].update(old_j["configs"])
-                with np.load(sc_npz_path) as old_npz:
-                    for k_npz in old_npz.files:
-                        npz_payload[k_npz] = old_npz[k_npz]
+                    with np.load(sc_npz_path) as old_npz:
+                        for k_npz in old_npz.files:
+                            npz_payload[k_npz] = old_npz[k_npz]
             except Exception:
                 pass
         for cname, sdata in showcase_data.items():
@@ -2156,6 +2287,11 @@ def main() -> None:
     parser.add_argument("--stochastic", action="store_true", help="Sample actions stochastically instead of greedy argmax.")
     parser.add_argument("--skip-llm-healthcheck", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--refresh-showcase",
+        action="store_true",
+        help="Re-run showcase episodes under --resume and replace their CSV rows atomically.",
+    )
     args = parser.parse_args()
     args.greedy = not args.stochastic
     run_benchmark(args)

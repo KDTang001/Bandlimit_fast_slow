@@ -479,11 +479,13 @@ def _render_explored_bg(
     if room_type is not None and room_type.shape[:2] == (h, w):
         # Soft architectural tints per semantic room class inside explored free space
         room_palette = {
-            2: [244, 246, 250],  # CORRIDOR
-            3: [252, 247, 236],  # LIVING_HALL
+            1: [244, 246, 250],  # CORRIDOR
+            2: [252, 247, 236],  # LIVING_HALL
+            3: [252, 244, 238],  # KITCHEN
             4: [242, 250, 244],  # BEDROOM
-            5: [252, 242, 244],  # KITCHEN_BATH
-            6: [246, 242, 252],  # STUDY_UTILITY
+            5: [252, 242, 246],  # BATHROOM
+            6: [246, 242, 252],  # OFFICE_STUDY
+            7: [245, 243, 238],  # UTILITY_STORAGE
         }
         exp_free = explored_union == 255
         for rid_val, col_val in room_palette.items():

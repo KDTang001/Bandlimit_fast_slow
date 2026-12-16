@@ -420,11 +420,13 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
         ideal_means[cfg] = {
             "max_travel_dist": float(np.mean([float(x["max_travel_dist"]) for x in rows_id])),
             "steps_to_95_coverage": float(np.mean([float(x["steps_to_95_coverage"]) for x in rows_id])),
+            "steps_to_full_merge": float(np.mean([float(x["steps_to_full_merge"]) for x in rows_id])),
         }
         for x in rows_id:
             ideal_by_seed[(cfg, int(x["seed_idx"]))] = (
                 float(x["max_travel_dist"]),
                 float(x["steps_to_95_coverage"]),
+                float(x["steps_to_full_merge"]),
             )
 
     csv_lookup = {(r["config"], r["regime"]): r for r in sum_csv}
@@ -458,17 +460,28 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
                 / ideal_means[cfg]["steps_to_95_coverage"]
                 * 100.0
             )
+            deg_merge = (
+                (float(np.mean([float(x["steps_to_full_merge"]) for x in rows])) - ideal_means[cfg]["steps_to_full_merge"])
+                / ideal_means[cfg]["steps_to_full_merge"]
+                * 100.0
+            )
             assert abs(deg_dist - jcell["degradation_rate_max_dist_pct"]["mean"]) < 1e-9
             assert abs(deg_steps - jcell["degradation_rate_steps95_pct"]["mean"]) < 1e-9
+            assert abs(deg_merge - jcell["degradation_rate_full_merge_pct"]["mean"]) < 1e-9
+            assert abs(round(deg_merge, 2) - float(ccell["degradation_rate_full_merge_pct"])) < 1e-6
 
             pd = []
             ps = []
+            pm = []
             for x in rows:
-                id_d, id_s = ideal_by_seed[(cfg, int(x["seed_idx"]))]
+                id_d, id_s, id_m = ideal_by_seed[(cfg, int(x["seed_idx"]))]
                 pd.append((float(x["max_travel_dist"]) - id_d) / id_d * 100.0)
                 ps.append((float(x["steps_to_95_coverage"]) - id_s) / id_s * 100.0)
+                pm.append((float(x["steps_to_full_merge"]) - id_m) / id_m * 100.0)
             assert abs(float(np.std(pd, ddof=1)) - jcell["degradation_rate_max_dist_pct"]["std"]) < 1e-9
             assert abs(float(np.std(ps, ddof=1)) - jcell["degradation_rate_steps95_pct"]["std"]) < 1e-9
+            assert abs(float(np.std(pm, ddof=1)) - jcell["degradation_rate_full_merge_pct"]["std"]) < 1e-9
+            assert abs(round(float(np.std(pm, ddof=1)), 2) - float(ccell["degradation_rate_full_merge_std"])) < 1e-6
 
     # RL training log sanity (1700 Stage A+B episodes)
     with open(rl_log_path, "r", encoding="utf-8") as f:
@@ -480,13 +493,55 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
     wall_a = [float(r["elapsed_wall_s"]) for r in stage_a]
     assert all(wall_a[i] <= wall_a[i + 1] for i in range(len(wall_a) - 1))
 
-    # Fig4 IR2 vs Ours distinctness
+    # Fig4 IR2 vs Ours distinctness AND exact showcase-vs-CSV parity (< 1e-6)
     npz_data = np.load(npz_path)
     assert np.array_equal(npz_data["ir2_ground_truth"], npz_data["ours_ground_truth"])
     assert not np.array_equal(npz_data["ir2_explored_union"], npz_data["ours_explored_union"])
     with open(sc_path, "r", encoding="utf-8") as f:
         sc = json.load(f)
     assert sc["configs"]["IR2"]["trajectories"] != sc["configs"]["Ours"]["trajectories"]
+
+    ep_by_key = {(r["config"], r["regime"], int(r["seed_idx"])): r for r in ep_rows}
+    sc_reg = str(sc["regime"])
+    sc_seed_idx = int(sc["seed_idx"])
+    showcase_num_keys = (
+        "steps",
+        "explored_rate",
+        "team_union_explored_rate",
+        "mean_ind_explored_rate",
+        "min_ind_explored_rate",
+        "all_merged_success_rate",
+        "mission_compliance_rate",
+        "scout_heavy_only_violations",
+        "max_travel_dist",
+        "mean_travel_dist",
+        "steps_to_95_coverage",
+        "steps_to_full_merge",
+        "overlap_ratio",
+        "bits_per_step",
+        "total_bits",
+        "llm_calls",
+        "llm_success_calls",
+        "llm_fallback_calls",
+        "mean_prompt_tokens",
+        "blocking_wait_ratio",
+        "async_llm_compute_ratio",
+        "rdv_switch_events",
+        "closure_rdv_events",
+        "event_a_triggers",
+        "event_b_triggers",
+    )
+    for sc_cfg, sc_entry in sc["configs"].items():
+        ep_row = ep_by_key[(sc_cfg, sc_reg, sc_seed_idx)]
+        m_sc = sc_entry["metrics"]
+        assert m_sc["map_name"] == ep_row["map_name"]
+        assert m_sc["mission_directive"] == ep_row["mission_directive"]
+        assert bool(m_sc["success"]) == (str(ep_row["success"]).lower() == "true")
+        for mk in showcase_num_keys:
+            assert abs(float(m_sc[mk]) - float(ep_row[mk])) < 1e-6, (
+                f"Showcase vs CSV mismatch for ({sc_cfg}, {sc_reg}, seed_idx={sc_seed_idx}) "
+                f"metric {mk}: showcase={m_sc[mk]} vs csv={ep_row[mk]}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1397,6 +1452,95 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert m_ir2["mission_compliance_rate"] == 1.0
     assert m_ir2["success"] == (m_ir2["min_ind_explored_rate"] >= 0.95)
     assert m_ir2["closure_rdv_events"] == 0
+
+    # 3b. IR2 High-BW hazard sync (no spurious violations near teammate-explored heavy_only) & 1.25x SCOUT bonus moves
+    h_hz, w_hz = 320, 320
+    occ_hz = np.full((h_hz, w_hz), WALL_VAL, dtype=np.uint8)
+    occ_hz[16:304, 16:304] = FREE_VAL
+    occ_hz[16:304, 156:164] = WALL_VAL
+    occ_hz[140:180, 156:164] = FREE_VAL  # doorway to east room
+    occ_hz[145:175, 45:75] = START_VAL
+    room_hz = np.full((h_hz, w_hz), ROOM_TYPE_IDS["LIVING_HALL"], dtype=np.uint8)
+    room_hz[occ_hz == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    rf_hz = np.zeros((h_hz, w_hz), dtype=np.float32)
+    hz_near = np.zeros((h_hz, w_hz), dtype=np.uint8)
+    # Placed ~85px east of start sealing doorway + east room (outside SCOUT's 80px initial scan; HEAVY crosses & syncs in ideal)
+    hz_near[125:195, 145:178] = HAZARD_HEAVY_ONLY
+    b_hz = ProcTHORBuilding(
+        house_id="probe9_hz_sync",
+        split="test",
+        occupancy=occ_hz,
+        room_type_grid=room_hz,
+        rf_shield_grid=rf_hz,
+        hazard_grid=hz_near,
+        start_position=(60, 160),
+        num_rooms=6,
+        map_h=h_hz,
+        map_w=w_hz,
+    )
+    out_ir2_hz = run_ir2_episode(
+        scenario={
+            "seed_idx": 4,
+            "seed": 4268,
+            "map_pool": "procthor/test",
+            "map_name": "probe9_hz_sync",
+            "map_path": "procthor://test/probe9_hz_sync",
+            "n_agent": 4,
+            "max_steps": 24,
+            "building": b_hz,
+            "team_roles": ["HEAVY", "SCOUT", "RELAY", "HEAVY"],
+            "mission_directive": "C",
+        },
+        regime="ideal",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=True,
+    )
+    assert out_ir2_hz["metrics"]["scout_heavy_only_violations"] == 0
+    assert out_ir2_hz["metrics"]["mission_compliance_rate"] == 1.0
+    assert out_ir2_hz["metrics"].get("scout_bonus_moves", 0) >= 1
+    scout_traj = np.asarray(out_ir2_hz["trajectories"][1], dtype=np.float64)
+    scout_step_norms = np.linalg.norm(np.diff(scout_traj, axis=0), axis=1)
+    assert float(np.max(scout_step_norms)) > 45.0
+
+    # 3c. FastSlowEnv._quantize_unsynced_gain_lvl & HeuristicSlowPlanner 1%-unsynced non-chatter parity
+    from planner.mock_slow_planner import HeuristicSlowPlanner
+    h_pl = HeuristicSlowPlanner(rng_seed=0, replan_interval=1)
+    fs_gain = FastSlowEnv(
+        n_agent=4,
+        building=syn_b,
+        team_roles=get_default_team_roles(4),
+        mission_directive="B",
+        regime="range_12m_drop50",
+        fs_config=FSConfig.for_regime("range_12m_drop50", enable_narrowband=True, enable_ddcl=True, packet_bits=32),
+        max_steps=8,
+        seed=23,
+        slow_planner=h_pl,
+        enable_lipschitz_portal=False,
+        packet_bits=32,
+    )
+    fs_gain.prepare_step_observations()
+    fs_gain.unsynced_cells[0] = int(0.01 * fs_gain.map_area)
+    assert fs_gain._quantize_unsynced_gain_lvl(0) == 4  # matches 4 * 0.04 * map_area = 0.16 * map_area scale
+    fs_gain.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "mode": "EXPLORE",
+        "matched_cid": sorted(fs_gain.topo_managers[0].communities.keys())[0],
+        "unsynced_gain_lvl": 1,
+        "known_free_lvl": 5,
+        "eta_or_stall": 1,
+        "anomaly_flag": 0,
+        "age_steps": 1,
+        "last_comm_step": 0,
+    }
+    fs_gain.step_count = 1
+    fs_gain._update_communities_and_slow_plans()
+    assert fs_gain.current_plans[0].mode == "EXPLORE"
+    fs_gain.unsynced_cells[0] = int(0.02 * fs_gain.map_area)
+    assert fs_gain._quantize_unsynced_gain_lvl(0) == 8
+    fs_gain.step_count = 2
+    fs_gain._update_communities_and_slow_plans()
+    assert fs_gain.current_plans[0].mode == "RENDEZVOUS"
 
     # 4. Adapter v2 forwarding check
     pl_ad_tgt = LLMSlowPlanner()

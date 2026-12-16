@@ -2124,10 +2124,7 @@ class FastSlowEnv:
                         force=False,
                     )
             else:
-                local_gain_lvl = quantize_gain_lvl(
-                    self.unsynced_cells[i],
-                    max(4.0 * self.map_area * DELTA_M_MIN_RATIO, 0.02 * self.map_area),
-                )
+                local_gain_lvl = self._quantize_unsynced_gain_lvl(i)
                 extra_kwargs = {
                     "known_teammate_positions": self.teammate_known_positions[i],
                     "robot_clearance": self.role_specs[i].clearance,
@@ -2294,6 +2291,11 @@ class FastSlowEnv:
         obs["coop_padding_mask"] = np.ones((1, MAX_TEAMMATES), dtype=np.float32)
         return obs
 
+    def _quantize_unsynced_gain_lvl(self, robot_id: int) -> int:
+        """Quantize unsynced cells using the 32-bit intent packet scale."""
+        max_unsynced_gain = max(4.0 * self.map_area * DELTA_M_MIN_RATIO, 0.02 * self.map_area)
+        return quantize_gain_lvl(self.unsynced_cells[robot_id], 4.0 * max_unsynced_gain)
+
     def _compute_local_anomaly_flag(self, robot_id: int) -> int:
         """Infer compact 3-bit semantic anomaly flag strictly from robot_id's local state."""
         if (self.step_count - self._recent_blockage_step[robot_id]) <= 3:
@@ -2349,8 +2351,6 @@ class FastSlowEnv:
         # Stage 2: Build 32-bit/24-bit zero-GT strategic intent packets & run CommChannel
         pkts: List[bytes] = []
         gg_nodes_list: List[List[Tuple[int, int]]] = []
-        delta_m_min = self.map_area * DELTA_M_MIN_RATIO
-        max_unsynced_gain = max(4.0 * delta_m_min, 0.02 * self.map_area)
         for i in range(self.n_agent):
             plan = self.current_plans[i]
             tm = self.topo_managers[i]
@@ -2367,7 +2367,7 @@ class FastSlowEnv:
                 tx, ty = float(plan.macro_path[0][0]), float(plan.macro_path[0][1])
 
             qx, qy = quantize_xy(tx, ty, self.map_w, self.map_h)
-            gain_lvl = quantize_gain_lvl(self.unsynced_cells[i], 4.0 * max_unsynced_gain)
+            gain_lvl = self._quantize_unsynced_gain_lvl(i)
             path_len = (
                 sum(
                     math.hypot(plan.macro_path[m + 1][0] - plan.macro_path[m][0], plan.macro_path[m + 1][1] - plan.macro_path[m][1])
