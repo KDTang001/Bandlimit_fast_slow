@@ -1,7 +1,7 @@
 """Unified configuration dataclasses and constants for Bandlimit_fast_slow."""
 
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -10,6 +10,7 @@ from typing import Dict
 PX_PER_M: float = 4.0
 
 NODE_INPUT_DIM: int = 8
+SEMANTIC_NODE_INPUT_DIM: int = 11
 EMBEDDING_DIM: int = 128
 CO_FEATURE_DIM: int = 32
 DDCL_BITS: int = 2
@@ -23,6 +24,11 @@ MAX_COMMUNITIES: int = 25
 DELTA_M_MIN_RATIO: float = 0.01
 LIPSCHITZ_RHO_THRESH: float = 1.8
 
+# Through-wall RF & surprise-gating constants
+WALL_ATTEN_PX: float = 14.0
+RF_DB_TO_PX: float = 2.0
+SURPRISE_HEARTBEAT_STEPS: int = 8
+
 # Spatial / Graph parameters aligned with native IR2
 SENSOR_RANGE: float = 80.0
 UTILITY_CALC_RANGE: float = 70.0
@@ -34,6 +40,130 @@ RENDEZVOUS_OWN_POSE_NO_UTIL_RAD: float = 30.0
 
 NODE_COORDS_SCALING_FACTOR: float = 1.0 / 1000.0
 NODE_UTILITY_SCALING_FACTOR: float = 1.0 / 50.0
+
+
+@dataclass(frozen=True)
+class RobotRoleSpec:
+    """Heterogeneous physical capability profile for a robot role."""
+
+    name: str
+    speed_mult: float
+    rf_bonus_db: float
+    clearance: str
+    rf_bonus_px: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.clearance not in ("light", "heavy"):
+            raise ValueError(f"clearance must be 'light' or 'heavy', got {self.clearance!r}")
+        if self.rf_bonus_px is None:
+            object.__setattr__(self, "rf_bonus_px", float(self.rf_bonus_db) * RF_DB_TO_PX)
+
+
+ROLE_SPECS: Dict[str, RobotRoleSpec] = {
+    "RELAY": RobotRoleSpec(
+        name="RELAY",
+        speed_mult=0.85,
+        rf_bonus_db=12.0,
+        clearance="heavy",
+        rf_bonus_px=24.0,
+    ),
+    "SCOUT": RobotRoleSpec(
+        name="SCOUT",
+        speed_mult=1.25,
+        rf_bonus_db=-6.0,
+        clearance="light",
+        rf_bonus_px=-12.0,
+    ),
+    "HEAVY": RobotRoleSpec(
+        name="HEAVY",
+        speed_mult=1.0,
+        rf_bonus_db=0.0,
+        clearance="heavy",
+        rf_bonus_px=0.0,
+    ),
+}
+
+DEFAULT_TEAM_ROLES_4: Tuple[str, ...] = ("RELAY", "SCOUT", "SCOUT", "HEAVY")
+DEFAULT_TEAM_ROLES_5: Tuple[str, ...] = ("RELAY", "SCOUT", "SCOUT", "HEAVY", "HEAVY")
+
+
+def get_role_spec(role: str) -> RobotRoleSpec:
+    """Resolve a canonical RobotRoleSpec from role string."""
+    key = str(role).strip().upper()
+    if key not in ROLE_SPECS:
+        valid = ", ".join(ROLE_SPECS.keys())
+        raise ValueError(f"Unknown robot role '{role}'. Valid roles: {valid}")
+    return ROLE_SPECS[key]
+
+
+def get_default_team_roles(n_agents: int) -> Tuple[str, ...]:
+    """Return a heterogeneous role roster of length n_agents."""
+    n = int(n_agents)
+    if n <= 0:
+        raise ValueError(f"n_agents must be positive, got {n_agents}")
+    if n == 4:
+        return DEFAULT_TEAM_ROLES_4
+    if n == 5:
+        return DEFAULT_TEAM_ROLES_5
+    base = ("RELAY", "SCOUT", "HEAVY")
+    if n <= len(base):
+        return base[:n]
+    cycle = ("SCOUT", "HEAVY", "SCOUT", "RELAY")
+    extra = tuple(cycle[i % len(cycle)] for i in range(n - len(base)))
+    return base + extra
+
+
+@dataclass(frozen=True)
+class ScenarioDirective:
+    """Natural-language exploration & map-merging mission directive."""
+
+    directive_id: str
+    title: str
+    instruction: str
+    priority_room_types: Tuple[str, ...] = ()
+    avoid_hazard_for_light: bool = True
+    prefer_relay_hub_sync: bool = False
+    early_closure_rdv: bool = False
+
+
+SCENARIO_DIRECTIVES: Dict[str, ScenarioDirective] = {
+    "A": ScenarioDirective(
+        directive_id="A",
+        title="Backbone-First",
+        instruction=(
+            "Map multi-exit corridors and central living hubs first to open team transit "
+            "before sweeping dead-end bedrooms/bathrooms; merge full building map across all units."
+        ),
+        priority_room_types=("CORRIDOR", "LIVING_HALL"),
+        avoid_hazard_for_light=True,
+        prefer_relay_hub_sync=False,
+        early_closure_rdv=False,
+    ),
+    "B": ScenarioDirective(
+        directive_id="B",
+        title="Shielded-Wing Protection",
+        instruction=(
+            "Heavy shielding blocks radio in deep wings; keep light SCOUT units out of "
+            "debris/heavy-only rooms and pair them with RELAY sync at hallway hubs until all maps merge >=95%."
+        ),
+        priority_room_types=("CORRIDOR", "UTILITY_STORAGE"),
+        avoid_hazard_for_light=True,
+        prefer_relay_hub_sync=True,
+        early_closure_rdv=False,
+    ),
+    "C": ScenarioDirective(
+        directive_id="C",
+        title="Rapid Wing Partition & Closure",
+        instruction=(
+            "Assign scouts to outer rooms and heavy units to obstructed corridors; trigger active "
+            "rendezvous convergence whenever local remaining frontiers drop low to verify full-team completion."
+        ),
+        priority_room_types=("BEDROOM", "OFFICE_STUDY", "CORRIDOR"),
+        avoid_hazard_for_light=True,
+        prefer_relay_hub_sync=True,
+        early_closure_rdv=True,
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -57,6 +187,11 @@ class CommConfig:
     delta_m_min_ratio: float = DELTA_M_MIN_RATIO
     enable_narrowband: bool = True
     enable_ddcl: bool = True
+
+    # Through-wall RF & surprise gating settings
+    wall_atten_px: float = WALL_ATTEN_PX
+    surprise_heartbeat_steps: int = SURPRISE_HEARTBEAT_STEPS
+    enable_surprise_gate: bool = False
 
 
 # Canonical 4-regime definitions (including R4 evaluation aliases)
@@ -125,6 +260,10 @@ def get_comm_config(
     enable_ddcl: bool = True,
     ddcl_bits: int = DDCL_BITS,
     co_feature_dim: int = CO_FEATURE_DIM,
+    packet_bits: int = 24,
+    wall_atten_px: float = WALL_ATTEN_PX,
+    surprise_heartbeat_steps: int = SURPRISE_HEARTBEAT_STEPS,
+    enable_surprise_gate: bool = False,
 ) -> CommConfig:
     """Construct a CommConfig for one of the 4 supported regimes."""
     canonical = resolve_regime_name(regime)
@@ -137,10 +276,14 @@ def get_comm_config(
         drop_prob=spec["drop_prob"],
         blackout_period=spec["blackout_period"],
         blackout_duration=spec["blackout_duration"],
+        packet_bits=packet_bits,
         co_feature_dim=co_feature_dim,
         ddcl_bits=ddcl_bits,
         enable_narrowband=enable_narrowband,
         enable_ddcl=enable_ddcl,
+        wall_atten_px=wall_atten_px,
+        surprise_heartbeat_steps=surprise_heartbeat_steps,
+        enable_surprise_gate=enable_surprise_gate,
     )
 
 
@@ -201,6 +344,7 @@ class FSConfig:
 
     # Model & RL dimensions
     node_input_dim: int = NODE_INPUT_DIM
+    semantic_node_input_dim: int = SEMANTIC_NODE_INPUT_DIM
     embedding_dim: int = EMBEDDING_DIM
     co_feature_dim: int = CO_FEATURE_DIM
     ddcl_bits: int = DDCL_BITS
