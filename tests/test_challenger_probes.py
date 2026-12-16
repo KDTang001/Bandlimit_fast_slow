@@ -357,8 +357,8 @@ def test_probe2_packet_24bit_boundaries_and_ddcl_variance():
 
 
 def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
-    """Independently recompute all 24 summary cells & verify fig4 distinctness."""
-    res_dir = os.path.join(PROJECT_ROOT, "results")
+    """Independently recompute all 20 summary cells in results_v2 & verify fig4 distinctness."""
+    res_dir = os.path.join(PROJECT_ROOT, "results_v2")
     ep_path = os.path.join(res_dir, "eval_episodes.csv")
     sum_csv_path = os.path.join(res_dir, "eval_summary.csv")
     sum_json_path = os.path.join(res_dir, "eval_summary.json")
@@ -368,32 +368,46 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
 
     with open(ep_path, "r", encoding="utf-8") as f:
         ep_rows = list(csv.DictReader(f))
-    assert len(ep_rows) == 144
+    assert len(ep_rows) == 120
 
     with open(sum_csv_path, "r", encoding="utf-8") as f:
         sum_csv = list(csv.DictReader(f))
-    assert len(sum_csv) == 24
+    assert len(sum_csv) == 20
 
     with open(sum_json_path, "r", encoding="utf-8") as f:
         sum_json = json.load(f)
-    assert sum_json["total_episodes"] == 144
+    assert sum_json["total_episodes"] == 120
+    assert list(sum_json["configs"]) == [
+        "IR2",
+        "Heuristic-FS",
+        "Passive-Sync",
+        "w/o Forecast & Mode-Mod",
+        "Ours",
+    ]
 
     grouped = defaultdict(list)
     for r in ep_rows:
         grouped[(r["config"], r["regime"])].append(r)
-    assert len(grouped) == 24
+    assert len(grouped) == 20
     assert all(len(v) == 6 for v in grouped.values())
 
     num_cols = [
+        "explored_rate",
+        "team_union_explored_rate",
+        "min_ind_explored_rate",
+        "all_merged_success_rate",
+        "mission_compliance_rate",
         "max_travel_dist",
         "mean_travel_dist",
         "steps_to_95_coverage",
+        "steps_to_full_merge",
         "overlap_ratio",
         "bits_per_step",
         "llm_calls",
         "blocking_wait_ratio",
         "async_llm_compute_ratio",
-        "explored_rate",
+        "rdv_switch_events",
+        "closure_rdv_events",
     ]
     for r in ep_rows:
         for c in num_cols:
@@ -425,8 +439,7 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
             assert abs(round(sr, 4) - float(ccell["success_rate"])) < 1e-6
 
             for k in num_cols:
-                if k not in jcell:
-                    continue
+                assert k in jcell, f"Missing summary key {k!r} in cell ({cfg}, {reg})"
                 vals = np.array([float(x[k]) for x in rows], dtype=np.float64)
                 m_val = float(np.mean(vals))
                 s_val = float(np.std(vals, ddof=1))
@@ -457,10 +470,10 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
             assert abs(float(np.std(pd, ddof=1)) - jcell["degradation_rate_max_dist_pct"]["std"]) < 1e-9
             assert abs(float(np.std(ps, ddof=1)) - jcell["degradation_rate_steps95_pct"]["std"]) < 1e-9
 
-    # RL training log sanity
+    # RL training log sanity (1700 Stage A+B episodes)
     with open(rl_log_path, "r", encoding="utf-8") as f:
         rl_rows = list(csv.DictReader(f))
-    assert len(rl_rows) >= 500
+    assert len(rl_rows) >= 1700
     stage_a = [r for r in rl_rows if r["stage"] == "stage_a"]
     stage_b = [r for r in rl_rows if r["stage"] == "stage_b"]
     assert len(stage_a) > 0 and len(stage_b) > 0
@@ -670,11 +683,11 @@ def test_probe4_regression_event_b_exact_0_30_boundary():
 
 
 def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
-    """Verify 144-row eval_episodes.csv LLM accounting, zero wait, and RDV gating."""
-    ep_path = os.path.join(PROJECT_ROOT, "results", "eval_episodes.csv")
+    """Verify 120-row results_v2/eval_episodes.csv LLM accounting, zero wait, and 5-group RDV gating."""
+    ep_path = os.path.join(PROJECT_ROOT, "results_v2", "eval_episodes.csv")
     with open(ep_path, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    assert len(rows) == 144
+    assert len(rows) == 120
 
     by_cell = defaultdict(list)
     for r in rows:
@@ -685,15 +698,25 @@ def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
         assert float(r["blocking_wait_ratio"]) == 0.0
         by_cell[(r["config"], r["regime"])].append(r)
 
-    # RDV switch events must be 0 in IR2, Heuristic-FS, w/o Slow-RDV, and Ours-ideal
-    for cfg in ("IR2", "Heuristic-FS", "w/o Slow-RDV"):
+    assert len(by_cell) == 20
+
+    # Zero fallbacks in Ours
+    for reg in ("ideal", "range_25m", "range_12m_drop50", "range_8m_blackout30"):
+        assert sum(int(x["llm_fallback_calls"]) for x in by_cell[("Ours", reg)]) == 0
+
+    # RDV / closure events must be 0 in IR2, Passive-Sync, and all ideal cells
+    for cfg in ("IR2", "Passive-Sync"):
         for reg in ("ideal", "range_25m", "range_12m_drop50", "range_8m_blackout30"):
             assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, reg)]) == 0
-    assert sum(int(x["rdv_switch_events"]) for x in by_cell[("Ours", "ideal")]) == 0
+            assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, reg)]) == 0
+    for cfg in ("IR2", "Heuristic-FS", "Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"):
+        assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, "ideal")]) == 0
+        assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, "ideal")]) == 0
 
-    # Ours constrained regimes must exhibit real RDV transitions
+    # Ours constrained regimes must exhibit real RDV/CLOSURE transitions
     for reg in ("range_25m", "range_12m_drop50", "range_8m_blackout30"):
-        assert sum(int(x["rdv_switch_events"]) for x in by_cell[("Ours", reg)]) > 0
+        total_rdv = sum(int(x["rdv_switch_events"]) + int(x["closure_rdv_events"]) for x in by_cell[("Ours", reg)])
+        assert total_rdv > 0
 
 
 def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
@@ -1159,3 +1182,263 @@ def test_probe8_collect_experience_terminal_rollout():
         assert buf[7][idx].dtype == torch.float32
         assert buf[18][idx].shape == (1, MAX_TEAMMATES)
         assert buf[18][idx].dtype == torch.float32
+
+
+def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
+    """Verify 5-group ProcTHOR scenarios, _IR2StressEnv parity, strict closure, and Forecast/Mode-Mod ablation."""
+    import asyncio
+    from config.fs_config import get_comm_config, get_default_team_roles
+    from env.comm_channel import CommChannel
+    from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
+    from maps.procthor_adapter import HAZARD_DEBRIS_SLOW, HAZARD_HEAVY_ONLY, ROOM_TYPE_IDS, ProcTHORBuilding
+    from planner.llm_slow_planner import _SYSTEM_PROMPT
+    from train_and_eval.eval_comm_stress import (
+        ALL_CONFIGS,
+        DEFAULT_OUTPUT_DIR,
+        LLMSlowPlannerEnvAdapter,
+        ReflectionManagerEnvAdapter,
+        _RangeLinkShim,
+        build_eval_scenarios,
+        run_ir2_episode,
+    )
+
+    assert ALL_CONFIGS == (
+        "IR2",
+        "Heuristic-FS",
+        "Passive-Sync",
+        "w/o Forecast & Mode-Mod",
+        "Ours",
+    )
+    assert os.path.basename(os.path.normpath(DEFAULT_OUTPUT_DIR)) == "results_v2"
+
+    # 1. Held-out ProcTHOR scenario suite balance
+    scenarios = build_eval_scenarios(n_seeds=6, base_seed=4200)
+    assert len(scenarios) == 6
+    assert {s["building"].split for s in scenarios} == {"val", "test"}
+    assert sum(1 for s in scenarios if s["map_h"] <= 550) == 3
+    assert sum(1 for s in scenarios if s["map_h"] > 550) == 3
+    dir_counts = defaultdict(int)
+    for sc in scenarios:
+        b = sc["building"]
+        assert b.num_rooms >= 6
+        assert sc["max_steps"] == (260 if b.map_h <= 550 else 360)
+        assert sc["n_agent"] in (4, 5)
+        assert tuple(sc["team_roles"]) == get_default_team_roles(sc["n_agent"])
+        dir_counts[sc["mission_directive"]] += 1
+    assert dict(dir_counts) == {"A": 2, "B": 2, "C": 2}
+
+    # 2. LLMSlowPlanner ablation & Passive-Sync mode gating without breaking Task 4 defaults
+    pl_default = LLMSlowPlanner()
+    assert pl_default.use_forecast_mode_mod is True
+    assert pl_default.allow_closure_rdv is True
+
+    pl_abl = LLMSlowPlanner(use_forecast_mode_mod=False)
+    pl_pas = LLMSlowPlanner(allow_rendezvous=False, allow_closure_rdv=False)
+    try:
+        cg = CommunityGraph(
+            nodes={
+                0: CommunityNode(0, np.array([50.0, 50.0]), [(50, 50)], 100.0, 4, 4.0, 0.2, False, 0, "CORRIDOR", 2, 0.1, False, False, 2, 20.0),
+                1: CommunityNode(1, np.array([150.0, 50.0]), [(150, 50)], 100.0, 6, 6.0, 0.0, False, 0, "BEDROOM", 1, 0.2, False, False, 0, 20.0),
+            },
+            adj={0: {1: 100.0}, 1: {0: 100.0}},
+            node_to_cid={(50, 50): 0, (150, 50): 1},
+        )
+        msgs_abl = pl_abl.build_messages(
+            {
+                "robot_id": 0,
+                "curr_cid": 0,
+                "own_pos": (50.0, 50.0),
+                "role": "HEAVY",
+                "clearance": "heavy",
+                "teammate_speed_bias": {1: 0.72},
+                "divergence_log": ["ToM mismatch C1"],
+                "step": 10,
+            },
+            cg,
+            [{"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 1, "unsynced_gain_lvl": 3, "known_free_lvl": 5, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 0.72, "age_steps": 4}],
+            ["Stall C0 MI=0.20"],
+        )
+        joined_abl = "\n".join(m["content"] for m in msgs_abl)
+        assert "unseen_branch_forecast" not in joined_abl
+        assert "divergence_diagnosis" not in joined_abl
+        assert "fast_behavior" not in joined_abl
+        assert "guidance_confidence" not in joined_abl
+        assert "b0.72" not in joined_abl
+        est_abl = pl_abl.estimate_prompt_tokens(msgs_abl)
+        assert 700 <= est_abl <= 1200
+
+        # Fake response with non-default forecast/behavior/conf gets stripped/locked when use_forecast_mode_mod=False
+        class _FakeRespAbl:
+            status = 200
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            def raise_for_status(self):
+                return None
+            async def json(self):
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": json.dumps({
+                                "unseen_branch_forecast": {"C1": "DEEP_WING"},
+                                "predicted_teammate_cleared": [],
+                                "divergence_diagnosis": "overlap_risk",
+                                "mode": "CLOSURE_RDV",
+                                "fast_behavior": "THOROUGH_CLOSURE",
+                                "guidance_confidence": 0.35,
+                                "target_sequence": [1],
+                                "rendezvous_hub": 1,
+                                "switch_to_rdv_after_first_comm": False,
+                                "reason_summary": "closure",
+                            })
+                        }
+                    }],
+                    "usage": {"prompt_tokens": 780, "completion_tokens": 40},
+                }
+
+        class _FakeSessAbl:
+            def post(self, *a, **kw):
+                return _FakeRespAbl()
+
+        async def _fake_get_session():
+            return _FakeSessAbl()
+
+        pl_abl._loop_thread._get_session = _fake_get_session  # type: ignore[method-assign]
+        res_abl = pl_abl.plan_sync({"robot_id": 0, "curr_cid": 0, "own_pos": (50.0, 50.0), "step": 10}, cg)
+        assert res_abl.used_fallback is False
+        assert res_abl.plan.mode == "CLOSURE_RDV"
+        assert res_abl.fast_behavior == "BALANCED_SWEEP"
+        assert res_abl.guidance_confidence == 1.0
+        assert res_abl.unseen_branch_forecast == {}
+        assert res_abl.divergence_diagnosis == "none"
+        assert getattr(res_abl, "zone_priority_cids", []) == []
+
+        rep_pas, _ = pl_pas.validate_and_repair_plan(
+            SlowPlanSchema(mode="CLOSURE_RDV", target_sequence=[1], rendezvous_hub=1, reason_summary="no rdv"),
+            curr_cid=0,
+            own_pos=(50.0, 50.0),
+            community_graph=cg,
+        )
+        assert rep_pas.mode == "EXPLORE" and rep_pas.rendezvous_hub is None
+    finally:
+        pl_default.close()
+        pl_abl.close()
+        pl_pas.close()
+
+    # 3. _RangeLinkShim wall/shield/role RF parity & _IR2StressEnv strict closure + hazard physics
+    h, w = 240, 240
+    occ = np.full((h, w), WALL_VAL, dtype=np.uint8)
+    occ[16:224, 16:224] = FREE_VAL
+    occ[16:224, 118:124] = WALL_VAL
+    occ[105:135, 118:124] = FREE_VAL  # wide doorway connecting west & east halves
+    occ[48:73, 48:73] = START_VAL
+    room = np.full((h, w), ROOM_TYPE_IDS["LIVING_HALL"], dtype=np.uint8)
+    room[occ == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    rf = np.zeros((h, w), dtype=np.float32)
+    rf[occ == WALL_VAL] = 3.0
+    hz = np.zeros((h, w), dtype=np.uint8)
+    hz[20:100, 175:210] = HAZARD_HEAVY_ONLY
+    hz[105:135, 118:124] = HAZARD_DEBRIS_SLOW
+
+    syn_b = ProcTHORBuilding(
+        house_id="probe9_syn",
+        split="test",
+        occupancy=occ,
+        room_type_grid=room,
+        rf_shield_grid=rf,
+        hazard_grid=hz,
+        start_position=(60, 60),
+        num_rooms=6,
+        map_h=h,
+        map_w=w,
+    )
+    cc = CommChannel(regime="range_12m_drop50", n_agents=4, map_shape=(h, w), seed=7)
+    shim = _RangeLinkShim(
+        comm_channel=cc,
+        rf_attenuation_grid=np.where(occ == WALL_VAL, np.maximum(rf, 1.0), rf).astype(np.float32),
+        wall_mask=(occ == WALL_VAL),
+    )
+    # 40 px apart: open hallway is HIGH_BW (<= 48 px), across wall+shield is NOT HIGH_BW
+    assert shim.is_within_signal_strength(occ, (60, 120), (100, 120)) is True
+    assert shim.is_within_signal_strength(occ, (100, 40), (140, 40)) is False
+
+    ir2_ckpt = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
+    out_ir2 = run_ir2_episode(
+        scenario={
+            "seed_idx": 0,
+            "seed": 11,
+            "map_pool": "procthor/test",
+            "map_name": "probe9_syn",
+            "map_path": "procthor://test/probe9_syn",
+            "n_agent": 4,
+            "max_steps": 14,
+            "building": syn_b,
+            "team_roles": list(get_default_team_roles(4)),
+            "mission_directive": "B",
+        },
+        regime="range_12m_drop50",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=False,
+    )
+    m_ir2 = out_ir2["metrics"]
+    for req_k in (
+        "min_ind_explored_rate",
+        "all_merged_success_rate",
+        "team_union_explored_rate",
+        "steps_to_full_merge",
+        "mission_compliance_rate",
+        "explored_rate",
+        "steps_to_95_coverage",
+        "closure_rdv_events",
+    ):
+        assert req_k in m_ir2, f"Missing IR2 metric {req_k}"
+    assert m_ir2["mission_compliance_rate"] == 1.0
+    assert m_ir2["success"] == (m_ir2["min_ind_explored_rate"] >= 0.95)
+    assert m_ir2["closure_rdv_events"] == 0
+
+    # 4. Adapter v2 forwarding check
+    pl_ad_tgt = LLMSlowPlanner()
+    rm_ad = ReflectionManagerEnvAdapter(enable_event_a=True, enable_event_b=True)
+    llm_ad = LLMSlowPlannerEnvAdapter(planner=pl_ad_tgt, reflection_adapter=rm_ad, allow_rendezvous=True)
+    try:
+        fs_env = FastSlowEnv(
+            n_agent=4,
+            building=syn_b,
+            team_roles=get_default_team_roles(4),
+            mission_directive="B",
+            regime="range_12m_drop50",
+            fs_config=FSConfig.for_regime("range_12m_drop50", enable_narrowband=True, enable_ddcl=True, packet_bits=32),
+            max_steps=6,
+            seed=19,
+            slow_planner=llm_ad,
+            reflection_manager=rm_ad,
+            enable_lipschitz_portal=False,
+            packet_bits=32,
+        )
+        llm_ad.bind_env(fs_env)
+        rm_ad.bind_env(fs_env)
+        captured = {}
+        orig_submit = pl_ad_tgt.submit_plan_request
+        def _cap_submit(**kw):
+            captured.setdefault("self_state", kw.get("self_state"))
+            captured.setdefault("mates", kw.get("teammate_beliefs"))
+            return orig_submit(**kw)
+        pl_ad_tgt.submit_plan_request = _cap_submit  # type: ignore[method-assign]
+        llm_ad._dispatch_request(
+            robot_id=0,
+            community_graph=fs_env.topo_managers[0].community_graph,
+            own_pos=tuple(fs_env.robot_positions[0]),
+            step=1,
+            teammate_beliefs={1: {"robot_id": 1, "mode": "EXPLORE", "matched_cid": 0, "unsynced_gain_lvl": 2, "known_free_lvl": 4, "eta_or_stall": 1, "anomaly_flag": 3, "role": "SCOUT", "clearance": "light", "last_comm_step": 1}},
+            unsynced_cells=100,
+            reflection_memories=[],
+        )
+        llm_ad.drain_inflight_outcomes()
+        st_cap = captured["self_state"]
+        for k_v2 in ("role", "clearance", "mission_directive", "known_free_m2", "local_frontier_cnt", "stale_peers_count", "rssi_summary"):
+            assert k_v2 in st_cap, f"Adapter missing {k_v2}"
+        assert captured["mates"] and "known_free_lvl" in captured["mates"][0]
+    finally:
+        pl_ad_tgt.close()

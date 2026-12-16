@@ -1135,6 +1135,26 @@ class FastSlowEnv:
                 self.rdv_entered_step[robot_id] = cur_step
             if prev_mode != "CLOSURE_RDV" or self._closure_last_sync_step[robot_id] < 0:
                 self._closure_last_sync_step[robot_id] = self.rdv_entered_step[robot_id]
+            if adopted.mode == "CLOSURE_RDV" and prev_mode != "CLOSURE_RDV":
+                self.events_log.append(
+                    {
+                        "step": int(cur_step),
+                        "event": "enter_closure_rdv",
+                        "robot_id": int(robot_id),
+                        "hub_cid": adopted.rendezvous_hub,
+                        "reason": str(adopted.reason_summary),
+                    }
+                )
+            elif adopted.mode == "RENDEZVOUS" and prev_mode != "RENDEZVOUS":
+                self.events_log.append(
+                    {
+                        "step": int(cur_step),
+                        "event": "enter_rdv",
+                        "robot_id": int(robot_id),
+                        "hub_cid": adopted.rendezvous_hub,
+                        "reason": str(adopted.reason_summary),
+                    }
+                )
         else:
             if prev_in_rdv:
                 self.last_rdv_step[robot_id] = cur_step
@@ -1457,6 +1477,11 @@ class FastSlowEnv:
             "rssi_summary": rssi_summary,
             "fast_behavior": self.fast_behaviors[robot_id],
             "teammate_speed_bias": speed_biases,
+            "allow_closure_rdv": bool(
+                self.enable_slow_rdv
+                and (not self._is_ideal_comm())
+                and getattr(self.slow_planner, "allow_closure_rdv", True)
+            ),
         }
         mates_list: List[Dict[str, Any]] = []
         for tid, tb in sorted(self.teammate_intent_beliefs[robot_id].items()):
@@ -1639,12 +1664,35 @@ class FastSlowEnv:
                     "macro_path": list(res.macro_path),
                     "created_step": int(self._direct_submit_step.get(rid, self.step_count)),
                 }
+                _res_zone = getattr(res, "zone_priority_cids", None)
                 extra_raw = {
-                    "fast_behavior": str(getattr(raw, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP"),
-                    "guidance_confidence": float(np.clip(float(getattr(raw, "guidance_confidence", 1.0)), 0.2, 1.0)),
-                    "unseen_branch_forecast": _coerce_forecast_dict(getattr(raw, "unseen_branch_forecast", None)),
-                    "divergence_diagnosis": str(getattr(raw, "divergence_diagnosis", "") or ""),
-                    "zone_priority_cids": list(getattr(raw, "zone_priority_cids", []) or []),
+                    "fast_behavior": str(
+                        getattr(res, "fast_behavior", None)
+                        or getattr(raw, "fast_behavior", "BALANCED_SWEEP")
+                        or "BALANCED_SWEEP"
+                    ),
+                    "guidance_confidence": float(
+                        np.clip(
+                            float(
+                                getattr(res, "guidance_confidence", getattr(raw, "guidance_confidence", 1.0))
+                            ),
+                            0.2,
+                            1.0,
+                        )
+                    ),
+                    "unseen_branch_forecast": _coerce_forecast_dict(
+                        getattr(res, "unseen_branch_forecast", None)
+                        if getattr(res, "unseen_branch_forecast", None) is not None
+                        else getattr(raw, "unseen_branch_forecast", None)
+                    ),
+                    "divergence_diagnosis": str(
+                        getattr(res, "divergence_diagnosis", None)
+                        or getattr(raw, "divergence_diagnosis", "")
+                        or ""
+                    ),
+                    "zone_priority_cids": list(
+                        _res_zone if _res_zone is not None else (getattr(raw, "zone_priority_cids", []) or [])
+                    ),
                     "guidance_issued_step": int(self._direct_submit_step.get(rid, self.step_count)),
                 }
                 for ek, ev in extra_raw.items():

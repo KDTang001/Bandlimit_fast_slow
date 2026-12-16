@@ -992,7 +992,10 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
         map_path = os.path.join(PROJECT_ROOT, "DungeonMaps", "test", "complex", "101.png")
     assert os.path.exists(map_path)
 
-    ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
+    v2_best = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth")
+    v2_last = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth")
+    legacy_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
+    ckpt_path = v2_best if os.path.isfile(v2_best) else (v2_last if os.path.isfile(v2_last) else legacy_ckpt)
     ckpt = torch.load(ckpt_path, map_location="cpu")
     net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,
@@ -1001,7 +1004,14 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
         k_size=K_SIZE,
         max_teammates=MAX_TEAMMATES,
     )
-    net.load_state_dict(ckpt["policy_model"])
+    policy_sd = ckpt["policy_model"]
+    first_w = policy_sd.get("node_embedding.weight")
+    if first_w is not None and int(first_w.shape[1]) != int(NODE_INPUT_DIM):
+        from train_and_eval.train_fast_rl import warm_start_from_ir2_checkpoint
+
+        warm_start_from_ir2_checkpoint(net, ckpt_path)
+    else:
+        net.load_state_dict(policy_sd)
     net.eval()
 
     llm = LLMSlowPlanner(

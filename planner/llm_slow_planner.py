@@ -221,6 +221,7 @@ class SlowPlanResult:
     unseen_branch_forecast: Dict[str, str] = field(default_factory=dict)
     divergence_diagnosis: str = "none"
     robot_clearance: str = "heavy"
+    zone_priority_cids: List[int] = field(default_factory=list)
 
 
 @dataclass
@@ -245,13 +246,29 @@ _SYSTEM_PROMPT = (
     "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] [b<bias>] a<age>.\n"
     "1.Forecast<=3 fr cids->SHALLOW_DEADEND|DEEP_WING|CORRIDOR_SPINE.\n"
     "2.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
-    "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end); "
-    "RENDEZVOUS=sync@hub; CLOSURE_RDV=merge if local_fr==0&stale_p>0&allow_rdv.\n"
+    "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end), set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
+    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or mate RDV/CLS); "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(local_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
     "4.conf[0.2,1]; predicted_teammate_cleared=[int](never 'unclr').\n"
     "JSON:{\"unseen_branch_forecast\":{\"C0\":\"CORRIDOR_SPINE\"},\"predicted_teammate_cleared\":[int],"
     "\"divergence_diagnosis\":\"none|teammate_faster_than_expected|teammate_stalled_or_blocked|missed_rdv_timeout|overlap_risk\","
     "\"mode\":\"EXPLORE|RENDEZVOUS|CLOSURE_RDV\",\"fast_behavior\":\"BACKBONE_FAST|BALANCED_SWEEP|THOROUGH_CLOSURE\","
     "\"guidance_confidence\":0.85,\"target_sequence\":[int],\"rendezvous_hub\":int|null,"
+    "\"switch_to_rdv_after_first_comm\":false,\"reason_summary\":\"<=40c\"}"
+)
+
+_ABLATED_SYSTEM_PROMPT = (
+    "Slow Planner(<=25 comms,32b pkts).\n"
+    "Comms: cid+R(C/L/B/K/T/O/U/?=CORR/LIV/BED/KIT/BATH/OFF/UTIL/UNK) d(10px) f(fr/cfr) e(exits) r(rf>=4) v(vis) HVY DEB c(clm) >adj.\n"
+    "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] a<age>.\n"
+    "1.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
+    "2.EXPLORE=1..3 unclaimed fr cids, set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
+    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or mate RDV/CLS); "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(local_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
+    "3.predicted_teammate_cleared=[int](never 'unclr').\n"
+    "JSON:{\"predicted_teammate_cleared\":[int],"
+    "\"mode\":\"EXPLORE|RENDEZVOUS|CLOSURE_RDV\","
+    "\"target_sequence\":[int],\"rendezvous_hub\":int|null,"
     "\"switch_to_rdv_after_first_comm\":false,\"reason_summary\":\"<=40c\"}"
 )
 
@@ -875,6 +892,8 @@ class LLMSlowPlanner:
         config: Optional[Any] = None,
         api_key: Optional[str] = None,
         enable_tom_packet: bool = True,
+        allow_closure_rdv: bool = True,
+        use_forecast_mode_mod: bool = True,
     ) -> None:
         if config is not None:
             base_url = str(getattr(config, "vllm_base_url", base_url))
@@ -890,6 +909,8 @@ class LLMSlowPlanner:
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.allow_rendezvous = bool(allow_rendezvous)
+        self.allow_closure_rdv = bool(allow_closure_rdv) and self.allow_rendezvous
+        self.use_forecast_mode_mod = bool(use_forecast_mode_mod)
         self.enable_tom_packet = bool(enable_tom_packet)
         self.token_budget_min = int(token_budget_min)
         self.token_budget_max = int(token_budget_max)
@@ -917,6 +938,36 @@ class LLMSlowPlanner:
         self._next_request_id = 0
         self._inflight: Dict[int, Dict[str, Any]] = {}
         self._runtime_states: Dict[int, RobotPlanRuntimeState] = {}
+        self.llm_success_calls: int = 0
+        self.llm_fallback_calls: int = 0
+        self.prompt_tokens_list: List[int] = []
+
+    def reset(self) -> None:
+        """Reset per-episode in-flight queues, runtime state, and call telemetry."""
+        with self._lock:
+            self._inflight.clear()
+            self._runtime_states.clear()
+        self.llm_success_calls = 0
+        self.llm_fallback_calls = 0
+        self.prompt_tokens_list.clear()
+
+    def drain_inflight_outcomes(self) -> None:
+        """Resolve trailing unpolled in-flight futures after an episode ends."""
+        with self._lock:
+            entries = list(self._inflight.items())
+            self._inflight.clear()
+        for _rid, entry in entries:
+            try:
+                res = entry["future"].result(timeout=float(self.timeout_sec) + 2.0)
+                if res.get("used_fallback", False):
+                    self.llm_fallback_calls += 1
+                else:
+                    self.llm_success_calls += 1
+                pt = int(res.get("prompt_tokens", 0) or 0)
+                if pt > 0:
+                    self.prompt_tokens_list.append(pt)
+            except Exception:
+                self.llm_fallback_calls += 1
 
     # ------------------------------------------------------------------
     # Graph-to-Text Prompt Construction & Token Budget Enforcement [600, 1000]
@@ -1083,12 +1134,14 @@ class LLMSlowPlanner:
             "clr": clearance_str,
             "allow_rdv": bool(self.allow_rendezvous and (not is_ideal_comm)),
         }
+        delta_m_min_val = int(self_state.get("delta_m_min", 1500))
         compact_self = {
             "rid": int(self_state.get("robot_id", 0)),
             "cid": curr_cid,
             "kf_m2": known_free_m2,
             "local_fr": local_frontier_cnt,
             "unsync": unsynced_val,
+            "d_min": delta_m_min_val,
             "hbw_ago": steps_since_hbw,
             "stale_p": stale_peers_cnt,
             "rssi": rssi_summary,
@@ -1176,7 +1229,7 @@ class LLMSlowPlanner:
                 a_tag = anom_abbr.get(m["anomaly"], m["anomaly"][:8])
                 if a_tag:
                     m_parts.append(a_tag)
-                if abs(m["speed_bias"] - 1.0) >= 0.01:
+                if self.use_forecast_mode_mod and abs(m["speed_bias"] - 1.0) >= 0.01:
                     m_parts.append(f"b{m['speed_bias']:.2f}")
                 m_parts.append(f"a{m['age']}")
                 mate_rows.append(" ".join(m_parts))
@@ -1185,7 +1238,11 @@ class LLMSlowPlanner:
             if compact_dir and len(mission_payload["dir"]) > 75:
                 mission_payload["dir"] = mission_payload["dir"][:75]
 
-            div_out = [d[:note_cap] for d in div_clean] if note_cap else div_clean
+            div_out = (
+                ([d[:note_cap] for d in div_clean] if note_cap else div_clean)
+                if self.use_forecast_mode_mod
+                else []
+            )
             mem_out = [m[:note_cap] for m in mems_clean] if note_cap else mems_clean
 
             state_obj: Dict[str, Any] = {
@@ -1193,16 +1250,18 @@ class LLMSlowPlanner:
                 "self_state": compact_self,
                 "semantic_communities": comm_rows,
                 "teammate_beliefs": mate_rows,
-                "divergence_log": div_out,
                 "reflection_memories": mem_out,
             }
+            if self.use_forecast_mode_mod:
+                state_obj["divergence_log"] = div_out
             state_json = json.dumps(state_obj, separators=(",", ":"), ensure_ascii=False)
             return f"STATE_JSON:{state_json}"
 
+        sys_prompt = _SYSTEM_PROMPT if self.use_forecast_mode_mod else _ABLATED_SYSTEM_PROMPT
         max_comms = min(25, len(comms))
         user_msg = _render_user(max_comms=max_comms, adj_cap=2)
         messages = [
-            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_msg},
         ]
         est = self.estimate_prompt_tokens(messages)
@@ -1232,17 +1291,31 @@ class LLMSlowPlanner:
 
         # Pad concisely when below lower budget (e.g., initial/small graphs)
         if est < self.token_budget_min + 45:
-            pad_clauses = [
-                "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids from semantic_communities;",
-                "(b) forecast unseen branches via room R, exits e, frontiers f, and corridor open frontiers cfr (CORRIDOR_SPINE vs SHALLOW_DEADEND);",
-                "(c) keep light SCOUT clearance out of HVY rooms/bridges and choose THOROUGH_CLOSURE or CLOSURE_RDV when local_frontier_cnt==0;",
-                "(d) calibrate guidance_confidence in [0.2,1.0] against peer age, rssi, and divergence_log;",
-                "(e) diversify initial frontier branches across teammates to minimize redundant travel and overlap;",
-                "(f) prefer nearest unclaimed frontier-rich hubs when all local regions are balanced;",
-                "(g) select RENDEZVOUS when unsynced peer gains and steps_since_hbw_sync indicate stale map divergence;",
-                "(h) never mark any 'unclr' community from reflection_memories as cleared in predicted_teammate_cleared;",
-                "(i) align fast_behavior to room topology: BACKBONE_FAST for multi-exit corridors, THOROUGH_CLOSURE for enclosed rooms.",
-            ]
+            if self.use_forecast_mode_mod:
+                pad_clauses = [
+                    "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids from semantic_communities;",
+                    "(b) forecast unseen branches via room R, exits e, frontiers f, and corridor open frontiers cfr (CORRIDOR_SPINE vs SHALLOW_DEADEND);",
+                    "(c) keep light SCOUT clearance out of HVY rooms/bridges and choose THOROUGH_CLOSURE or CLOSURE_RDV when local_frontier_cnt==0;",
+                    "(d) calibrate guidance_confidence in [0.2,1.0] against peer age, rssi, and divergence_log;",
+                    "(e) diversify initial frontier branches across teammates to minimize redundant travel and overlap;",
+                    "(f) prefer nearest unclaimed frontier-rich hubs when all local regions are balanced;",
+                    "(g) select RENDEZVOUS when unsynced peer gains and steps_since_hbw_sync indicate stale map divergence;",
+                    "(h) never mark any 'unclr' community from reflection_memories as cleared in predicted_teammate_cleared;",
+                    "(i) align fast_behavior to room topology: BACKBONE_FAST for multi-exit corridors, THOROUGH_CLOSURE for enclosed rooms.",
+                ]
+            else:
+                pad_clauses = [
+                    "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids listed inside semantic_communities;",
+                    "(b) keep light SCOUT clearance units out of HVY rooms and bridges so robots never stall on blocked edges;",
+                    "(c) choose CLOSURE_RDV toward a central accessible hub whenever local_fr==0 and stale_p>0 with allow_rdv true;",
+                    "(d) diversify frontier target branches across teammates using claimed counts c and mate cids to reduce redundant overlap;",
+                    "(e) select RENDEZVOUS when unsynced peer gain g and high-bw sync lag hbw_ago indicate stale map divergence across units;",
+                    "(f) prefer nearest unclaimed frontier-rich accessible hubs when local regions appear evenly balanced across peers;",
+                    "(g) never mark any 'unclr' community noted in reflection_memories as cleared inside predicted_teammate_cleared;",
+                    "(h) account for RF shielding weights r and offline peer links when picking safe rendezvous meeting hubs;",
+                    "(i) plan along valid community adjacency >adj links and avoid disconnected isolated community identifiers;",
+                    "(j) emit strictly compact valid JSON matching the exact schema keys with no extra prose or markdown wrappers.",
+                ]
             extra = ""
             for clause in pad_clauses:
                 if self.estimate_prompt_tokens(messages) >= self.token_budget_min + 55:
@@ -1284,21 +1357,31 @@ class LLMSlowPlanner:
         switch_rdv = bool(raw_plan.switch_to_rdv_after_first_comm)
         rdv_hub = raw_plan.rendezvous_hub
 
+        eff_allow_closure = bool(allow_closure_rdv) and bool(self.allow_closure_rdv)
         if disallow_rdv:
             mode = "EXPLORE"
             switch_rdv = False
             rdv_hub = None
-        elif mode == "CLOSURE_RDV" and not allow_closure_rdv:
+        elif mode == "CLOSURE_RDV" and not eff_allow_closure:
             mode = "RENDEZVOUS"
+
+        forecast_out = dict(raw_plan.unseen_branch_forecast) if self.use_forecast_mode_mod else {}
+        diag_out = raw_plan.divergence_diagnosis if self.use_forecast_mode_mod else "none"
+        beh_out = raw_plan.fast_behavior if self.use_forecast_mode_mod else "BALANCED_SWEEP"
+        conf_out = (
+            float(min(1.0, max(0.2, float(raw_plan.guidance_confidence))))
+            if self.use_forecast_mode_mod
+            else 1.0
+        )
 
         if not comms:
             fixed = SlowPlanSchema(
-                unseen_branch_forecast=dict(raw_plan.unseen_branch_forecast),
+                unseen_branch_forecast=forecast_out,
                 predicted_teammate_cleared=list(raw_plan.predicted_teammate_cleared),
-                divergence_diagnosis=raw_plan.divergence_diagnosis,
+                divergence_diagnosis=diag_out,
                 mode=mode,
-                fast_behavior=raw_plan.fast_behavior,
-                guidance_confidence=float(min(1.0, max(0.2, float(raw_plan.guidance_confidence)))),
+                fast_behavior=beh_out,
+                guidance_confidence=conf_out,
                 target_sequence=list(raw_plan.target_sequence),
                 rendezvous_hub=rdv_hub,
                 switch_to_rdv_after_first_comm=switch_rdv,
@@ -1397,12 +1480,12 @@ class LLMSlowPlanner:
             int(c) for c in raw_plan.predicted_teammate_cleared if int(c) in comms
         ]
         repaired_plan = SlowPlanSchema(
-            unseen_branch_forecast=dict(raw_plan.unseen_branch_forecast),
+            unseen_branch_forecast=forecast_out,
             predicted_teammate_cleared=pred_cleared,
-            divergence_diagnosis=raw_plan.divergence_diagnosis,
+            divergence_diagnosis=diag_out,
             mode=mode,
-            fast_behavior=raw_plan.fast_behavior,
-            guidance_confidence=float(min(1.0, max(0.2, float(raw_plan.guidance_confidence)))),
+            fast_behavior=beh_out,
+            guidance_confidence=conf_out,
             target_sequence=valid_seq[:3],
             rendezvous_hub=None if rdv_hub is None else int(rdv_hub),
             switch_to_rdv_after_first_comm=switch_rdv,
@@ -1868,7 +1951,7 @@ class LLMSlowPlanner:
             robot_id=rid,
             reflection_memories=entry.get("reflection_memories"),
             robot_clearance=clearance_str,
-            allow_closure_rdv=bool(self_state.get("allow_closure_rdv", True)),
+            allow_closure_rdv=bool(self_state.get("allow_closure_rdv", self.allow_closure_rdv)),
         )
         ordered_cids, macro_path = self.solve_tsp_macro_path(
             own_pos=own_pos,
@@ -1887,6 +1970,39 @@ class LLMSlowPlanner:
         )
         i_rdv = 1.0 if validated_plan.mode in ("RENDEZVOUS", "CLOSURE_RDV") else 0.0
 
+        if res["used_fallback"]:
+            self.llm_fallback_calls += 1
+        else:
+            self.llm_success_calls += 1
+        pt = int(res["prompt_tokens"])
+        if pt > 0:
+            self.prompt_tokens_list.append(pt)
+
+        zone_prio_cids: List[int] = []
+        if self.use_forecast_mode_mod:
+            if validated_plan.mode in ("RENDEZVOUS", "CLOSURE_RDV") and validated_plan.rendezvous_hub is not None:
+                zone_prio_cids = [int(validated_plan.rendezvous_hub)]
+            else:
+                comms_zp, _ = _extract_graph_structures(cgraph)
+                for cid_z in ordered_cids or validated_plan.target_sequence:
+                    ci = int(cid_z)
+                    if ci in comms_zp and ci not in zone_prio_cids:
+                        if not (clearance_str == "light" and comms_zp[ci].get("has_heavy_only", False)):
+                            zone_prio_cids.append(ci)
+                for k_fc, lbl_fc in validated_plan.unseen_branch_forecast.items():
+                    if len(zone_prio_cids) >= 4:
+                        break
+                    ci_fc = _coerce_int_cid(k_fc)
+                    if ci_fc is None or ci_fc not in comms_zp or ci_fc in zone_prio_cids:
+                        continue
+                    if clearance_str == "light" and comms_zp[ci_fc].get("has_heavy_only", False):
+                        continue
+                    if (
+                        (validated_plan.fast_behavior == "BACKBONE_FAST" and lbl_fc == "CORRIDOR_SPINE")
+                        or (validated_plan.fast_behavior == "THOROUGH_CLOSURE" and lbl_fc in ("DEEP_WING", "SHALLOW_DEADEND"))
+                    ):
+                        zone_prio_cids.append(ci_fc)
+
         return SlowPlanResult(
             robot_id=rid,
             request_id=entry["request_id"],
@@ -1904,11 +2020,12 @@ class LLMSlowPlanner:
             used_fallback=bool(res["used_fallback"]),
             error_message=str(res["error_message"]),
             raw_response_text=str(res["raw_response_text"]),
-            fast_behavior=validated_plan.fast_behavior,
-            guidance_confidence=float(validated_plan.guidance_confidence),
-            unseen_branch_forecast=dict(validated_plan.unseen_branch_forecast),
-            divergence_diagnosis=str(validated_plan.divergence_diagnosis),
+            fast_behavior=validated_plan.fast_behavior if self.use_forecast_mode_mod else "BALANCED_SWEEP",
+            guidance_confidence=float(validated_plan.guidance_confidence) if self.use_forecast_mode_mod else 1.0,
+            unseen_branch_forecast=dict(validated_plan.unseen_branch_forecast) if self.use_forecast_mode_mod else {},
+            divergence_diagnosis=str(validated_plan.divergence_diagnosis) if self.use_forecast_mode_mod else "none",
             robot_clearance=clearance_str,
+            zone_priority_cids=zone_prio_cids,
         )
 
     def plan_sync(

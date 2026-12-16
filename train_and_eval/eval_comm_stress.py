@@ -1,21 +1,21 @@
-"""R4 Communication Stress Evaluation & Ablation Benchmark (6 configs x 4 regimes).
+"""ProcTHOR Communication Stress Evaluation & Ablation Benchmark (5 configs x 4 regimes).
 
 Strictly zero fabricated or hardcoded metrics: every number in eval_episodes.csv,
 eval_summary.csv, eval_summary.json, and fig4_trajectory_showcase.json comes from
-real multi-seed execution of:
-  1. IR2               : Native PolicyNet(6, 128) + native Env / Graph_generator
-                         under CommChannel's 4 physical high-BW link regimes
-                         (narrowband & DDCL disabled).
-  2. Heuristic-FS      : Trained AttentionPolicyNet + MockSlowPlanner (zero LLM).
-  3. w/o ToM & Packet  : AttentionPolicyNet + LLMSlowPlanner + ReflectionManager
-                         with enable_tom_packet=False (no 24-bit packet / DDCL).
-  4. w/o Slow-RDV      : AttentionPolicyNet + LLMSlowPlanner(allow_rendezvous=False)
-                         + ReflectionManager with enable_slow_rdv=False.
-  5. w/o Reconnect-Refl: AttentionPolicyNet + LLMSlowPlanner + ReflectionManager
-                         with enable_reconnect_refl=False (no Event B / memory).
-  6. Ours              : Full system (AttentionPolicyNet + 24-bit packet + DDCL
-                         + live vLLM LLMSlowPlanner + OR-Tools TSP + Dual-Event
-                         ReflectionManager).
+real multi-seed execution on held-out multi-room ProcTHOR-10K houses (val + test):
+  1. IR2                    : Native PolicyNet(6, 128) + _IR2StressEnv under shared
+                              ProcTHOR physics (role speed, debris slow, heavy-only
+                              clearance, RF/wall attenuation) & strict min_ind>=0.95.
+  2. Heuristic-FS           : Trained 11-dim Fast-RL + zero-NLP HeuristicSlowPlanner
+                              (32-bit packets, geometric RDV/CLOSURE_RDV, clearance).
+  3. Passive-Sync           : LLMSlowPlanner v2 + ReflectionManager v2 + 11-dim
+                              Fast-RL with allow_rendezvous=False, allow_closure_rdv=False.
+  4. w/o Forecast & Mode-Mod: Ablated LLMSlowPlanner (use_forecast_mode_mod=False)
+                              + ReflectionManager(enabled_event_b=False) retaining
+                              Event A, 32-bit packets, RDV & CLOSURE_RDV.
+  5. Ours                   : Complete v2 system (11-dim Fast-RL + 32-bit packets
+                              + DDCL + RELAY RF bridging + live LLMSlowPlanner v2
+                              + Event A/B ReflectionManager + RDV & CLOSURE_RDV).
 """
 
 from __future__ import annotations
@@ -57,9 +57,18 @@ from config.fs_config import (  # noqa: E402
     MAX_TEAMMATES,
     NODE_INPUT_DIM,
     get_comm_config,
+    get_default_team_roles,
+    get_role_spec,
 )
 from env.comm_channel import CommChannel  # noqa: E402
-from env.fs_env import FastSlowEnv, _fast_sensor_scan  # noqa: E402
+from env.fs_env import FastSlowEnv, _fast_sensor_scan, _segment_has_debris  # noqa: E402
+from env.graph_generator import _segment_heavy_only_info  # noqa: E402
+from maps.procthor_adapter import (  # noqa: E402
+    HAZARD_DEBRIS_SLOW,
+    HAZARD_HEAVY_ONLY,
+    ProcTHORBuilding,
+    load_procthor_pool,
+)
 from model.attention_net import AttentionPolicyNet  # noqa: E402
 from planner.llm_slow_planner import LLMSlowPlanner, SlowPlanResult  # noqa: E402
 from planner.mock_slow_planner import (  # noqa: E402
@@ -71,12 +80,13 @@ from planner.mock_slow_planner import (  # noqa: E402
 from planner.reflection_manager import ReflectionManager  # noqa: E402
 
 
+DEFAULT_OUTPUT_DIR: str = os.path.join(_PROJECT_ROOT, "results_v2")
+
 ALL_CONFIGS: Tuple[str, ...] = (
     "IR2",
     "Heuristic-FS",
-    "w/o ToM & Packet",
-    "w/o Slow-RDV",
-    "w/o Reconnect-Refl",
+    "Passive-Sync",
+    "w/o Forecast & Mode-Mod",
     "Ours",
 )
 
@@ -98,12 +108,20 @@ EPISODE_CSV_FIELDS: List[str] = [
     "n_agent",
     "max_steps",
     "steps",
+    "mission_directive",
+    "team_roles",
     "explored_rate",
+    "team_union_explored_rate",
     "mean_ind_explored_rate",
+    "min_ind_explored_rate",
+    "all_merged_success_rate",
+    "mission_compliance_rate",
+    "scout_heavy_only_violations",
     "success",
     "max_travel_dist",
     "mean_travel_dist",
     "steps_to_95_coverage",
+    "steps_to_full_merge",
     "overlap_ratio",
     "bits_per_step",
     "total_bits",
@@ -118,94 +136,136 @@ EPISODE_CSV_FIELDS: List[str] = [
     "episode_wall_sec",
     "reconnect_events",
     "rdv_switch_events",
+    "closure_rdv_events",
     "event_a_triggers",
     "event_b_triggers",
 ]
 
 SUMMARY_METRIC_KEYS: Tuple[str, ...] = (
     "explored_rate",
+    "team_union_explored_rate",
+    "mean_ind_explored_rate",
+    "min_ind_explored_rate",
+    "all_merged_success_rate",
+    "mission_compliance_rate",
     "max_travel_dist",
     "mean_travel_dist",
     "steps_to_95_coverage",
+    "steps_to_full_merge",
     "overlap_ratio",
     "bits_per_step",
     "llm_calls",
     "blocking_wait_ratio",
     "async_llm_compute_ratio",
+    "rdv_switch_events",
+    "closure_rdv_events",
 )
 
 
 # ---------------------------------------------------------------------------
-# Scenario Suite Builder
+# Held-Out ProcTHOR-10K Scenario Suite Builder
 # ---------------------------------------------------------------------------
 
+_PROCTHOR_POOL_CACHE: Dict[Tuple[str, int], List[ProcTHORBuilding]] = {}
+_PROCTHOR_BY_ID: Dict[Tuple[str, str], ProcTHORBuilding] = {}
 
-def _list_sorted_maps(rel_dir: str) -> List[str]:
-    full = os.path.join(_PROJECT_ROOT, rel_dir)
-    if not os.path.isdir(full):
-        return []
-    return sorted(
-        os.path.join(full, f)
-        for f in os.listdir(full)
-        if f.lower().endswith((".png", ".jpg", ".bmp"))
-    )
+
+def _get_cached_procthor_pool(split: str, min_rooms: int = 6) -> List[ProcTHORBuilding]:
+    key = (str(split), int(min_rooms))
+    if key not in _PROCTHOR_POOL_CACHE:
+        pool = load_procthor_pool(split=str(split), min_rooms=int(min_rooms), limit=64)
+        _PROCTHOR_POOL_CACHE[key] = pool
+        for b in pool:
+            _PROCTHOR_BY_ID[(str(b.split), str(b.house_id))] = b
+    return _PROCTHOR_POOL_CACHE[key]
+
+
+def _resolve_procthor_building(split: str, house_id: str) -> ProcTHORBuilding:
+    key = (str(split), str(house_id))
+    if key not in _PROCTHOR_BY_ID:
+        _get_cached_procthor_pool(split=str(split), min_rooms=6)
+    if key not in _PROCTHOR_BY_ID:
+        _get_cached_procthor_pool(split=str(split), min_rooms=4)
+    return _PROCTHOR_BY_ID[key]
 
 
 def build_eval_scenarios(n_seeds: int = 6, base_seed: int = 4200) -> List[Dict[str, Any]]:
-    """Build deterministic multi-seed wide-corridor evaluation scenarios emphasizing large multi-branch dungeons.
+    """Build balanced held-out ProcTHOR-10K scenarios (val + test, min_rooms >= 6).
 
-    Default 6-seed suite:
-      - 4 large 800x800 wide-corridor generated/complex_gen dungeons (5 robots, 22-34 px corridors)
-      - 1 widest native 500x500 test/hybrid map (343.png, 4 robots)
-      - 1 wide 500x500 generated/hybrid_gen map (003.png, 4 robots, 20-30 px corridors)
+    Selects multi-room houses filtered for healthy navigable free area (>= 0.40),
+    balanced across 800x800 (5 heterogeneous robots, max_steps=360) and 500x500
+    (4 heterogeneous robots, max_steps=260), paired cleanly with Directives A/B/C.
     """
-    hybrid_maps_raw = _list_sorted_maps(os.path.join("DungeonMaps", "test", "hybrid"))
-    hybrid_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "hybrid_gen"))
-    complex_gen_maps = _list_sorted_maps(os.path.join("DungeonMaps", "generated", "complex_gen"))
+    val_pool = _get_cached_procthor_pool("val", min_rooms=6)
+    test_pool = _get_cached_procthor_pool("test", min_rooms=6)
 
-    preferred_hybrid = ("343.png", "318.png", "340.png", "339.png", "338.png")
-    by_name = {os.path.basename(p): p for p in hybrid_maps_raw}
-    hybrid_maps: List[str] = [by_name[n] for n in preferred_hybrid if n in by_name]
-    seen_h = set(hybrid_maps)
-    hybrid_maps.extend(p for p in hybrid_maps_raw if p not in seen_h)
+    def _free_ratio(b: ProcTHORBuilding) -> float:
+        return float(np.count_nonzero(b.occupancy > 150)) / float(max(1, b.map_h * b.map_w))
 
-    # Weighted pool schedule: 2/3 large 800x800 complex_gen, 1/6 test/hybrid, 1/6 hybrid_gen
-    pool_specs: List[Tuple[str, List[str], int, int, bool]] = []
-    if complex_gen_maps:
-        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
-    if hybrid_maps:
-        pool_specs.append(("test/hybrid", hybrid_maps, 4, 196, True))
-    if complex_gen_maps:
-        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
-    if hybrid_gen_maps:
-        pool_specs.append(("generated/hybrid_gen", hybrid_gen_maps, 4, 196, False))
-    if complex_gen_maps:
-        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
-        pool_specs.append(("generated/complex_gen", complex_gen_maps, 5, 280, False))
-    if not pool_specs:
-        raise FileNotFoundError("No evaluation maps found under DungeonMaps/test or DungeonMaps/generated.")
+    def _partition(pool: Sequence[ProcTHORBuilding]) -> Tuple[List[ProcTHORBuilding], List[ProcTHORBuilding]]:
+        healthy = [b for b in pool if _free_ratio(b) >= 0.40]
+        if len(healthy) < 4:
+            healthy = [b for b in pool if _free_ratio(b) >= 0.25]
+        large = [b for b in healthy if b.map_h > 550]
+        medium = [b for b in healthy if b.map_h <= 550]
+        return large, medium
 
-    pool_counters: Dict[str, int] = {}
+    val_large, val_med = _partition(val_pool)
+    test_large, test_med = _partition(test_pool)
+
+    # Interleave test & val cleanly so even pairs preserve both split & size balance
+    large_interleaved: List[ProcTHORBuilding] = []
+    for idx in range(max(len(test_large), len(val_large))):
+        if idx < len(test_large):
+            large_interleaved.append(test_large[idx])
+        if idx < len(val_large):
+            large_interleaved.append(val_large[idx])
+
+    med_interleaved: List[ProcTHORBuilding] = []
+    for idx in range(max(len(test_med), len(val_med))):
+        if idx < len(val_med):
+            med_interleaved.append(val_med[idx])
+        if idx < len(test_med):
+            med_interleaved.append(test_med[idx])
+
+    if not large_interleaved or not med_interleaved:
+        combined = large_interleaved + med_interleaved
+        if not combined:
+            raise FileNotFoundError("No held-out ProcTHOR-10K buildings found in val/test pools.")
+        schedule = combined
+    else:
+        schedule = []
+        max_len = max(len(large_interleaved), len(med_interleaved))
+        for idx in range(max_len):
+            schedule.append(large_interleaved[idx % len(large_interleaved)])
+            schedule.append(med_interleaved[idx % len(med_interleaved)])
+
+    directives_cycle = ("A", "A", "B", "B", "C", "C")
     scenarios: List[Dict[str, Any]] = []
     for seed_idx in range(n_seeds):
-        pool_name, paths, n_agent, max_steps, use_head_order = pool_specs[seed_idx % len(pool_specs)]
-        k = pool_counters.get(pool_name, 0)
-        pool_counters[pool_name] = k + 1
-        if use_head_order:
-            map_pos = k % len(paths)
-        else:
-            stride = max(1, len(paths) // max(4, n_seeds))
-            map_pos = (k * stride + 3) % len(paths)
-        m_path = paths[map_pos]
+        b = schedule[seed_idx % len(schedule)]
+        is_large = int(b.map_h) > 550
+        n_agent = 5 if is_large else 4
+        max_steps = 360 if is_large else 260
+        team_roles = list(get_default_team_roles(n_agent))
+        directive = directives_cycle[seed_idx % len(directives_cycle)]
         scenarios.append(
             {
                 "seed_idx": int(seed_idx),
                 "seed": int(base_seed + seed_idx * 17),
-                "map_pool": pool_name,
-                "map_name": os.path.basename(m_path),
-                "map_path": m_path,
+                "building_split": str(b.split),
+                "house_id": str(b.house_id),
+                "building": b,
+                "map_pool": f"procthor/{b.split}",
+                "map_name": str(b.house_id),
+                "map_path": f"procthor://{b.split}/{b.house_id}",
+                "map_h": int(b.map_h),
+                "map_w": int(b.map_w),
+                "num_rooms": int(b.num_rooms),
                 "n_agent": int(n_agent),
                 "max_steps": int(max_steps),
+                "team_roles": team_roles,
+                "mission_directive": str(directive),
             }
         )
     return scenarios
@@ -237,11 +297,15 @@ class ReflectionManagerEnvAdapter:
             enabled_event_b=enable_event_b,
         )
         self.is_periodic_only = (not bool(enable_event_a)) and (not bool(enable_event_b))
+        self._env: Optional[FastSlowEnv] = None
         self.prev_free_counts: Dict[int, int] = {}
         self.last_sync_step: Dict[Tuple[int, int], int] = {}
         self.last_predicted_cleared: Dict[int, List[int]] = {}
         self.event_a_triggers: int = 0
         self.event_b_triggers: int = 0
+
+    def bind_env(self, env: FastSlowEnv) -> None:
+        self._env = env
 
     def reset(self) -> None:
         self.rm.reset()
@@ -254,6 +318,9 @@ class ReflectionManagerEnvAdapter:
     def get_memories(self, robot_id: int) -> List[str]:
         return self.rm.get_memories(robot_id=robot_id)
 
+    def get_teammate_speed_biases(self, robot_id: int) -> Dict[int, float]:
+        return self.rm.get_teammate_speed_biases(robot_id=int(robot_id))
+
     def notify_plan_adopted(
         self,
         robot_id: int,
@@ -261,12 +328,17 @@ class ReflectionManagerEnvAdapter:
         plan: SlowPlan,
         community_graph: Any = None,
     ) -> None:
-        target_cid = plan.target_sequence[0] if plan.target_sequence else None
+        target_cid = (
+            int(plan.target_sequence[0])
+            if (getattr(plan, "mode", "EXPLORE") == "EXPLORE" and plan.target_sequence)
+            else None
+        )
         self.rm.notify_plan_adopted(step=step, target_cid=target_cid, robot_id=robot_id)
         self.last_predicted_cleared[int(robot_id)] = [int(c) for c in plan.predicted_teammate_cleared]
         if community_graph is not None:
             nodes = getattr(community_graph, "nodes", {})
-            for tid in range(8):
+            n_peers = self._env.n_agent if self._env is not None else 8
+            for tid in range(n_peers):
                 if tid != robot_id:
                     self.rm.snapshot_pre_merge(
                         robot_id=robot_id,
@@ -303,13 +375,12 @@ class ReflectionManagerEnvAdapter:
         if current_plan is not None:
             if current_plan.predicted_teammate_cleared:
                 pred_cleared = [int(c) for c in current_plan.predicted_teammate_cleared]
-            plan_mode = str(getattr(current_plan, "mode", "EXPLORE"))
+            plan_mode = str(getattr(current_plan, "mode", "EXPLORE")).upper()
             if current_plan.target_sequence:
                 tcid = int(current_plan.target_sequence[0])
                 if tcid in nodes:
                     target_cid = tcid
                     cn = nodes[tcid]
-                    # Suppress false target_cleared triggers during RENDEZVOUS toward an explored hub.
                     target_frontiers = int(cn.frontier_count) if plan_mode == "EXPLORE" else None
                     geo_dist = float(math.hypot(float(cn.centroid[0]) - own_pos[0], float(cn.centroid[1]) - own_pos[1]))
                     if nodes:
@@ -324,8 +395,6 @@ class ReflectionManagerEnvAdapter:
                             }
                             cid_path = _astar_community_path(curr_cid, tcid, comm_dict, adj)
                             if len(cid_path) >= 2:
-                                # Measure forward geodesic distance from own_pos directly to next hop
-                                # (avoid backward detour to cid_path[0] centroid which makes progress < 0!)
                                 d_sum = math.hypot(
                                     comm_dict[cid_path[1]]["centroid"][0] - own_pos[0],
                                     comm_dict[cid_path[1]]["centroid"][1] - own_pos[1],
@@ -337,9 +406,9 @@ class ReflectionManagerEnvAdapter:
                                     )
                                 geo_dist = float(d_sum)
 
-        # Snapshot pre-merge state before CommChannel runs on this step
+        n_peers = self._env.n_agent if self._env is not None else 8
         if nodes:
-            for tid in range(8):
+            for tid in range(n_peers):
                 if tid != rid:
                     self.rm.snapshot_pre_merge(
                         robot_id=rid,
@@ -349,9 +418,22 @@ class ReflectionManagerEnvAdapter:
                         step=step,
                     )
 
-        if in_flight or plan_mode == "RENDEZVOUS":
+        if in_flight or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
             return False
 
+        blockage_disc = False
+        rf_blackout = False
+        local_frontiers_cleared = False
+        has_unsynced_peers = False
+        if self._env is not None:
+            blockage_disc = bool(self._env._pending_blockage_discovered[rid])
+            rf_blackout = bool(self._env._pending_rf_blackout_entry[rid])
+            self._env._pending_blockage_discovered[rid] = False
+            self._env._pending_rf_blackout_entry[rid] = False
+            local_frontiers_cleared = bool(len(self._env.frontiers[rid]) == 0)
+            has_unsynced_peers = bool(len(self._env._get_unsynced_peers(rid)) > 0)
+
+        target_comm_obj = nodes.get(target_cid) if (target_cid is not None and isinstance(nodes, dict)) else None
         res = self.rm.update_step(
             step=step,
             delta_free=delta_free,
@@ -359,6 +441,11 @@ class ReflectionManagerEnvAdapter:
             target_frontier_count=target_frontiers,
             geo_dist_to_target=geo_dist,
             robot_id=rid,
+            target_community=target_comm_obj,
+            blockage_discovered=blockage_disc,
+            rf_blackout_entry=rf_blackout,
+            local_frontiers_cleared=local_frontiers_cleared,
+            has_unsynced_peers=has_unsynced_peers,
         )
         if res.triggered:
             self.event_a_triggers += 1
@@ -378,8 +465,6 @@ class ReflectionManagerEnvAdapter:
         if not reconnected_peers:
             return False
 
-        # Update link sync steps for all reconnected peers, then evaluate Event B once
-        # per distinct merge delta (prev_belief -> merged_belief) on this step.
         peer_disc: List[Tuple[int, int]] = []
         for peer in reconnected_peers:
             tid = int(peer)
@@ -389,6 +474,7 @@ class ReflectionManagerEnvAdapter:
             peer_disc.append((tid, disc_steps))
 
         rep_tid, rep_disc = max(peer_disc, key=lambda x: (x[1], -x[0]))
+        bias_out: Dict[int, float] = {}
         ev_b = self.rm.evaluate_event_b(
             robot_id=rid,
             teammate_id=rep_tid,
@@ -398,6 +484,7 @@ class ReflectionManagerEnvAdapter:
             disconnected_steps=rep_disc,
             topo_manager=topo_manager,
             step=step,
+            teammate_speed_bias_out=bias_out,
         )
         if ev_b.triggered:
             self.event_b_triggers += 1
@@ -405,17 +492,21 @@ class ReflectionManagerEnvAdapter:
 
 
 class LLMSlowPlannerEnvAdapter:
-    """Adapts LLMSlowPlanner's async API to FastSlowEnv's slow_planner hooks."""
+    """Adapts LLMSlowPlanner's async API to FastSlowEnv's slow_planner hooks with full v2 ProcTHOR forwarding."""
 
     def __init__(
         self,
         planner: LLMSlowPlanner,
         reflection_adapter: Optional[ReflectionManagerEnvAdapter] = None,
         allow_rendezvous: bool = True,
+        allow_closure_rdv: bool = True,
+        use_forecast_mode_mod: bool = True,
     ) -> None:
         self.planner = planner
         self.reflection_adapter = reflection_adapter
         self.allow_rendezvous = bool(allow_rendezvous)
+        self.allow_closure_rdv = bool(allow_closure_rdv) and self.allow_rendezvous
+        self.use_forecast_mode_mod = bool(use_forecast_mode_mod)
         self._env: Optional[FastSlowEnv] = None
         self._last_submit_step: Dict[int, int] = {}
         self._last_sync_step: Dict[int, int] = {}
@@ -427,11 +518,11 @@ class LLMSlowPlannerEnvAdapter:
 
     def bind_env(self, env: FastSlowEnv) -> None:
         self._env = env
+        if self.reflection_adapter is not None:
+            self.reflection_adapter.bind_env(env)
 
     def reset(self) -> None:
-        with self.planner._lock:
-            self.planner._inflight.clear()
-            self.planner._runtime_states.clear()
+        self.planner.reset()
         self._last_submit_step.clear()
         self._last_sync_step.clear()
         self._pending_force.clear()
@@ -441,14 +532,12 @@ class LLMSlowPlannerEnvAdapter:
         self.prompt_tokens_list.clear()
 
     def is_in_flight(self, robot_id: int) -> bool:
-        rid = int(robot_id)
-        with self.planner._lock:
-            return rid in self.planner._inflight
+        return self.planner.is_request_pending(robot_id=int(robot_id))
 
     def pop_deferred_submit_count(self, robot_id: int) -> int:
         return int(self._deferred_submit_counts.pop(int(robot_id), 0))
 
-    def _dispatch_request(
+    def _build_inputs(
         self,
         robot_id: int,
         community_graph: Any,
@@ -456,9 +545,38 @@ class LLMSlowPlannerEnvAdapter:
         step: int,
         teammate_beliefs: Optional[Dict[int, Dict[str, Any]]] = None,
         unsynced_cells: int = 0,
-        reflection_memories: Optional[Sequence[str]] = None,
-    ) -> int:
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         rid = int(robot_id)
+        if self._env is not None and hasattr(self._env, "_build_direct_llm_inputs"):
+            self_state, mates_list = self._env._build_direct_llm_inputs(rid, community_graph, own_pos)
+            if not self.allow_rendezvous:
+                self_state["mode"] = "EXPLORE"
+            self_state["allow_closure_rdv"] = bool(
+                self.allow_closure_rdv and (not self._env._is_ideal_comm())
+            )
+            if not mates_list and isinstance(teammate_beliefs, dict):
+                mates_list = []
+                for tid, tb in sorted(teammate_beliefs.items()):
+                    last_c = int(tb.get("last_comm_step", step))
+                    mates_list.append(
+                        {
+                            "rid": int(tb.get("robot_id", tid)),
+                            "role": str(tb.get("role", "SCOUT" if str(tb.get("clearance", "heavy")) == "light" else "HEAVY")),
+                            "clearance": str(tb.get("clearance", "heavy")),
+                            "mode": str(tb.get("mode", "EXPLORE")),
+                            "matched_cid": tb.get("matched_cid"),
+                            "wx": tb.get("wx"),
+                            "wy": tb.get("wy"),
+                            "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
+                            "known_free_lvl": int(tb.get("known_free_lvl", 0)),
+                            "eta_bucket": int(tb.get("eta_bucket", 0)),
+                            "eta_or_stall": int(tb.get("eta_or_stall", tb.get("eta_bucket", 0))),
+                            "anomaly_flag": int(tb.get("anomaly_flag", 0)),
+                            "age_steps": max(0, int(step) - last_c),
+                        }
+                    )
+            return self_state, mates_list
+
         nodes = getattr(community_graph, "nodes", {})
         curr_cid: Optional[int] = None
         if nodes:
@@ -471,58 +589,74 @@ class LLMSlowPlannerEnvAdapter:
                     ),
                 )
             )
-
-        curr_mode = "EXPLORE"
-        last_sync = 0
-        global_graph = None
-        delta_m_min = 1500
-        is_ideal_comm = False
-        if self._env is not None:
-            cur_p = self._env.current_plans[rid]
-            if cur_p is not None and self.allow_rendezvous:
-                curr_mode = str(cur_p.mode)
-            last_sync = int(
-                max(
-                    0,
-                    getattr(self._env, "last_highbw_sync_step", self._env.last_reconnected_step)[rid],
-                )
-            )
-            global_graph = self._env.graph_generators[rid].global_graph
-            is_ideal_comm = bool(self._env._is_ideal_comm())
-            delta_m_min = max(
-                1,
-                int(round(float(self._env.map_area) * float(self._env.fs_config.comm.delta_m_min_ratio))),
-            )
-
         self_state = {
             "robot_id": rid,
             "curr_cid": curr_cid,
             "own_pos": (float(own_pos[0]), float(own_pos[1])),
-            "mode": curr_mode,
+            "mode": "EXPLORE",
             "unsynced_gain": int(unsynced_cells),
-            "delta_m_min": delta_m_min,
-            "last_sync_step": last_sync,
-            "is_ideal_comm": is_ideal_comm,
+            "delta_m_min": 1500,
+            "last_sync_step": 0,
+            "is_ideal_comm": False,
             "step": int(step),
+            "role": "HEAVY",
+            "clearance": "heavy",
+            "speed_mult": 1.0,
+            "mission_directive": "",
+            "mission_directive_id": "NONE",
+            "priority_room_types": [],
+            "known_free_cells": 0,
+            "known_free_m2": 0.0,
+            "local_frontier_cnt": 0,
+            "stale_peers_count": 0,
+            "rssi_summary": "ideal",
+            "fast_behavior": "BALANCED_SWEEP",
+            "teammate_speed_bias": {},
+            "allow_closure_rdv": bool(self.allow_closure_rdv),
         }
-
-        mates_list: List[Dict[str, Any]] = []
+        mates_list = []
         if isinstance(teammate_beliefs, dict):
             for tid, tb in sorted(teammate_beliefs.items()):
                 last_c = int(tb.get("last_comm_step", step))
                 mates_list.append(
                     {
                         "rid": int(tb.get("robot_id", tid)),
+                        "role": str(tb.get("role", "HEAVY")),
+                        "clearance": str(tb.get("clearance", "heavy")),
                         "mode": str(tb.get("mode", "EXPLORE")),
                         "matched_cid": tb.get("matched_cid"),
                         "wx": tb.get("wx"),
                         "wy": tb.get("wy"),
                         "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
+                        "known_free_lvl": int(tb.get("known_free_lvl", 0)),
                         "eta_bucket": int(tb.get("eta_bucket", 0)),
+                        "eta_or_stall": int(tb.get("eta_or_stall", tb.get("eta_bucket", 0))),
+                        "anomaly_flag": int(tb.get("anomaly_flag", 0)),
                         "age_steps": max(0, int(step) - last_c),
                     }
                 )
+        return self_state, mates_list
 
+    def _dispatch_request(
+        self,
+        robot_id: int,
+        community_graph: Any,
+        own_pos: Tuple[float, float],
+        step: int,
+        teammate_beliefs: Optional[Dict[int, Dict[str, Any]]] = None,
+        unsynced_cells: int = 0,
+        reflection_memories: Optional[Sequence[str]] = None,
+    ) -> int:
+        rid = int(robot_id)
+        self_state, mates_list = self._build_inputs(
+            robot_id=rid,
+            community_graph=community_graph,
+            own_pos=own_pos,
+            step=step,
+            teammate_beliefs=teammate_beliefs,
+            unsynced_cells=unsynced_cells,
+        )
+        global_graph = self._env.graph_generators[rid].global_graph if self._env is not None else None
         self._last_submit_step[rid] = int(step)
         return self.planner.submit_plan_request(
             self_state=self_state,
@@ -544,9 +678,6 @@ class LLMSlowPlannerEnvAdapter:
         force: bool = False,
     ) -> int:
         rid = int(robot_id)
-        # Never overwrite an already in-flight/unpolled vLLM future.
-        # If force=True (Event B), queue the latest post-merge payload for immediate
-        # dispatch once poll_completed_plan drains the active request, and return -1.
         if self.is_in_flight(rid):
             if force:
                 self._pending_force[rid] = {
@@ -581,22 +712,14 @@ class LLMSlowPlannerEnvAdapter:
             cur_gg = self._env.graph_generators[rid].global_graph
             pos_arr = self._env.robot_positions[rid]
             cur_pos = (float(pos_arr[0]), float(pos_arr[1]))
-            step_now = int(self._env.step_count)
-            cur_mates = []
-            for tid, tb in sorted(self._env.teammate_intent_beliefs[rid].items()):
-                last_c = int(tb.get("last_comm_step", step_now))
-                cur_mates.append(
-                    {
-                        "rid": int(tb.get("robot_id", tid)),
-                        "mode": str(tb.get("mode", "EXPLORE")),
-                        "matched_cid": tb.get("matched_cid"),
-                        "wx": tb.get("wx"),
-                        "wy": tb.get("wy"),
-                        "unsynced_gain_lvl": int(tb.get("unsynced_gain_lvl", 0)),
-                        "eta_bucket": int(tb.get("eta_bucket", 0)),
-                        "age_steps": max(0, step_now - last_c),
-                    }
-                )
+            _, cur_mates = self._build_inputs(
+                robot_id=rid,
+                community_graph=cur_cg,
+                own_pos=cur_pos,
+                step=int(self._env.step_count),
+                teammate_beliefs=self._env.teammate_intent_beliefs[rid],
+                unsynced_cells=int(self._env.unsynced_cells[rid]),
+            )
 
         res: Optional[SlowPlanResult] = self.planner.poll_completed_plan(
             robot_id=rid,
@@ -615,20 +738,43 @@ class LLMSlowPlannerEnvAdapter:
         if res.prompt_tokens > 0:
             self.prompt_tokens_list.append(int(res.prompt_tokens))
 
-        mode = res.plan.mode if self.allow_rendezvous else "EXPLORE"
-        rdv_hub = res.plan.rendezvous_hub if self.allow_rendezvous else None
-        switch_rdv = bool(res.plan.switch_to_rdv_after_first_comm) if self.allow_rendezvous else False
+        raw_mode = str(res.plan.mode).upper()
+        if not self.allow_rendezvous or (raw_mode == "CLOSURE_RDV" and not self.allow_closure_rdv):
+            mode = "EXPLORE"
+            rdv_hub = None
+            switch_rdv = False
+        else:
+            mode = raw_mode
+            rdv_hub = res.plan.rendezvous_hub
+            switch_rdv = bool(res.plan.switch_to_rdv_after_first_comm) if mode == "EXPLORE" else False
 
-        sp = SlowPlan(
-            mode=mode,
-            target_sequence=list(res.ordered_target_cids or res.plan.target_sequence),
-            rendezvous_hub=rdv_hub,
-            predicted_teammate_cleared=list(res.plan.predicted_teammate_cleared),
-            switch_to_rdv_after_first_comm=switch_rdv,
-            reason_summary=str(res.plan.reason_summary),
-            macro_path=list(res.macro_path),
-            created_step=int(self._last_submit_step.get(rid, 0)),
-        )
+        sp_kwargs: Dict[str, Any] = {
+            "mode": mode,
+            "target_sequence": list(res.ordered_target_cids or res.plan.target_sequence),
+            "rendezvous_hub": rdv_hub,
+            "predicted_teammate_cleared": list(res.plan.predicted_teammate_cleared),
+            "switch_to_rdv_after_first_comm": switch_rdv,
+            "reason_summary": str(res.plan.reason_summary),
+            "macro_path": list(res.macro_path),
+            "created_step": int(self._last_submit_step.get(rid, 0)),
+        }
+        sp_fields = getattr(SlowPlan, "__dataclass_fields__", {})
+        extra_v2 = {
+            "fast_behavior": str(res.fast_behavior if self.use_forecast_mode_mod else "BALANCED_SWEEP"),
+            "guidance_confidence": float(res.guidance_confidence if self.use_forecast_mode_mod else 1.0),
+            "unseen_branch_forecast": dict(res.unseen_branch_forecast) if self.use_forecast_mode_mod else {},
+            "divergence_diagnosis": str(res.divergence_diagnosis if self.use_forecast_mode_mod else "none"),
+            "zone_priority_cids": list(getattr(res, "zone_priority_cids", []) or []) if self.use_forecast_mode_mod else [],
+            "guidance_issued_step": int(self._last_submit_step.get(rid, 0)),
+        }
+        for k_v2, val_v2 in extra_v2.items():
+            if k_v2 in sp_fields:
+                sp_kwargs[k_v2] = val_v2
+        sp = SlowPlan(**sp_kwargs)
+        for k_v2, val_v2 in extra_v2.items():
+            if not hasattr(sp, k_v2):
+                setattr(sp, k_v2, val_v2)
+
         if self.reflection_adapter is not None:
             step_now = self._env.step_count if self._env is not None else sp.created_step
             self.reflection_adapter.notify_plan_adopted(
@@ -638,7 +784,6 @@ class LLMSlowPlannerEnvAdapter:
                 community_graph=cur_cg,
             )
 
-        # Immediately dispatch queued Event B forced replan using freshest post-merge state.
         if rid in self._pending_force and not self.is_in_flight(rid):
             pending = self._pending_force.pop(rid)
             if self._env is not None:
@@ -676,24 +821,11 @@ class LLMSlowPlannerEnvAdapter:
         return sp, float(res.async_llm_latency_sec)
 
     def drain_inflight_outcomes(self) -> None:
-        """Resolve trailing unpolled in-flight futures after an episode ends so
-        llm_success_calls + llm_fallback_calls equals env.llm_calls exactly."""
-        with self.planner._lock:
-            entries = list(self.planner._inflight.items())
-            self.planner._inflight.clear()
+        self.planner.drain_inflight_outcomes()
         self._pending_force.clear()
-        for _rid, entry in entries:
-            try:
-                res = entry["future"].result(timeout=float(self.planner.timeout_sec) + 2.0)
-                if res.get("used_fallback", False):
-                    self.llm_fallback_calls += 1
-                else:
-                    self.llm_success_calls += 1
-                pt = int(res.get("prompt_tokens", 0) or 0)
-                if pt > 0:
-                    self.prompt_tokens_list.append(pt)
-            except Exception:
-                self.llm_fallback_calls += 1
+        self.llm_success_calls = int(self.planner.llm_success_calls)
+        self.llm_fallback_calls = int(self.planner.llm_fallback_calls)
+        self.prompt_tokens_list = list(self.planner.prompt_tokens_list)
 
     def close(self) -> None:
         self.planner.close()
@@ -705,14 +837,51 @@ class LLMSlowPlannerEnvAdapter:
 
 
 class _RangeLinkShim:
-    """Replaces SS_realistic_model on an IR2 Env instance for exact CommChannel ranges."""
+    """Replaces SS_realistic_model on an IR2 Env instance using shared CommChannel RF physics."""
 
-    def __init__(self, high_bw_range_px: float) -> None:
-        self.high_bw_range_px = float(high_bw_range_px)
+    def __init__(
+        self,
+        high_bw_range_px: Optional[float] = None,
+        comm_channel: Optional[CommChannel] = None,
+        rf_attenuation_grid: Optional[np.ndarray] = None,
+        wall_mask: Optional[np.ndarray] = None,
+        rf_bonus_by_robot: Optional[Sequence[float]] = None,
+        positions_ref: Optional[Sequence[Sequence[float]]] = None,
+    ) -> None:
+        self.comm_channel = comm_channel
+        self.high_bw_range_px = (
+            float(comm_channel.high_bw_range_px)
+            if comm_channel is not None
+            else float(high_bw_range_px if high_bw_range_px is not None else float("inf"))
+        )
+        self.rf_attenuation_grid = rf_attenuation_grid
+        self.wall_mask = wall_mask
+        self.rf_bonus_by_robot = [float(x) for x in rf_bonus_by_robot] if rf_bonus_by_robot is not None else None
+        self.positions_ref = positions_ref
+
+    def _bonus_for_pos(self, pos: Any) -> float:
+        if not self.rf_bonus_by_robot or self.positions_ref is None:
+            return 0.0
+        px = float(pos[0])
+        py = float(pos[1])
+        for idx, ref in enumerate(self.positions_ref):
+            if idx < len(self.rf_bonus_by_robot) and ref is not None:
+                if abs(px - float(ref[0])) < 0.5 and abs(py - float(ref[1])) < 0.5:
+                    return float(self.rf_bonus_by_robot[idx])
+        return 0.0
 
     def is_within_signal_strength(self, ground_truth: np.ndarray, pos_i: Any, pos_j: Any) -> bool:
         if math.isinf(self.high_bw_range_px):
             return True
+        if self.comm_channel is not None:
+            return self.comm_channel.is_high_bw_connected(
+                pos_i=pos_i,
+                pos_j=pos_j,
+                rf_bonus_i_px=self._bonus_for_pos(pos_i),
+                rf_bonus_j_px=self._bonus_for_pos(pos_j),
+                rf_attenuation_grid=self.rf_attenuation_grid,
+                wall_mask=self.wall_mask,
+            )
         d = math.hypot(float(pos_i[0]) - float(pos_j[0]), float(pos_i[1]) - float(pos_j[1]))
         return d <= self.high_bw_range_px
 
@@ -724,18 +893,25 @@ def run_ir2_episode(
     greedy: bool = True,
     record_history: bool = False,
 ) -> Dict[str, Any]:
-    """Run native IR2 PolicyNet(6, 128) + Env + Graph_generator under CommChannel physical link regime."""
+    """Run native IR2 PolicyNet(6, 128) under identical ProcTHOR physics & strict closure."""
     import test_parameter as tp  # noqa: F401
     import env as root_env_mod
     import graph_generator as root_gg_mod
     from model import PolicyNet as NativePolicyNet
     from robot import Robot as NativeRobot
-    from skimage.measure import block_reduce
 
-    map_path = scenario["map_path"]
+    map_path = str(scenario.get("map_path", ""))
     n_agent = int(scenario["n_agent"])
     max_steps = int(scenario["max_steps"])
     seed = int(scenario["seed"])
+
+    building: Optional[ProcTHORBuilding] = scenario.get("building")
+    if building is None and scenario.get("building_split") and scenario.get("house_id"):
+        building = _resolve_procthor_building(str(scenario["building_split"]), str(scenario["house_id"]))
+
+    roles = tuple(scenario.get("team_roles") or get_default_team_roles(n_agent))
+    role_specs = [get_role_spec(r) for r in roles]
+    rf_bonuses = [float(rs.rf_bonus_px) for rs in role_specs]
 
     comm_cfg = get_comm_config(regime=regime, enable_narrowband=False, enable_ddcl=False)
     comm_channel = CommChannel(
@@ -748,18 +924,47 @@ def run_ir2_episode(
         enable_ddcl=False,
     )
 
+    if building is not None:
+        raw_occ = np.asarray(building.occupancy, dtype=np.int32)
+        uniq = set(np.unique(raw_occ).tolist())
+        if uniq.issubset({1, 255}):
+            gt_bin = raw_occ.copy()
+        else:
+            gt_bin = ((raw_occ > 150).astype(np.int32) * 254 + 1).astype(np.int32)
+        sp_xy = np.array([int(building.start_position[0]), int(building.start_position[1])], dtype=np.int64)
+        gt_room_grid = np.asarray(building.room_type_grid, dtype=np.uint8).copy()
+        gt_rf_shield = np.asarray(building.rf_shield_grid, dtype=np.float32).copy()
+        gt_hazard_grid = np.asarray(building.hazard_grid, dtype=np.uint8).copy()
+        rf_attenuation_grid: Optional[np.ndarray] = np.where(
+            gt_bin == 1,
+            np.maximum(gt_rf_shield, 1.0),
+            gt_rf_shield,
+        ).astype(np.float32)
+        wall_mask = (gt_bin == 1)
+    else:
+        gt_bin = None
+        sp_xy = None
+        gt_room_grid = None
+        gt_rf_shield = None
+        gt_hazard_grid = None
+        rf_attenuation_grid = None
+        wall_mask = None
+
     class _IR2StressEnv(root_env_mod.Env):
         def __init__(self) -> None:
             self.n_agent = n_agent
             self.test = True
-            self.map_dir = os.path.dirname(map_path)
-            self.map_list = [os.path.basename(map_path)]
+            self.map_dir = os.path.dirname(map_path) if map_path else ""
+            self.map_list = [os.path.basename(map_path) or "procthor"]
             self.map_index = 0
-            self.file_path = os.path.basename(map_path)
-            self.ground_truth, self.start_position = self.import_ground_truth(map_path)
+            self.file_path = os.path.basename(map_path) or "procthor"
+            if gt_bin is not None and sp_xy is not None:
+                self.ground_truth = gt_bin.copy()
+                self.start_position = sp_xy.copy()
+            else:
+                self.ground_truth, self.start_position = self.import_ground_truth(map_path)
             self.ground_truth_size = np.shape(self.ground_truth)
 
-            # Match test_parameter.py scaling rules per map size
             is_large = max(self.ground_truth_size) > 640
             root_gg_mod.GLOBAL_GRAPH_NODE_COORDS_THRESH = 340 if is_large else 200
 
@@ -836,20 +1041,38 @@ def run_ir2_episode(
             self.all_frame_files = [[] for _ in range(self.n_agent)]
             self.merged_frame_files = []
 
-            self.ss_realistic_model = _RangeLinkShim(comm_cfg.high_bw_range_px)
+            self.ss_realistic_model = _RangeLinkShim(
+                comm_channel=comm_channel,
+                rf_attenuation_grid=rf_attenuation_grid,
+                wall_mask=(self.ground_truth == 1),
+                rf_bonus_by_robot=rf_bonuses,
+            )
             self.begin()
 
         def update_robot_belief(self, robot_position, sensor_range, robot_belief, ground_truth):
             _fast_sensor_scan(robot_position, sensor_range, ground_truth, robot_belief)
             return robot_belief
 
+        def check_done(self):
+            total_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
+            for idx in range(self.n_agent):
+                if float(np.count_nonzero(self.all_robot_belief[idx][idx] == 255)) / float(total_free) < 0.95:
+                    return False
+            return True
+
     np.random.seed(seed)
     torch.manual_seed(seed)
 
     t0 = time.perf_counter()
     env = _IR2StressEnv()
-    map_h, map_w = env.ground_truth_size[0], env.ground_truth_size[1]
-    comm_channel.map_shape = (int(map_h), int(map_w))
+    map_h, map_w = int(env.ground_truth_size[0]), int(env.ground_truth_size[1])
+    if gt_hazard_grid is None:
+        gt_hazard_grid = np.zeros((map_h, map_w), dtype=np.uint8)
+    if gt_room_grid is None:
+        gt_room_grid = np.zeros((map_h, map_w), dtype=np.uint8)
+    if wall_mask is None:
+        wall_mask = (env.ground_truth == 1)
+    comm_channel.map_shape = (map_h, map_w)
     comm_channel.reset(n_agents=n_agent, seed=seed)
 
     coords_scale = (1.0 / 1000.0) if max(map_h, map_w) > 640 else (1.0 / 640.0)
@@ -864,14 +1087,34 @@ def run_ir2_episode(
     robot_list: List[NativeRobot] = []
     all_robot_positions: List[np.ndarray] = []
     self_only_beliefs = [np.full((map_h, map_w), 127, dtype=np.uint8) for _ in range(n_agent)]
+    known_hazard_grids = [np.zeros((map_h, map_w), dtype=np.uint8) for _ in range(n_agent)]
     team_union_belief = np.full((map_h, map_w), 127, dtype=np.uint8)
+
+    def _reveal_scanned_hazards(rid: int, old_self_b: np.ndarray, new_self_b: np.ndarray) -> None:
+        newly_seen = (old_self_b != 255) & (new_self_b == 255)
+        if np.any(newly_seen):
+            known_hazard_grids[rid][newly_seen] = gt_hazard_grid[newly_seen]
 
     for i in range(n_agent):
         idx = min(i, len(env.all_node_coords[i]) - 1)
         pos = env.all_node_coords[i][idx]
         robot_list.append(NativeRobot(robot_id=i, position=pos, plot=False))
         all_robot_positions.append(pos)
+        old_sb = self_only_beliefs[i].copy()
         _fast_sensor_scan(pos, env.sensor_range, env.ground_truth, self_only_beliefs[i], team_union_belief)
+        _reveal_scanned_hazards(i, old_sb, self_only_beliefs[i])
+        # Reveal initial scan area from env's initial self belief too
+        init_seen = env.all_robot_belief[i][i] == 255
+        if np.any(init_seen):
+            known_hazard_grids[i][init_seen] = gt_hazard_grid[init_seen]
+            team_union_belief[init_seen] = 255
+
+    env.ss_realistic_model.positions_ref = all_robot_positions
+    move_budgets = [
+        max(0.0, 1.0 - float(rs.speed_mult)) if float(rs.speed_mult) < 1.0 else 0.0
+        for rs in role_specs
+    ]
+    scout_heavy_only_violations = 0
 
     trajectories: List[List[Tuple[float, float]]] = [
         [(float(p[0]), float(p[1]))] for p in all_robot_positions
@@ -923,27 +1166,54 @@ def run_ir2_episode(
 
         if cur_node_idx >= len(edge_inputs):
             return None, False
-        edge = list(edge_inputs[cur_node_idx])[:K_SIZE]
-        while len(edge) < K_SIZE:
-            edge.append(0)
+        raw_nbrs = list(edge_inputs[cur_node_idx])
+        if role_specs[rid].clearance == "light":
+            safe_nbrs = [
+                nb
+                for nb in raw_nbrs
+                if not _segment_heavy_only_info(
+                    robot_pos,
+                    env.all_node_coords[rid][nb],
+                    known_hazard_grids[rid],
+                )[0]
+            ]
+            if safe_nbrs:
+                if cur_node_idx not in safe_nbrs:
+                    raw_nbrs = [cur_node_idx] + safe_nbrs
+                else:
+                    raw_nbrs = safe_nbrs
+            else:
+                raw_nbrs = [cur_node_idx] if cur_node_idx in raw_nbrs else (raw_nbrs[:1] if raw_nbrs else [cur_node_idx])
+
+        valid_edge = raw_nbrs[:K_SIZE]
+        if not valid_edge:
+            valid_edge = [cur_node_idx]
+        n_valid = len(valid_edge)
+        pad_idx = cur_node_idx
+        edge = valid_edge + [pad_idx] * (K_SIZE - n_valid)
 
         edge_in_t = torch.tensor(edge, dtype=torch.long).unsqueeze(0).unsqueeze(0)
-        edge_pad_t = torch.zeros((1, 1, K_SIZE), dtype=torch.int64)
-        one = torch.ones_like(edge_pad_t, dtype=torch.int64)
-        edge_pad_t = torch.where(edge_in_t == 0, one, edge_pad_t)
+        edge_pad_t = torch.ones((1, 1, K_SIZE), dtype=torch.int64)
+        edge_pad_t[0, 0, :n_valid] = 0
 
         return (node_in_t, edge_in_t, cur_idx_t, None, edge_pad_t, edge_mask_t), True
 
     steps_to_95: Optional[int] = None
+    steps_to_full_merge: Optional[int] = None
     steps_taken = 0
     reconnect_events = 0
 
-    init_rate = float(np.count_nonzero(team_union_belief == 255)) / float(total_gt_free)
-    if init_rate >= 0.95:
+    init_team = float(np.count_nonzero(team_union_belief == 255)) / float(total_gt_free)
+    init_ind = [
+        float(np.count_nonzero(env.all_robot_belief[i][i] == 255)) / float(total_gt_free)
+        for i in range(n_agent)
+    ]
+    if init_team >= 0.95:
         steps_to_95 = 0
+    if init_ind and min(init_ind) >= 0.95:
+        steps_to_full_merge = 0
 
     for step_idx in range(max_steps):
-        # Snapshot pre-merge individual beliefs at start of step for exact CommChannel delta bits
         pre_step_beliefs = [env.all_robot_belief[i][i].astype(np.uint8, copy=True) for i in range(n_agent)]
         astar_failed = False
 
@@ -967,25 +1237,44 @@ def run_ir2_episode(
                 act_idx = int(torch.multinomial(logp.exp(), 1).item())
 
             next_node_idx = int(edge_in_t[0, 0, act_idx].item())
-            next_pos = env.all_node_coords[rid][next_node_idx]
-            dist_tr = float(np.linalg.norm(next_pos - robot.robot_position))
+            cand_pos = env.all_node_coords[rid][next_node_idx]
+            prev_pos = np.asarray(robot.robot_position, dtype=np.float64).copy()
+
+            rs = role_specs[rid]
+            has_heavy, _, _ = _segment_heavy_only_info(prev_pos, cand_pos, gt_hazard_grid)
+            blocked_heavy = bool(rs.clearance == "light" and has_heavy)
+            if blocked_heavy:
+                scout_heavy_only_violations += 1
+                next_pos = robot.robot_position
+                dist_tr = 0.0
+            else:
+                hits_debris = _segment_has_debris(prev_pos, cand_pos, gt_hazard_grid)
+                debris_mult = 0.5 if (hits_debris and rs.name != "HEAVY") else 1.0
+                move_budgets[rid] += float(rs.speed_mult) * debris_mult
+                if move_budgets[rid] >= 1.0:
+                    next_pos = cand_pos
+                    move_budgets[rid] -= 1.0
+                    dist_tr = float(np.linalg.norm(np.asarray(next_pos, dtype=np.float64) - prev_pos))
+                else:
+                    next_pos = robot.robot_position
+                    dist_tr = 0.0
+
             robot.travel_dist += dist_tr
             robot.robot_position = next_pos
-
             all_robot_positions[rid] = next_pos
             env.all_robot_positions_belief[rid][rid] = next_pos
             env.all_robot_positions_step_updated[rid][rid] = step_idx
             trajectories[rid].append((float(next_pos[0]), float(next_pos[1])))
 
-            # Update self-only & pre-merge scan for exact overlap and delta bit accounting
+            old_sb = self_only_beliefs[rid].copy()
             _fast_sensor_scan(next_pos, env.sensor_range, env.ground_truth, self_only_beliefs[rid], pre_step_beliefs[rid], team_union_belief)
+            _reveal_scanned_hazards(rid, old_sb, self_only_beliefs[rid])
 
             ok, _, _ = env.single_robot_step(rid, all_robot_positions, seed, step_idx, dist_tr)
             if not ok:
                 astar_failed = True
                 break
 
-        # Log exact high-BW delta bits via CommChannel (narrowband & DDCL disabled)
         gg_nodes = []
         for i in range(n_agent):
             nodes_arr = env.all_graph_generator[i].global_graph_nodes
@@ -1001,15 +1290,26 @@ def run_ir2_episode(
             intent_packets=None,
             f_co_vectors=None,
             multi_hop_merge=True,
+            rf_attenuation_grid=rf_attenuation_grid,
+            robot_roles=roles,
+            agent_clearance_rf_px=rf_bonuses,
+            wall_mask=wall_mask,
         )
         reconnect_events += len(comm_res.reconnected_pairs)
 
         steps_taken = step_idx + 1
         team_explored = float(np.count_nonzero(team_union_belief == 255)) / float(total_gt_free)
+        ind_rates_step = [
+            float(np.count_nonzero(env.all_robot_belief[i][i] == 255)) / float(total_gt_free)
+            for i in range(n_agent)
+        ]
+        min_ind_step = float(min(ind_rates_step)) if ind_rates_step else 0.0
         if steps_to_95 is None and team_explored >= 0.95:
             steps_to_95 = steps_taken
+        if steps_to_full_merge is None and min_ind_step >= 0.95:
+            steps_to_full_merge = steps_taken
 
-        if astar_failed or team_explored >= 0.97:
+        if astar_failed or min_ind_step >= 0.95 or env.check_done():
             break
 
     wall_s = time.perf_counter() - t0
@@ -1018,6 +1318,9 @@ def run_ir2_episode(
         float(np.count_nonzero(env.all_robot_belief[i][i] == 255)) / float(total_gt_free)
         for i in range(n_agent)
     ]
+    min_ind_rate = float(min(ind_rates)) if ind_rates else 0.0
+    all_merged_ok = bool(min_ind_rate >= 0.95)
+    mission_compliance = float(max(0.0, 1.0 - float(scout_heavy_only_violations) / float(max(1, steps_taken))))
     sum_self = sum(int(np.count_nonzero(b == 255)) for b in self_only_beliefs)
     union_cnt = max(1, int(np.count_nonzero(team_union_belief == 255)))
     overlap_ratio = float(max(0, sum_self - union_cnt)) / float(union_cnt)
@@ -1025,12 +1328,20 @@ def run_ir2_episode(
 
     metrics = {
         "steps": int(steps_taken),
+        "mission_directive": str(scenario.get("mission_directive", "NONE")),
+        "team_roles": ",".join(roles),
         "explored_rate": float(team_explored),
+        "team_union_explored_rate": float(team_explored),
         "mean_ind_explored_rate": float(np.mean(ind_rates)),
-        "success": bool(team_explored >= 0.95),
+        "min_ind_explored_rate": float(min_ind_rate),
+        "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
+        "mission_compliance_rate": float(mission_compliance),
+        "scout_heavy_only_violations": int(scout_heavy_only_violations),
+        "success": all_merged_ok,
         "max_travel_dist": float(max(travel_dists)) if travel_dists else 0.0,
         "mean_travel_dist": float(np.mean(travel_dists)) if travel_dists else 0.0,
         "steps_to_95_coverage": int(steps_to_95) if steps_to_95 is not None else int(max_steps),
+        "steps_to_full_merge": int(steps_to_full_merge) if steps_to_full_merge is not None else int(max_steps),
         "overlap_ratio": float(overlap_ratio),
         "bits_per_step": float(comm_channel.get_mean_bits_per_step()),
         "total_bits": int(comm_channel.get_total_bits()),
@@ -1045,6 +1356,7 @@ def run_ir2_episode(
         "episode_wall_sec": float(wall_s),
         "reconnect_events": int(reconnect_events),
         "rdv_switch_events": 0,
+        "closure_rdv_events": 0,
         "event_a_triggers": 0,
         "event_b_triggers": 0,
     }
@@ -1054,6 +1366,8 @@ def run_ir2_episode(
         out["trajectories"] = trajectories
         out["ground_truth"] = env.ground_truth.astype(np.uint8)
         out["explored_union"] = team_union_belief.astype(np.uint8)
+        out["room_type_grid"] = gt_room_grid.astype(np.uint8)
+        out["hazard_grid"] = gt_hazard_grid.astype(np.uint8)
         out["map_h"] = int(map_h)
         out["map_w"] = int(map_w)
     return out
@@ -1113,9 +1427,16 @@ def _extract_community_hubs(env: FastSlowEnv) -> Dict[str, Any]:
 
 def _extract_rdv_events(env: FastSlowEnv, trajectories: List[List[Tuple[float, float]]]) -> List[Dict[str, Any]]:
     rdv_events: List[Dict[str, Any]] = []
+    keep = (
+        "switch_to_rdv_after_first_comm",
+        "enter_rdv",
+        "enter_closure_rdv",
+        "closure_rdv_hub_rotated",
+        "reconnect",
+    )
     for ev in env.events_log:
         etype = ev.get("event")
-        if etype in ("switch_to_rdv_after_first_comm", "reconnect"):
+        if etype in keep:
             rid = int(ev.get("robot_id", 0))
             step = int(ev.get("step", 0))
             traj = trajectories[rid] if rid < len(trajectories) else []
@@ -1135,7 +1456,7 @@ def _extract_rdv_events(env: FastSlowEnv, trajectories: List[List[Tuple[float, f
 
 
 def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Process worker executing a batch of Fast-Slow / LLM episodes."""
+    """Process worker executing a batch of Fast-Slow / LLM / IR2 episodes."""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -1149,45 +1470,48 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     api_key = worker_cfg.get("api_key") or ""
     use_guided_json = bool(worker_cfg.get("use_guided_json", True))
     greedy = bool(worker_cfg["greedy"])
-    showcase_targets = worker_cfg.get("showcase_targets")  # set of (regime, seed_idx)
+    showcase_targets = worker_cfg.get("showcase_targets")
     if showcase_targets is None and worker_cfg.get("showcase_target") is not None:
         showcase_targets = {tuple(worker_cfg["showcase_target"])}
     else:
         showcase_targets = {tuple(x) for x in (showcase_targets or ())}
 
     policy_net = None if config_name == "IR2" else _load_fs_policy(fs_ckpt)
-    llm_adapter: Optional[LLMSlowPlannerEnvAdapter] = None
-    refl_adapter: Optional[ReflectionManagerEnvAdapter] = None
+    llm_planner: Optional[LLMSlowPlanner] = None
+    refl_mgr: Optional[ReflectionManager] = None
 
-    if config_name in ("w/o ToM & Packet", "w/o Slow-RDV", "w/o Reconnect-Refl", "Ours"):
-        allow_rdv = config_name != "w/o Slow-RDV"
-        is_periodic_ablation = config_name == "w/o Reconnect-Refl"
-        refl_adapter = ReflectionManagerEnvAdapter(
-            enable_event_a=(not is_periodic_ablation),
-            enable_event_b=(not is_periodic_ablation),
+    if config_name in ("Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"):
+        is_passive = config_name == "Passive-Sync"
+        is_ablated = config_name == "w/o Forecast & Mode-Mod"
+        refl_mgr = ReflectionManager(
+            enabled_event_a=True,
+            enabled_event_b=(not is_ablated),
         )
         llm_planner = LLMSlowPlanner(
             base_url=vllm_url,
             model_name=vllm_model,
             timeout_sec=45.0,
             temperature=0.0,
-            max_tokens=136,
-            allow_rendezvous=allow_rdv,
+            max_tokens=420,
+            allow_rendezvous=(not is_passive),
+            allow_closure_rdv=(not is_passive),
+            use_forecast_mode_mod=(not is_ablated),
             use_guided_json=use_guided_json,
             api_key=api_key or None,
-            enable_tom_packet=(config_name != "w/o ToM & Packet"),
-        )
-        llm_adapter = LLMSlowPlannerEnvAdapter(
-            planner=llm_planner,
-            reflection_adapter=refl_adapter,
-            allow_rendezvous=allow_rdv,
+            enable_tom_packet=True,
         )
 
     results: List[Dict[str, Any]] = []
     try:
         for task in task_batch:
             regime = task["regime"]
-            scenario = task["scenario"]
+            scenario = dict(task["scenario"])
+            if scenario.get("building") is None and scenario.get("building_split") and scenario.get("house_id"):
+                scenario["building"] = _resolve_procthor_building(
+                    str(scenario["building_split"]),
+                    str(scenario["house_id"]),
+                )
+
             is_showcase = (
                 (regime, int(scenario["seed_idx"])) in showcase_targets
                 and config_name in ("IR2", "Ours")
@@ -1222,65 +1546,71 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                         "trajectories": ep_out["trajectories"],
                         "ground_truth": ep_out["ground_truth"],
                         "explored_union": ep_out["explored_union"],
+                        "room_type_grid": ep_out["room_type_grid"],
+                        "hazard_grid": ep_out["hazard_grid"],
                         "map_h": ep_out["map_h"],
                         "map_w": ep_out["map_w"],
-                        "metrics": ep_out["metrics"],
+                        "metrics": row,
                     }
                 results.append(res_item)
                 continue
 
-            # Fast-Slow variants
+            building = scenario["building"]
+            roles = list(scenario["team_roles"])
             if config_name == "Heuristic-FS":
-                # Table 5.1 Baseline 2: rule-based greedy/TSP slow system + our fast system
-                # (no 24-bit narrowband ToM packets, no slow-RDV, no reflection memory)
                 fs_cfg = FSConfig.for_regime(
                     regime=regime,
-                    enable_narrowband=False,
+                    enable_narrowband=True,
                     enable_ddcl=True,
+                    packet_bits=32,
+                    enable_surprise_gate=True,
                 )
                 slow_planner: Any = HeuristicSlowPlanner(rng_seed=int(scenario["seed"]))
-                refl_mgr: Any = None
-                en_tom = False
-                en_rdv = False
+                ep_refl: Any = None
+                directive_arg: Optional[str] = None
+                en_rdv = True
                 en_refl = False
             else:
                 fs_cfg = FSConfig.for_regime(
                     regime=regime,
-                    enable_narrowband=(config_name != "w/o ToM & Packet"),
-                    enable_ddcl=(config_name != "w/o ToM & Packet"),
+                    enable_narrowband=True,
+                    enable_ddcl=True,
+                    packet_bits=32,
+                    enable_surprise_gate=True,
                 )
-                # Table 5.1 Ablation C: fixed periodic replanning (every 12 steps) vs adaptive Event A/B (18-step heartbeat)
-                fs_cfg.llm.plan_interval_max = 12 if config_name == "w/o Reconnect-Refl" else 18
-                assert llm_adapter is not None and refl_adapter is not None
-                llm_adapter.reset()
-                refl_adapter.reset()
-                slow_planner = llm_adapter
-                refl_mgr = refl_adapter
-                en_tom = config_name != "w/o ToM & Packet"
-                en_rdv = config_name != "w/o Slow-RDV"
-                en_refl = config_name != "w/o Reconnect-Refl"
+                fs_cfg.llm.plan_interval_max = 18
+                assert llm_planner is not None and refl_mgr is not None
+                llm_planner.reset()
+                refl_mgr.reset()
+                slow_planner = llm_planner
+                ep_refl = refl_mgr
+                directive_arg = str(scenario["mission_directive"])
+                en_rdv = config_name != "Passive-Sync"
+                en_refl = True
 
             env = FastSlowEnv(
                 n_agent=int(scenario["n_agent"]),
-                map_path=scenario["map_path"],
+                building=building,
+                team_roles=roles,
+                mission_directive=directive_arg,
                 regime=regime,
                 fs_config=fs_cfg,
                 max_steps=int(scenario["max_steps"]),
                 seed=int(scenario["seed"]),
                 slow_planner=slow_planner,
-                reflection_manager=refl_mgr,
+                reflection_manager=ep_refl,
                 enable_reward_shaping=False,
-                enable_tom_packet=en_tom,
+                enable_tom_packet=True,
                 enable_slow_rdv=en_rdv,
                 enable_reconnect_refl=en_refl,
                 enable_lipschitz_portal=True,
                 enable_ddcl=bool(fs_cfg.comm.enable_ddcl),
-                done_explored_thresh=0.97,
+                enable_surprise_comm=bool(fs_cfg.comm.enable_surprise_gate),
+                packet_bits=32,
+                done_explored_thresh=0.95,
                 topo_update_interval=5,
                 record_history=is_showcase,
             )
-            if llm_adapter is not None:
-                llm_adapter.bind_env(env)
 
             ep_out = env.run_episode(
                 policy_net=policy_net,
@@ -1289,10 +1619,16 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 collect_experience=False,
             )
             m = ep_out["metrics"]
-            if llm_adapter is not None:
-                llm_adapter.drain_inflight_outcomes()
+            if llm_planner is not None:
+                llm_planner.drain_inflight_outcomes()
             rec_evs = sum(1 for e in env.events_log if e.get("event") == "reconnect")
-            rdv_evs = sum(1 for e in env.events_log if e.get("event") == "switch_to_rdv_after_first_comm")
+            rdv_evs = sum(
+                1 for e in env.events_log if e.get("event") in ("switch_to_rdv_after_first_comm", "enter_rdv")
+            )
+            cls_evs = sum(
+                1 for e in env.events_log if e.get("event") in ("enter_closure_rdv", "closure_rdv_hub_rotated")
+            )
+            team_union_exp = float(m.get("explored_rate", 0.0))
 
             row = {
                 "config": config_name,
@@ -1305,21 +1641,29 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "n_agent": scenario["n_agent"],
                 "max_steps": scenario["max_steps"],
                 "steps": int(m["steps"]),
-                "explored_rate": float(m["explored_rate"]),
+                "mission_directive": str(scenario["mission_directive"]),
+                "team_roles": ",".join(roles),
+                "explored_rate": team_union_exp,
+                "team_union_explored_rate": team_union_exp,
                 "mean_ind_explored_rate": float(m["mean_ind_explored_rate"]),
+                "min_ind_explored_rate": float(m["min_ind_explored_rate"]),
+                "all_merged_success_rate": float(m["all_merged_success_rate"]),
+                "mission_compliance_rate": float(m["mission_compliance_rate"]),
+                "scout_heavy_only_violations": int(m["scout_heavy_only_violations"]),
                 "success": bool(m["success"]),
                 "max_travel_dist": float(m["max_travel_dist"]),
                 "mean_travel_dist": float(m["mean_travel_dist"]),
                 "steps_to_95_coverage": int(m["steps_to_95_coverage"]),
+                "steps_to_full_merge": int(m["steps_to_full_merge"]),
                 "overlap_ratio": float(m["overlap_ratio"]),
                 "bits_per_step": float(m["bits_per_step"]),
                 "total_bits": int(m["total_bits"]),
                 "llm_calls": int(m["llm_calls"]),
-                "llm_success_calls": int(llm_adapter.llm_success_calls) if llm_adapter is not None else 0,
-                "llm_fallback_calls": int(llm_adapter.llm_fallback_calls) if llm_adapter is not None else 0,
+                "llm_success_calls": int(llm_planner.llm_success_calls) if llm_planner is not None else 0,
+                "llm_fallback_calls": int(llm_planner.llm_fallback_calls) if llm_planner is not None else 0,
                 "mean_prompt_tokens": (
-                    float(np.mean(llm_adapter.prompt_tokens_list))
-                    if (llm_adapter is not None and llm_adapter.prompt_tokens_list)
+                    float(np.mean(llm_planner.prompt_tokens_list))
+                    if (llm_planner is not None and llm_planner.prompt_tokens_list)
                     else 0.0
                 ),
                 "blocking_wait_ratio": float(m["blocking_wait_ratio"]),
@@ -1329,8 +1673,9 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "episode_wall_sec": float(m["episode_wall_sec"]),
                 "reconnect_events": int(rec_evs),
                 "rdv_switch_events": int(rdv_evs),
-                "event_a_triggers": int(refl_adapter.event_a_triggers) if refl_adapter is not None else 0,
-                "event_b_triggers": int(refl_adapter.event_b_triggers) if refl_adapter is not None else 0,
+                "closure_rdv_events": int(cls_evs),
+                "event_a_triggers": int(refl_mgr.event_a_triggers) if refl_mgr is not None else 0,
+                "event_b_triggers": int(refl_mgr.event_b_triggers) if refl_mgr is not None else 0,
             }
 
             res_item = {"row": row}
@@ -1344,6 +1689,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     "trajectories": ep_out["trajectories"],
                     "ground_truth": env.ground_truth.astype(np.uint8),
                     "explored_union": env._team_union_belief.astype(np.uint8),
+                    "room_type_grid": env._gt_room_type_grid.astype(np.uint8),
+                    "hazard_grid": env._gt_hazard_grid.astype(np.uint8),
                     "map_h": int(env.map_h),
                     "map_w": int(env.map_w),
                     "community_hubs": comm_viz["hubs"],
@@ -1353,8 +1700,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 }
             results.append(res_item)
     finally:
-        if llm_adapter is not None:
-            llm_adapter.close()
+        if llm_planner is not None:
+            llm_planner.close()
 
     return results
 
@@ -1383,11 +1730,13 @@ def aggregate_summary(
             ideal_means[cfg] = {
                 "max_travel_dist": float(np.mean([float(x["max_travel_dist"]) for x in rows_ideal])),
                 "steps_to_95_coverage": float(np.mean([float(x["steps_to_95_coverage"]) for x in rows_ideal])),
+                "steps_to_full_merge": float(np.mean([float(x["steps_to_full_merge"]) for x in rows_ideal])),
             }
             for x in rows_ideal:
                 ideal_by_seed[(cfg, int(x["seed_idx"]))] = {
                     "max_travel_dist": float(x["max_travel_dist"]),
                     "steps_to_95_coverage": float(x["steps_to_95_coverage"]),
+                    "steps_to_full_merge": float(x["steps_to_full_merge"]),
                 }
 
     summary_rows: List[Dict[str, Any]] = []
@@ -1425,7 +1774,6 @@ def aggregate_summary(
                 csv_row[f"{k}_std"] = round(s_val, 4)
                 csv_row[f"{k}_mean_std"] = f"{m_val:.2f} ± {s_val:.2f}"
 
-            # Relative degradation rate (%) vs config's own ideal baseline
             base_ideal = ideal_means.get(cfg)
             if base_ideal is not None:
                 deg_dist_pct = (
@@ -1438,8 +1786,12 @@ def aggregate_summary(
                     / max(base_ideal["steps_to_95_coverage"], 1e-9)
                     * 100.0
                 )
-                paired_dist = []
-                paired_steps = []
+                deg_merge_pct = (
+                    (cell_json["steps_to_full_merge"]["mean"] - base_ideal["steps_to_full_merge"])
+                    / max(base_ideal["steps_to_full_merge"], 1e-9)
+                    * 100.0
+                )
+                paired_dist, paired_steps, paired_merge = [], [], []
                 for x in rows:
                     id_row = ideal_by_seed.get((cfg, int(x["seed_idx"])))
                     if id_row is not None:
@@ -1453,20 +1805,31 @@ def aggregate_summary(
                             / max(id_row["steps_to_95_coverage"], 1e-9)
                             * 100.0
                         )
+                        paired_merge.append(
+                            (float(x["steps_to_full_merge"]) - id_row["steps_to_full_merge"])
+                            / max(id_row["steps_to_full_merge"], 1e-9)
+                            * 100.0
+                        )
                 deg_dist_std = float(np.std(paired_dist, ddof=1)) if len(paired_dist) > 1 else 0.0
                 deg_steps_std = float(np.std(paired_steps, ddof=1)) if len(paired_steps) > 1 else 0.0
+                deg_merge_std = float(np.std(paired_merge, ddof=1)) if len(paired_merge) > 1 else 0.0
             else:
                 deg_dist_pct = 0.0
                 deg_steps_pct = 0.0
+                deg_merge_pct = 0.0
                 deg_dist_std = 0.0
                 deg_steps_std = 0.0
+                deg_merge_std = 0.0
 
             cell_json["degradation_rate_max_dist_pct"] = {"mean": float(deg_dist_pct), "std": float(deg_dist_std)}
             cell_json["degradation_rate_steps95_pct"] = {"mean": float(deg_steps_pct), "std": float(deg_steps_std)}
+            cell_json["degradation_rate_full_merge_pct"] = {"mean": float(deg_merge_pct), "std": float(deg_merge_std)}
             csv_row["degradation_rate_max_dist_pct"] = round(float(deg_dist_pct), 2)
             csv_row["degradation_rate_max_dist_std"] = round(float(deg_dist_std), 2)
             csv_row["degradation_rate_steps95_pct"] = round(float(deg_steps_pct), 2)
             csv_row["degradation_rate_steps95_std"] = round(float(deg_steps_std), 2)
+            csv_row["degradation_rate_full_merge_pct"] = round(float(deg_merge_pct), 2)
+            csv_row["degradation_rate_full_merge_std"] = round(float(deg_merge_std), 2)
 
             summary_rows.append(csv_row)
             summary_json["cells"][cfg][reg] = cell_json
@@ -1498,29 +1861,38 @@ def run_benchmark(args: argparse.Namespace) -> None:
     regimes = list(args.regimes)
     scenarios = build_eval_scenarios(n_seeds=args.seeds, base_seed=args.base_seed)
 
-    # Pick showcase candidates for Fig 4: prefer wide-corridor generated/complex_gen, then test/complex
-    # (deterministic preference: first complex seed where Ours executes real RDV switch events)
-    showcase_reg = "range_12m_drop50" if "range_12m_drop50" in regimes else regimes[0]
-    complex_candidates = [s for s in scenarios if s["map_pool"] == "generated/complex_gen"] + [
-        s for s in scenarios if s["map_pool"] == "test/complex"
+    # Strip heavy numpy arrays from IPC scenario copies (workers resolve cached ProcTHOR pools locally)
+    worker_scenarios = [
+        {k: v for k, v in sc.items() if k != "building"}
+        for sc in scenarios
     ]
-    showcase_seed_ids = [int(s["seed_idx"]) for s in complex_candidates] if complex_candidates else [int(scenarios[0]["seed_idx"])]
+
+    showcase_reg = "range_12m_drop50" if "range_12m_drop50" in regimes else regimes[0]
+    large_candidates = [s for s in scenarios if int(s.get("map_h", 500)) > 550]
+    showcase_seed_ids = (
+        [int(s["seed_idx"]) for s in large_candidates]
+        if large_candidates
+        else [int(scenarios[0]["seed_idx"])]
+    )
     showcase_targets = [(showcase_reg, sid) for sid in showcase_seed_ids]
     showcase_target = showcase_targets[0]
 
-    # Resolve checkpoints
+    # Resolve Fast-Slow v2 checkpoint
     fs_ckpt = args.checkpoint
     if not os.path.isfile(fs_ckpt):
-        alt = os.path.join(_PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
-        if os.path.isfile(alt):
-            fs_ckpt = alt
+        for alt in (
+            os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth"),
+            os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth"),
+        ):
+            if os.path.isfile(alt):
+                fs_ckpt = alt
+                break
         else:
-            raise FileNotFoundError(f"Fast-Slow checkpoint not found: {fs_ckpt}")
+            raise FileNotFoundError(f"Fast-Slow v2 checkpoint not found: {fs_ckpt}")
     if not os.path.isfile(args.ir2_checkpoint):
         raise FileNotFoundError(f"IR2 checkpoint not found: {args.ir2_checkpoint}")
 
-    # Check live LLM server / API if any LLM config is requested
-    llm_configs = {"w/o ToM & Packet", "w/o Slow-RDV", "w/o Reconnect-Refl", "Ours"}
+    llm_configs = {"Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"}
     needs_llm = any(c in llm_configs for c in configs)
     api_key = (
         os.environ.get(args.api_key_env, "")
@@ -1538,13 +1910,17 @@ def run_benchmark(args: argparse.Namespace) -> None:
         flush=True,
     )
     for sc in scenarios:
-        print(f"  Seed {sc['seed_idx']}: {sc['map_pool']}/{sc['map_name']} (n_agent={sc['n_agent']}, max_steps={sc['max_steps']})", flush=True)
+        print(
+            f"  Seed {sc['seed_idx']}: {sc['map_pool']}/{sc['map_name']} "
+            f"({sc['map_h']}x{sc['map_w']}, {sc['num_rooms']}r, dir={sc['mission_directive']}, "
+            f"n_agent={sc['n_agent']}, max_steps={sc['max_steps']})",
+            flush=True,
+        )
 
     episodes_csv_path = os.path.join(args.output_dir, "eval_episodes.csv")
     all_episode_rows: List[Dict[str, Any]] = []
     showcase_pool: Dict[Tuple[str, int], Dict[str, Any]] = {}
 
-    # Option to keep existing episodes if --resume
     existing_keys = set()
     if args.resume and os.path.isfile(episodes_csv_path):
         with open(episodes_csv_path, "r", newline="", encoding="utf-8") as f:
@@ -1570,7 +1946,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             tasks = []
             showcase_target_set = set(showcase_targets)
             for reg in regimes:
-                for sc in scenarios:
+                for sc in worker_scenarios:
                     key = (cfg, reg, int(sc["seed_idx"]))
                     is_sc = ((reg, int(sc["seed_idx"])) in showcase_target_set and cfg in ("IR2", "Ours"))
                     if key in existing_keys and not is_sc:
@@ -1636,19 +2012,20 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         ep_f.flush()
 
             cfg_wall = time.perf_counter() - t_cfg0
-            mean_exp = float(np.mean([float(r["explored_rate"]) for r in cfg_rows]))
+            mean_min_ind = float(np.mean([float(r["min_ind_explored_rate"]) for r in cfg_rows]))
+            mean_union = float(np.mean([float(r["team_union_explored_rate"]) for r in cfg_rows]))
             mean_dist = float(np.mean([float(r["max_travel_dist"]) for r in cfg_rows]))
-            mean_s95 = float(np.mean([float(r["steps_to_95_coverage"]) for r in cfg_rows]))
+            mean_sfm = float(np.mean([float(r["steps_to_full_merge"]) for r in cfg_rows]))
             mean_ovl = float(np.mean([float(r["overlap_ratio"]) for r in cfg_rows]))
             fb_sum = sum(int(r.get("llm_fallback_calls", 0)) for r in cfg_rows)
+            cls_sum = sum(int(r.get("closure_rdv_events", 0)) for r in cfg_rows)
             print(
                 f"[Config: {cfg}] Done in {cfg_wall:.1f}s | "
-                f"exp={mean_exp:.3f} max_dist={mean_dist:.1f} s95={mean_s95:.1f} overlap={mean_ovl:.3f} llm_fallbacks={fb_sum}",
+                f"min_ind={mean_min_ind:.3f} union={mean_union:.3f} max_dist={mean_dist:.1f} "
+                f"s_merge={mean_sfm:.1f} overlap={mean_ovl:.3f} closure={cls_sum} fallbacks={fb_sum}",
                 flush=True,
             )
 
-    # Select Fig 4 showcase seed deterministically: prefer first complex seed where Ours
-    # succeeds and executes >= 1 real RDV switch event; fall back to first successful complex seed.
     selected_sc_sid = showcase_seed_ids[0]
     found_rdv_succ = False
     for cand_sid in showcase_seed_ids:
@@ -1656,7 +2033,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
         ir2_cand = showcase_pool.get(("IR2", cand_sid))
         if ours_cand is not None and (ir2_cand is not None or "IR2" not in configs):
             m_cand = ours_cand.get("metrics", {})
-            if bool(m_cand.get("success", False)) and int(m_cand.get("rdv_switch_events", 0)) > 0:
+            rdv_tot = int(m_cand.get("rdv_switch_events", 0)) + int(m_cand.get("closure_rdv_events", 0))
+            if bool(m_cand.get("success", False)) and rdv_tot > 0:
                 selected_sc_sid = cand_sid
                 found_rdv_succ = True
                 break
@@ -1674,7 +2052,6 @@ def run_benchmark(args: argparse.Namespace) -> None:
         if (cname, selected_sc_sid) in showcase_pool:
             showcase_data[cname] = showcase_pool[(cname, selected_sc_sid)]
 
-    # Save Fig 4 trajectory & community showcase if collected (merging on --resume)
     if showcase_data:
         sc_json_path = os.path.join(args.output_dir, "fig4_trajectory_showcase.json")
         sc_npz_path = os.path.join(args.output_dir, "fig4_trajectory_maps.npz")
@@ -1699,10 +2076,16 @@ def run_benchmark(args: argparse.Namespace) -> None:
             prefix = "ir2" if cname == "IR2" else "ours"
             npz_payload[f"{prefix}_ground_truth"] = sdata["ground_truth"]
             npz_payload[f"{prefix}_explored_union"] = sdata["explored_union"]
+            if "room_type_grid" in sdata:
+                npz_payload[f"{prefix}_room_type"] = sdata["room_type_grid"]
+            if "hazard_grid" in sdata:
+                npz_payload[f"{prefix}_hazard_grid"] = sdata["hazard_grid"]
             json_payload["configs"][cname] = {
                 "map_name": sdata["scenario"]["map_name"],
                 "map_pool": sdata["scenario"]["map_pool"],
                 "map_path": sdata["scenario"]["map_path"],
+                "mission_directive": sdata["scenario"].get("mission_directive", "NONE"),
+                "team_roles": list(sdata["scenario"].get("team_roles", [])),
                 "map_h": sdata["map_h"],
                 "map_w": sdata["map_w"],
                 "n_agent": sdata["scenario"]["n_agent"],
@@ -1717,7 +2100,6 @@ def run_benchmark(args: argparse.Namespace) -> None:
             json.dump(json_payload, jf, indent=2)
         print(f"[eval_comm_stress] Saved Fig 4 showcase -> {sc_json_path} & {sc_npz_path}", flush=True)
 
-    # Aggregate summary CSV & JSON across all configs/regimes present in all_episode_rows
     present_cfgs = [c for c in ALL_CONFIGS if any(r["config"] == c for r in all_episode_rows)]
     for r in all_episode_rows:
         if r["config"] not in present_cfgs:
@@ -1749,7 +2131,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="R4 Communication Stress Evaluation & Ablations.")
+    parser = argparse.ArgumentParser(description="ProcTHOR Communication Stress Evaluation & Ablations.")
     parser.add_argument("--seeds", type=int, default=6)
     parser.add_argument("--base-seed", type=int, default=4200)
     parser.add_argument("--configs", nargs="+", default=list(ALL_CONFIGS))
@@ -1761,16 +2143,16 @@ def main() -> None:
     parser.add_argument(
         "--checkpoint",
         type=str,
-        default=os.path.join(_PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth"),
+        default=os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth"),
     )
     parser.add_argument(
         "--ir2-checkpoint",
         type=str,
         default=os.path.join(_PROJECT_ROOT, "model", "stage2", "checkpoint.pth"),
     )
-    parser.add_argument("--workers-fast", type=int, default=12)
+    parser.add_argument("--workers-fast", type=int, default=4)
     parser.add_argument("--workers-llm", type=int, default=3)
-    parser.add_argument("--output-dir", type=str, default=os.path.join(_PROJECT_ROOT, "results"))
+    parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--stochastic", action="store_true", help="Sample actions stochastically instead of greedy argmax.")
     parser.add_argument("--skip-llm-healthcheck", action="store_true")
     parser.add_argument("--resume", action="store_true")

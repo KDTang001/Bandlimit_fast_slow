@@ -168,6 +168,8 @@ class ReflectionManager:
         self.max_memory_chars = int(max_memory_chars)
         self.enabled_event_a = bool(enabled_event_a)
         self.enabled_event_b = bool(enabled_event_b)
+        self.event_a_triggers: int = 0
+        self.event_b_triggers: int = 0
 
         self._states: Dict[int, _RobotReflectionState] = {}
         self._get_state(self.default_robot_id)
@@ -241,6 +243,8 @@ class ReflectionManager:
     def reset(self, robot_id: Optional[int] = None) -> None:
         if robot_id is None:
             self._states.clear()
+            self.event_a_triggers = 0
+            self.event_b_triggers = 0
             self._get_state(self.default_robot_id)
         else:
             self._states.pop(int(robot_id), None)
@@ -397,6 +401,7 @@ class ReflectionManager:
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
             st.last_plan_or_event_a_step = step
             st.last_event_a_step = step
+            self.event_a_triggers += 1
             return EventAResult(
                 triggered=True,
                 reason=reason,
@@ -624,6 +629,7 @@ class ReflectionManager:
             if len(raw_msg) > self.max_memory_chars:
                 raw_msg = f"MissRDV R{tid}:timeout"
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=int(step))
+            self.event_b_triggers += 1
             return EventBResult(
                 triggered=True,
                 tom_error=1.0,
@@ -735,6 +741,7 @@ class ReflectionManager:
                 teammate_speed_bias_out[tid] = new_bias
 
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
+            self.event_b_triggers += 1
             return EventBResult(
                 triggered=True,
                 tom_error=tom_error,
