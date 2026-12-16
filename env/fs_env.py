@@ -2328,7 +2328,6 @@ class FastSlowEnv:
                 if (plan is not None and len(plan.macro_path) >= 2)
                 else math.hypot(tx - self.robot_positions[i][0], ty - self.robot_positions[i][1])
             )
-            eta_b = quantize_eta(path_len / 16.0)
             plan_mode_u = str(plan.mode).upper() if plan is not None else "EXPLORE"
             if plan_mode_u == "CLOSURE_RDV":
                 mode_bit = MODE_CLOSURE_RDV
@@ -2338,8 +2337,10 @@ class FastSlowEnv:
                 mode_bit = MODE_EXPLORE
 
             if self.packet_bits == 24:
+                eta_b = quantize_eta(path_len / 16.0)
                 pkts.append(encode_packet(i, mode_bit, qx, qy, gain_lvl, eta_b))
             else:
+                eta_3b = quantize_eta_or_stall(path_len / 16.0)
                 known_free_cnt = int(np.count_nonzero(self.robot_beliefs[i] == 255))
                 known_free_lvl = quantize_known_free(known_free_cnt, self.map_area)
                 anomaly_flag = self._compute_local_anomaly_flag(i)
@@ -2350,7 +2351,7 @@ class FastSlowEnv:
                         qx=qx,
                         qy=qy,
                         unsynced_gain_lvl=gain_lvl,
-                        eta_or_stall=eta_b,
+                        eta_or_stall=eta_3b,
                         anomaly_flag=anomaly_flag,
                         known_free_lvl=known_free_lvl,
                     )
