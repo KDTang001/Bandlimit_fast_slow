@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from collections import deque
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import ray
@@ -931,6 +931,14 @@ def _collate_variable_graph_batch(
     return batch
 
 
+def _resolve_resume_best_score(resume_checkpoint: Optional[str], best_path: str) -> float:
+    """Seed best_eval_score from an existing best checkpoint when resuming training."""
+    if resume_checkpoint and os.path.exists(resume_checkpoint) and os.path.exists(best_path):
+        best_ckpt = torch.load(best_path, map_location="cpu", weights_only=False)
+        return float(best_ckpt.get("best_score", -1e9))
+    return -1e9
+
+
 def train_fast_rl(
     episodes: int = 500,
     workers: int = 16,
@@ -1204,7 +1212,8 @@ def train_fast_rl(
     t0_wall = time.perf_counter()
     completed = 0
     grad_steps = 0
-    best_eval_score = -1e9
+    best_path = checkpoint_path.replace(".pth", "_best.pth")
+    best_eval_score = _resolve_resume_best_score(resume_checkpoint, best_path)
     recent_metrics: deque = deque(maxlen=50 if episodes >= 500 else 25)
     all_rows: List[Dict[str, Any]] = []
     weight_sync_interval = 4 if n_workers >= 16 else 1
@@ -1214,7 +1223,6 @@ def train_fast_rl(
         if episodes >= 300
         else max(1, episodes // 2)
     )
-    best_path = checkpoint_path.replace(".pth", "_best.pth")
 
     csv_mode = "a" if (append_log and os.path.exists(log_csv_path)) else "w"
     with open(log_csv_path, csv_mode, newline="") as csv_f:
@@ -1239,9 +1247,9 @@ def train_fast_rl(
                         ray.kill(rollout_workers[wid], no_restart=True)
                     except Exception:
                         pass
-                    rollout_workers[wid] = _spawn_worker(wid)
                     if retries >= 4:
                         raise
+                    rollout_workers[wid] = _spawn_worker(wid)
                     re_fut = rollout_workers[wid].rollout.remote(
                         weights_ref, spec_cur, ep_idx_cur, _ep_explore_eps(ep_idx_cur)
                     )

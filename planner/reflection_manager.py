@@ -70,6 +70,7 @@ class _RobotReflectionState:
     last_blockage_cid: Optional[int] = None
     last_blockage_step: int = -1000
     last_closure_trigger_step: int = -1000
+    divergence_log: Deque[str] = field(default_factory=lambda: deque(maxlen=5))
 
 
 def _extract_community_dict(communities: Any) -> Dict[int, Dict[str, Any]]:
@@ -223,6 +224,15 @@ class ReflectionManager:
 
     def get_memories(self, robot_id: Optional[int] = None) -> List[str]:
         return list(self._get_state(robot_id).memory)
+
+    def get_divergence_log(self, robot_id: Optional[int] = None) -> List[str]:
+        return list(self._get_state(robot_id).divergence_log)
+
+    @staticmethod
+    def _push_divergence_entry(st: _RobotReflectionState, text: str) -> None:
+        clean = " ".join(str(text).replace("\n", " ").split())[:64].rstrip()
+        if clean and (not st.divergence_log or st.divergence_log[-1] != clean):
+            st.divergence_log.append(clean)
 
     def clear_memories(self, robot_id: Optional[int] = None) -> None:
         self._get_state(robot_id).memory.clear()
@@ -629,6 +639,11 @@ class ReflectionManager:
             if len(raw_msg) > self.max_memory_chars:
                 raw_msg = f"MissRDV R{tid}:timeout"
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=int(step))
+            if expected_rdv_steps is not None and actual_rdv_steps is not None:
+                div_msg = f"[MissedRDV@{int(step)}] R{tid} {int(actual_rdv_steps)}/{int(expected_rdv_steps)} b={new_bias:.2f}"
+            else:
+                div_msg = f"[MissedRDV@{int(step)}] R{tid} bias={new_bias:.2f}"
+            self._push_divergence_entry(st, div_msg)
             self.event_b_triggers += 1
             return EventBResult(
                 triggered=True,
@@ -741,6 +756,17 @@ class ReflectionManager:
                 teammate_speed_bias_out[tid] = new_bias
 
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
+            tag_short = {
+                "teammate_stalled_or_blocked": "stalled",
+                "teammate_faster_than_expected": "faster",
+                "overlap_risk": "overlap",
+            }.get(diagnosis_tag, diagnosis_tag)
+            fp_tag = f" unclr=C{fp[0]}" if fp else ""
+            fn_tag = f" clr=C{fn[0]}" if fn else ""
+            self._push_divergence_entry(
+                st,
+                f"[Sync@{int(step)}] R{tid} err={tom_error:.2f} {tag_short}{fp_tag}{fn_tag} b={new_bias:.2f}",
+            )
             self.event_b_triggers += 1
             return EventBResult(
                 triggered=True,

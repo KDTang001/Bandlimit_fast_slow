@@ -1,0 +1,37 @@
+[eval_comm_stress] Live LLM endpoint healthy at https://api.deepseek.com/v1 (model=deepseek-chat)
+[eval_comm_stress] Running 5 configs x 4 regimes x 6 seeds = 120 real episodes
+  Seed 0: procthor/test/test_00010 (800x800, 7r, dir=A, n_agent=5, max_steps=360)
+  Seed 1: procthor/val/val_00037 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 2: procthor/val/val_00002 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
+  Seed 3: procthor/test/test_00031 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 4: procthor/test/test_00012 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
+  Seed 5: procthor/val/val_00104 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+
+[Config: IR2] Launching 24 episodes across 4 workers...
+[Config: IR2] Done in 1514.6s | min_ind=0.968 union=0.978 max_dist=4339.3 s_merge=62.3 overlap=2.274 closure=0 fallbacks=0
+
+[Config: Heuristic-FS] Launching 24 episodes across 4 workers...
+[Config: Heuristic-FS] Done in 751.4s | min_ind=0.970 union=0.974 max_dist=4480.4 s_merge=97.0 overlap=2.327 closure=0 fallbacks=0
+
+[Config: Passive-Sync] Launching 24 episodes across 3 workers...
+[Config: Passive-Sync] Done in 848.1s | min_ind=0.964 union=0.977 max_dist=4310.9 s_merge=91.4 overlap=2.221 closure=0 fallbacks=0
+
+[Config: w/o Forecast & Mode-Mod] Launching 24 episodes across 3 workers...
+[eval_comm_stress] Live LLM endpoint healthy at https://api.deepseek.com/v1 (model=deepseek-chat)
+[eval_comm_stress] Running 5 configs x 4 regimes x 6 seeds = 120 real episodes
+  Seed 0: procthor/test/test_00010 (800x800, 7r, dir=A, n_agent=5, max_steps=360)
+  Seed 1: procthor/val/val_00037 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 2: procthor/val/val_00002 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
+  Seed 3: procthor/test/test_00031 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 4: procthor/test/test_00012 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
+  Seed 5: procthor/val/val_00104 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+[eval_comm_stress] Resuming with 120 existing episodes.
+
+[Config: IR2] Launching 3 episodes across 3 workers...
+[Config: IR2] Done in 319.8s | min_ind=0.989 union=0.991 max_dist=6504.6 s_merge=77.0 overlap=2.607 closure=0 fallbacks=0
+
+[Config: Ours] Launching 3 episodes across 3 workers...
+[Config: Ours] Done in 196.9s | min_ind=0.985 union=0.990 max_dist=7296.3 s_merge=130.7 overlap=2.707 closure=39 fallbacks=0
+[eval_comm_stress] Saved Fig 4 showcase -> results_v2/fig4_trajectory_showcase.json & results_v2/fig4_trajectory_maps.npz
+
+[eval_comm_stress] COMPLETE in 516.8s -> results_v2/eval_summary.csv & results_v2/eval_summary.json

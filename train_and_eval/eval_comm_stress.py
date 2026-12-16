@@ -61,7 +61,12 @@ from config.fs_config import (  # noqa: E402
     get_role_spec,
 )
 from env.comm_channel import CommChannel  # noqa: E402
-from env.fs_env import FastSlowEnv, _fast_sensor_scan, _segment_has_debris  # noqa: E402
+from env.fs_env import (  # noqa: E402
+    FastSlowEnv,
+    _extract_divergence_log,
+    _fast_sensor_scan,
+    _segment_has_debris,
+)
 from env.graph_generator import _segment_heavy_only_info  # noqa: E402
 from maps.procthor_adapter import (  # noqa: E402
     HAZARD_DEBRIS_SLOW,
@@ -318,6 +323,9 @@ class ReflectionManagerEnvAdapter:
     def get_memories(self, robot_id: int) -> List[str]:
         return self.rm.get_memories(robot_id=robot_id)
 
+    def get_divergence_log(self, robot_id: int) -> List[str]:
+        return self.rm.get_divergence_log(robot_id=robot_id)
+
     def get_teammate_speed_biases(self, robot_id: int) -> Dict[int, float]:
         return self.rm.get_teammate_speed_biases(robot_id=int(robot_id))
 
@@ -449,6 +457,8 @@ class ReflectionManagerEnvAdapter:
         )
         if res.triggered:
             self.event_a_triggers += 1
+        if self._env is not None and hasattr(self._env, "_record_event_a_stall"):
+            return self._env._record_event_a_stall(rid, res, default_triggered=False)
         return bool(res.force_replan)
 
     def on_reconnect(
@@ -549,6 +559,10 @@ class LLMSlowPlannerEnvAdapter:
         rid = int(robot_id)
         if self._env is not None and hasattr(self._env, "_build_direct_llm_inputs"):
             self_state, mates_list = self._env._build_direct_llm_inputs(rid, community_graph, own_pos)
+            if not self_state.get("divergence_log") and self.reflection_adapter is not None:
+                div_log = _extract_divergence_log(self.reflection_adapter, rid, limit=3)
+                if div_log:
+                    self_state["divergence_log"] = div_log
             if not self.allow_rendezvous:
                 self_state["mode"] = "EXPLORE"
             self_state["allow_closure_rdv"] = bool(
@@ -614,6 +628,10 @@ class LLMSlowPlannerEnvAdapter:
             "teammate_speed_bias": {},
             "allow_closure_rdv": bool(self.allow_closure_rdv),
         }
+        if self.reflection_adapter is not None:
+            div_log = _extract_divergence_log(self.reflection_adapter, rid, limit=3)
+            if div_log:
+                self_state["divergence_log"] = div_log
         mates_list = []
         if isinstance(teammate_beliefs, dict):
             for tid, tb in sorted(teammate_beliefs.items()):

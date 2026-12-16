@@ -1,7 +1,7 @@
 """Black-box acceptance tests for Milestone 3 (R3 Live vLLM + Dual-Event Reflection):
 1. Live vLLM endpoint health & LLMSlowPlanner contract:
    - /v1/models healthy with Qwen/Qwen2.5-7B-Instruct
-   - Graph-to-Text prompt token budget [600, 1000] across initial/mid/large graphs
+   - Graph-to-Text prompt token budget [700, 1200] across initial/mid/large graphs
    - 100% SlowPlanSchema validity, reachable target_sequence (1..3), fallback_used==False
    - Non-blocking async submit (< 5 ms) & poll while fast-loop dummy ticks advance
 2. ReflectionManager unit & boundary checks:

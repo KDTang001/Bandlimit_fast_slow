@@ -2,7 +2,7 @@
 
 Features:
 - Pydantic v2 `SlowPlanSchema` with vLLM `guided_json` structured output.
-- Graph-to-Text compact JSON prompt builder calibrated to `[600, 1000]` Qwen2.5
+- Graph-to-Text compact JSON prompt builder calibrated to `[700, 1200]` Qwen2.5
   tokens from `step=0` (<10 communities, 0 memories) through full 25-community graphs.
 - Non-blocking async inference via `aiohttp` inside a dedicated background event-loop
   thread (`submit_plan_request` < 1 ms, `poll_completed_plan` atomic swap).
@@ -970,7 +970,7 @@ class LLMSlowPlanner:
                 self.llm_fallback_calls += 1
 
     # ------------------------------------------------------------------
-    # Graph-to-Text Prompt Construction & Token Budget Enforcement [600, 1000]
+    # Graph-to-Text Prompt Construction & Token Budget Enforcement [700, 1200]
     # ------------------------------------------------------------------
     @staticmethod
     def _select_top_communities(
@@ -1094,10 +1094,15 @@ class LLMSlowPlanner:
 
         mems_clean = [str(x)[:40] for x in (reflection_memories or [])][-5:]
         raw_div_log = self_state.get("divergence_log")
+        div_clean: List[str] = []
         if isinstance(raw_div_log, (list, tuple)):
-            div_clean = [str(x)[:64] for x in raw_div_log][-5:]
-        else:
-            div_clean = []
+            seen_div: Set[str] = set()
+            for item in raw_div_log:
+                s = str(item).strip()[:64]
+                if s and s not in seen_div:
+                    seen_div.add(s)
+                    div_clean.append(s)
+            div_clean = div_clean[-5:]
         if div_clean:
             div_seen = set(div_clean)
             mems_clean = [m for m in mems_clean if m not in div_seen]
@@ -1252,7 +1257,7 @@ class LLMSlowPlanner:
                 "teammate_beliefs": mate_rows,
                 "reflection_memories": mem_out,
             }
-            if self.use_forecast_mode_mod:
+            if self.use_forecast_mode_mod and div_out:
                 state_obj["divergence_log"] = div_out
             state_json = json.dumps(state_obj, separators=(",", ":"), ensure_ascii=False)
             return f"STATE_JSON:{state_json}"

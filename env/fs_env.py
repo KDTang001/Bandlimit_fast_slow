@@ -114,6 +114,51 @@ def _coerce_forecast_dict(raw_forecast: Any) -> Dict[str, str]:
     return {}
 
 
+_STALL_EVENT_A_REASONS = ("mi_stall", "STALL", "REPEATED_FAIL", "blockage_discovered")
+
+
+def _extract_divergence_log(
+    reflection_manager: Any,
+    robot_id: int,
+    limit: int = 3,
+) -> List[str]:
+    """Extract up to `limit` deduplicated Event B / missed-RDV divergence entries."""
+    if reflection_manager is None:
+        return []
+    raw_entries: List[str] = []
+    for target in (reflection_manager, getattr(reflection_manager, "rm", None)):
+        if target is not None and hasattr(target, "get_divergence_log"):
+            try:
+                raw_entries = list(target.get_divergence_log(robot_id) or [])
+            except TypeError:
+                raw_entries = list(target.get_divergence_log() or [])
+            break
+    if not raw_entries:
+        for target in (reflection_manager, getattr(reflection_manager, "rm", None)):
+            if target is not None and hasattr(target, "get_memories"):
+                try:
+                    mems = list(target.get_memories(robot_id) or [])
+                except TypeError:
+                    mems = list(target.get_memories() or [])
+                raw_entries = [
+                    str(m)
+                    for m in mems
+                    if any(tok in str(m) for tok in ("Event B", "[MissedRDV]", "[Sync@", "MissRDV", "ToM"))
+                ]
+                break
+    deduped_rev: List[str] = []
+    seen: Set[str] = set()
+    for item in reversed(raw_entries):
+        s = str(item).strip()[:64]
+        if s and s not in seen:
+            seen.add(s)
+            deduped_rev.append(s)
+            if len(deduped_rev) >= limit:
+                break
+    deduped_rev.reverse()
+    return deduped_rev
+
+
 _RAY_ANGLES = np.arange(0.0, 2.0 * np.pi, 0.5 / 180.0 * np.pi, dtype=np.float64)[:, None]
 _RAY_COS = np.cos(_RAY_ANGLES)
 _RAY_SIN = np.sin(_RAY_ANGLES)
@@ -1393,6 +1438,11 @@ class FastSlowEnv:
             return []
         return list(self.reflection_manager.get_memories(robot_id))
 
+    def _get_divergence_log(self, robot_id: int) -> List[str]:
+        if self.reflection_manager is None or not self.enable_reconnect_refl:
+            return []
+        return _extract_divergence_log(self.reflection_manager, robot_id, limit=3)
+
     def _planner_is_in_flight(self, robot_id: int) -> bool:
         if self._is_direct_llm_planner():
             return bool(self.slow_planner.is_request_pending(robot_id=int(robot_id)))
@@ -1483,6 +1533,9 @@ class FastSlowEnv:
                 and getattr(self.slow_planner, "allow_closure_rdv", True)
             ),
         }
+        divergence_log = self._get_divergence_log(robot_id)
+        if divergence_log:
+            self_state["divergence_log"] = divergence_log
         mates_list: List[Dict[str, Any]] = []
         for tid, tb in sorted(self.teammate_intent_beliefs[robot_id].items()):
             last_c = int(tb.get("last_comm_step", self.step_count))
@@ -1730,6 +1783,13 @@ class FastSlowEnv:
                 self.llm_calls += deferred_cnt
                 self.last_replan_step[rid] = self.step_count
 
+    def _record_event_a_stall(self, robot_id: int, res: Any, default_triggered: bool = False) -> bool:
+        force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", default_triggered)))
+        reason = str(getattr(res, "reason", getattr(res, "trigger_reason", "")))
+        if force_re and reason in _STALL_EVENT_A_REASONS:
+            self._recent_stall_step[int(robot_id)] = int(self.step_count)
+        return force_re
+
     def _check_event_a_trigger(
         self,
         robot_id: int,
@@ -1831,10 +1891,7 @@ class FastSlowEnv:
                     "has_unsynced_peers": has_unsynced_peers,
                 },
             )
-            force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
-            if force_re and str(getattr(res, "trigger_reason", "")) in ("STALL", "REPEATED_FAIL"):
-                self._recent_stall_step[rid] = int(self.step_count)
-            return force_re
+            return self._record_event_a_stall(rid, res, default_triggered=False)
 
         if hasattr(self.reflection_manager, "check_event_a"):
             res = _call_with_supported_kwargs(
@@ -1849,7 +1906,7 @@ class FastSlowEnv:
                 },
                 optional_kwargs={"in_flight": in_flight},
             )
-            return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
+            return self._record_event_a_stall(rid, res, default_triggered=bool(res))
         return False
 
     def _check_event_b_trigger(
@@ -3230,13 +3287,26 @@ class FastSlowEnv:
                 actions.append(act)
 
             rewards, done, _ = self.step(actions)
-            total_reward += float(np.mean(rewards))
+            min_ind_at_step = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
+            team_completed_at_step = bool(min_ind_at_step >= self.done_explored_thresh)
 
             next_obs_list: Optional[List[Dict[str, Any]]] = None
             if not self.done:
                 next_obs_list = self.prepare_step_observations(policy_net=policy_net, device=device)
+                min_ind_after = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
+                if (not team_completed_at_step) and self.done and (min_ind_after >= self.done_explored_thresh):
+                    if self.enable_reward_shaping and self.reward_shaper is not None:
+                        cfg = getattr(self.reward_shaper, "config", None)
+                        comp_bonus = float(
+                            getattr(cfg, "team_completion_bonus", getattr(cfg, "completion_bonus", 40.0))
+                        )
+                    else:
+                        comp_bonus = 40.0
+                    rewards = [float(r) + comp_bonus for r in rewards]
             elif collect_experience and buffer is not None:
                 next_obs_list = [self._assemble_single_obs(i) for i in range(self.n_agent)]
+
+            total_reward += float(np.mean(rewards))
 
             if collect_experience and buffer is not None and next_obs_list is not None:
                 min_ind = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0

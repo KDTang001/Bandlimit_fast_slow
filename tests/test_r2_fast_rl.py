@@ -1016,3 +1016,27 @@ def test_directed_long_range_guidance_corridor_decoy():
         f"Fast-RL policy failed to reach distant guided corner {target_xy}; "
         f"min_dist={min_dist_to_target:.1f}, final_pos={tuple(pos)}"
     )
+
+
+def test_train_fast_rl_resume_best_score_and_retry_order(tmp_path):
+    import typing
+    import train_and_eval.train_fast_rl as tfr
+
+    # 1) Union must be imported explicitly in train_fast_rl module namespace
+    assert getattr(tfr, "Union", None) is typing.Union
+
+    # 2) _resolve_resume_best_score seeds from existing checkpoint_best.pth when resuming
+    resume_ckpt = tmp_path / "checkpoint.pth"
+    best_ckpt = tmp_path / "checkpoint_best.pth"
+    torch.save({"episode": 100, "best_score": 150.0}, resume_ckpt)
+    torch.save({"episode": 90, "best_score": 188.5}, best_ckpt)
+    assert tfr._resolve_resume_best_score(str(resume_ckpt), str(best_ckpt)) == pytest.approx(188.5)
+    assert tfr._resolve_resume_best_score(None, str(best_ckpt)) == pytest.approx(-1e9)
+    assert tfr._resolve_resume_best_score(str(resume_ckpt), str(tmp_path / "missing_best.pth")) == pytest.approx(-1e9)
+
+    # 3) retries >= 4 raise occurs before spawning replacement rollout worker
+    src = inspect.getsource(tfr.train_fast_rl)
+    raise_idx = src.find("if retries >= 4:")
+    spawn_idx = src.find("rollout_workers[wid] = _spawn_worker(wid)")
+    assert 0 <= raise_idx < spawn_idx, "retries >= 4 check must precede _spawn_worker(wid)"
+

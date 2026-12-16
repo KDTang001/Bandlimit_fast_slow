@@ -1634,5 +1634,290 @@ def test_task5_pick_scout_bonus_step_local_hazards_and_budget():
     assert env._move_budgets[0] == pytest.approx(1.25)
 
 
+def test_event_a_mi_stall_sets_recent_stall_and_encodes_anomaly():
+    from env.fs_env import FastSlowEnv
+    from planner.mock_slow_planner import SlowPlan
+    from planner.reflection_manager import EventAResult, ReflectionManager
+
+    b = _make_synthetic_procthor_building()
+    rm = ReflectionManager(memory_maxlen=5, window_size=3, i_min=0.35, d_progress_min=8.0, i_ref=200.0)
+    env = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        team_roles=("HEAVY", "SCOUT"),
+        regime="range_25m",
+        seed=41,
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    env.prepare_step_observations()
+    tm0 = env.topo_managers[0]
+    fr_cids = [cid for cid, cn in tm0.communities.items() if cn.frontier_count > 0]
+    assert fr_cids
+    tcid = int(fr_cids[0])
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="EXPLORE",
+            target_sequence=[tcid],
+            rendezvous_hub=None,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="stall_probe",
+            macro_path=[tuple(tm0.communities[tcid].centroid)],
+            created_step=0,
+        ),
+        step=0,
+    )
+    # Prevent DEEP_WING/RF_SHIELD/BLOCKAGE flags from masking ANOMALY_STALL_NEED_ASSIST
+    env.last_highbw_sync_step[0] = 3
+    env._recent_blockage_step[0] = -999
+    env._pending_rf_blackout_entry[0] = False
+    env.known_shield_grids[0][:] = 0.0
+
+    # Prime window_size=3 steps with zero belief delta and zero progress -> triggers Event A reason='mi_stall'
+    pos_xy = (float(env.robot_positions[0][0]), float(env.robot_positions[0][1]))
+    triggered = False
+    for st in range(1, 5):
+        env.step_count = st
+        env.last_highbw_sync_step[0] = st
+        if env._check_event_a_trigger(0, tm0.community_graph, pos_xy, in_flight=False):
+            triggered = True
+            break
+    assert triggered is True
+    assert env._recent_stall_step[0] == env.step_count
+    assert env._compute_local_anomaly_flag(0) == ANOMALY_STALL_NEED_ASSIST
+
+    raw = encode_semantic_packet(
+        robot_id=0,
+        mode=MODE_EXPLORE,
+        qx=10,
+        qy=10,
+        unsynced_gain_lvl=1,
+        eta_or_stall=7,
+        anomaly_flag=env._compute_local_anomaly_flag(0),
+        known_free_lvl=4,
+    )
+    pkt = decode_semantic_packet(raw)
+    assert pkt["anomaly_flag"] == ANOMALY_STALL_NEED_ASSIST
+
+    # Also verify check_event_a adapter path returning EventAResult(reason='mi_stall')
+    class _CheckAdapter:
+        def check_event_a(self, **kwargs):
+            return EventAResult(
+                triggered=True,
+                reason="mi_stall",
+                mi_proxy=0.0,
+                progress=0.0,
+                memory_entry="Stall MI=0.00",
+                force_replan=True,
+                step=int(kwargs.get("step", 0)),
+                target_cid=tcid,
+            )
+
+    env.reflection_manager = _CheckAdapter()
+    env._recent_stall_step[0] = -999
+    env.step_count = 10
+    assert env._check_event_a_trigger(0, tm0.community_graph, pos_xy, in_flight=False) is True
+    assert env._recent_stall_step[0] == 10
+
+
+def test_divergence_log_populated_from_event_b_and_omitted_when_empty():
+    import json
+    from env.fs_env import FastSlowEnv
+    from planner.llm_slow_planner import LLMSlowPlanner
+    from planner.reflection_manager import ReflectionManager
+    from train_and_eval.eval_comm_stress import (
+        LLMSlowPlannerEnvAdapter,
+        ReflectionManagerEnvAdapter,
+    )
+
+    b = _make_synthetic_procthor_building()
+    rm = ReflectionManager(memory_maxlen=5, window_size=10, tom_error_threshold=0.30)
+    env = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        team_roles=("HEAVY", "SCOUT"),
+        regime="range_25m",
+        seed=51,
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+    )
+    env.prepare_step_observations()
+    cg = env.topo_managers[0].community_graph
+    pos_xy = (float(env.robot_positions[0][0]), float(env.robot_positions[0][1]))
+
+    planner = LLMSlowPlanner(use_guided_json=False)
+    rm_ad = ReflectionManagerEnvAdapter(enable_event_a=True, enable_event_b=True)
+    llm_ad_bound = LLMSlowPlannerEnvAdapter(planner=planner, reflection_adapter=rm_ad)
+    llm_ad_bound.bind_env(env)
+    llm_ad_unbound = LLMSlowPlannerEnvAdapter(planner=planner, reflection_adapter=rm_ad)
+    try:
+        # 1) Empty divergence history -> omitted from self_state and STATE_JSON
+        st_empty, mates_empty = env._build_direct_llm_inputs(0, cg, pos_xy)
+        assert not st_empty.get("divergence_log")
+        msgs_empty = planner.build_messages(
+            self_state=st_empty,
+            community_graph=cg,
+            teammate_beliefs=mates_empty,
+            reflection_memories=rm.get_memories(0),
+        )
+        state_empty = json.loads(msgs_empty[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        assert "divergence_log" not in state_empty
+
+        st_unbound_empty, _ = llm_ad_unbound._build_inputs(0, cg, pos_xy, step=1)
+        assert not st_unbound_empty.get("divergence_log")
+
+        # 2) Trigger Event B ToM mismatch + missed-RDV timeout on direct RM & adapter RM
+        for mgr in (rm, rm_ad.rm):
+            mgr.evaluate_event_b(
+                robot_id=0,
+                teammate_id=1,
+                predicted_cleared_cids=[0, 1, 2],
+                real_cleared_cids=[0],
+                disconnected_steps=8,
+                step=10,
+            )
+            mgr.evaluate_event_b(
+                robot_id=0,
+                teammate_id=1,
+                disconnected_steps=20,
+                step=25,
+                missed_rdv_peer=1,
+                expected_rdv_steps=10,
+                actual_rdv_steps=20,
+            )
+            mgr.evaluate_event_b(
+                robot_id=0,
+                teammate_id=1,
+                predicted_cleared_cids=[1, 2],
+                real_cleared_cids=[2],
+                disconnected_steps=6,
+                step=32,
+            )
+
+        st_pop, mates_pop = env._build_direct_llm_inputs(0, cg, pos_xy)
+        div_pop = st_pop.get("divergence_log", [])
+        assert 1 <= len(div_pop) <= 3
+        assert any("[MissedRDV@" in d for d in div_pop)
+        assert any("[Sync@" in d for d in div_pop)
+        assert not (set(div_pop) & set(rm.get_memories(0)))
+
+        st_bound, _ = llm_ad_bound._build_inputs(0, cg, pos_xy, step=32)
+        assert st_bound.get("divergence_log") == div_pop
+
+        st_unbound, _ = llm_ad_unbound._build_inputs(0, cg, pos_xy, step=32)
+        div_unbound = st_unbound.get("divergence_log", [])
+        assert 1 <= len(div_unbound) <= 3
+        assert any("[MissedRDV@" in d for d in div_unbound)
+
+        msgs_pop = planner.build_messages(
+            self_state=st_pop,
+            community_graph=cg,
+            teammate_beliefs=mates_pop,
+            reflection_memories=rm.get_memories(0),
+        )
+        state_pop = json.loads(msgs_pop[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        assert state_pop.get("divergence_log") == div_pop
+        est_tok = planner.estimate_prompt_tokens(msgs_pop)
+        assert 700 <= est_tok <= 1200
+    finally:
+        planner.close()
+
+
+def test_run_episode_high_bw_merge_closure_propagates_terminal_bonus_and_done():
+    import torch
+    from config.fs_config import CO_FEATURE_DIM, RewardConfig
+    from env.fs_env import FastSlowEnv
+    from train_and_eval.reward_shaper import RewardShaper
+
+    class _PickNodeZeroNet:
+        def eval(self):
+            return self
+
+        def encode_graph_and_state(self, **kwargs):
+            return torch.zeros((1, 2, 128)), torch.zeros((1, 128))
+
+        def encode_coop_feature(self, state_feat):
+            return torch.zeros((1, CO_FEATURE_DIM))
+
+        def decode_with_coop(self, edge_inputs, **kwargs):
+            # Pick edge_index 1 (which leads to (80, 90)) when available, else 0
+            logits = torch.full((1, edge_inputs.shape[1]), -1e9)
+            logits[0, min(1, edge_inputs.shape[1] - 1)] = 0.0
+            return logits
+
+    def _run_merge_completion_case(use_shaper: bool, bonus: float):
+        gt = np.full((180, 180), 255, dtype=np.uint8)
+        gt[0:2, :] = 1
+        gt[-2:, :] = 1
+        gt[:, 0:2] = 1
+        gt[:, -2:] = 1
+
+        shaper = RewardShaper(RewardConfig(team_completion_bonus=bonus)) if use_shaper else None
+        env = FastSlowEnv(
+            n_agent=2,
+            ground_truth_array=gt,
+            start_position=(50, 90),
+            team_roles=("HEAVY", "HEAVY"),
+            regime="range_8m_blackout30",
+            max_steps=5,
+            seed=61,
+            done_explored_thresh=0.95,
+            reward_shaper=shaper,
+            enable_reward_shaping=use_shaper,
+            enable_lipschitz_portal=False,
+        )
+        # Robot 0 knows x in [45, 178) (~76% < 95%); Robot 1 knows x in [2, 60) (~33% < 95%).
+        # Initially distance between (60, 90) and (105, 90) is 45 px > 32 px HIGH_BW range.
+        env.robot_positions[0] = np.array([60, 90], dtype=np.int64)
+        env.robot_positions[1] = np.array([105, 90], dtype=np.int64)
+        env.robot_beliefs[0][:] = 127
+        env.robot_beliefs[0][2:178, 45:178] = 255
+        env.self_only_beliefs[0] = env.robot_beliefs[0].copy()
+        env.robot_beliefs[1][:] = 127
+        env.robot_beliefs[1][2:178, 2:60] = 255
+        env.self_only_beliefs[1] = env.robot_beliefs[1].copy()
+        env._team_union_belief = env.robot_beliefs[0].copy()
+        env._team_union_belief[env.robot_beliefs[1] == 255] = 255
+
+        # Give Robot 0 a 2-node graph [(60, 90), (80, 90)] so edge 1 moves Robot 0 to (80, 90) (25 px <= 32 px from Robot 1!)
+        # and Robot 1 a 1-node graph [(105, 90)] so it stays put at (105, 90).
+        coords0 = np.array([[60, 90], [80, 90]], dtype=np.int64)
+        gg0 = env.graph_generators[0]
+        gg0.node_coords = coords0
+        gg0.node_utility = np.zeros(2, dtype=np.float32)
+        gg0.guidepost = np.zeros((2, 1), dtype=np.float32)
+        gg0._rebuild_graph_edges(coords0, env.robot_beliefs[0], gg0.graph, max_edge_len=30.0)
+
+        coords1 = np.array([[105, 90]], dtype=np.int64)
+        gg1 = env.graph_generators[1]
+        gg1.node_coords = coords1
+        gg1.node_utility = np.zeros(1, dtype=np.float32)
+        gg1.guidepost = np.zeros((1, 1), dtype=np.float32)
+        gg1._rebuild_graph_edges(coords1, env.robot_beliefs[1], gg1.graph, max_edge_len=30.0)
+
+        out = env.run_episode(policy_net=_PickNodeZeroNet(), greedy=True, collect_experience=True)
+        return env, out
+
+    env_no, out_no = _run_merge_completion_case(use_shaper=False, bonus=40.0)
+    assert out_no["metrics"]["steps"] == 1
+    assert out_no["metrics"]["success"] is True
+    assert env_no.done is True
+    buf_no = out_no["buffer"]
+    assert len(buf_no[9]) == 2 and len(buf_no[10]) == 2
+    assert all(float(t.item()) == 1.0 for t in buf_no[10])
+    assert all(float(r.item()) >= 35.0 for r in buf_no[9]), f"Missing +40 bonus in buffer[9]: {[r.item() for r in buf_no[9]]}"
+
+    env_sh, out_sh = _run_merge_completion_case(use_shaper=True, bonus=42.5)
+    assert out_sh["metrics"]["steps"] == 1
+    assert out_sh["metrics"]["success"] is True
+    buf_sh = out_sh["buffer"]
+    assert all(float(t.item()) == 1.0 for t in buf_sh[10])
+    assert all(float(r.item()) >= 37.0 for r in buf_sh[9]), f"Missing custom shaper bonus in buffer[9]: {[r.item() for r in buf_sh[9]]}"
+
+
+
 
 
