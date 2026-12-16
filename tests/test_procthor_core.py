@@ -1404,4 +1404,235 @@ def test_task5_strict_per_robot_closure_check_done():
     assert info_full["steps_to_full_merge"] in (1, 2)
 
 
+def test_task5_event_b_single_call_ema_direct_llm_inputs_and_inflight_event_a():
+    from types import SimpleNamespace
+    from config.fs_config import PX_PER_M
+    from env.fs_env import FastSlowEnv
+    from planner.mock_slow_planner import SlowPlan
+    from planner.reflection_manager import ReflectionManager
+
+    b = _make_synthetic_procthor_building()
+    rm = ReflectionManager(memory_maxlen=5, window_size=10, tom_error_threshold=0.30)
+    env = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        team_roles=("RELAY", "SCOUT"),
+        regime="range_25m",
+        seed=23,
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+        topo_update_interval=5,
+    )
+    env.prepare_step_observations()
+    tm0 = env.topo_managers[0]
+    fr_cids = [cid for cid, cn in tm0.communities.items() if cn.frontier_count > 0]
+    assert fr_cids, "Expected at least one frontier community"
+    pred_cid = int(fr_cids[0])
+
+    # Snapshot pre-merge prediction of pred_cid cleared by peer 1, while merged_belief leaves it uncleared
+    rm.snapshot_pre_merge(
+        robot_id=0,
+        teammate_id=1,
+        predicted_cleared_cids=[pred_cid],
+        communities=tm0.communities,
+        step=0,
+    )
+    env.prev_belief_before_merge[0] = env.robot_beliefs[0].copy()
+    env.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "role": "SCOUT",
+        "clearance": "light",
+        "matched_cid": pred_cid,
+        "unsynced_gain_lvl": 4,
+        "known_free_lvl": 8,
+        "eta_or_stall": 2,
+        "anomaly_flag": 0,
+        "last_comm_step": 1,
+    }
+
+    call_count = 0
+    orig_eval_b = rm.evaluate_event_b
+
+    def _spy_eval_b(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_eval_b(*args, **kwargs)
+
+    rm.evaluate_event_b = _spy_eval_b  # type: ignore[method-assign]
+    env.step_count = 6
+    env.last_highbw_sync_matrix[0, 1] = 0
+    force_re = env._check_event_b_trigger(0, [1])
+    assert force_re is True
+    assert call_count == 1, f"Expected single evaluate_event_b call, got {call_count}"
+    # Exact 1-step EMA: 0.75 * 1.0 + 0.25 * 0.65 = 0.9125 (double-EMA would be 0.846875)
+    assert rm.get_teammate_speed_bias(0, 1) == pytest.approx(0.9125, abs=1e-9)
+    assert len(rm.get_memories(0)) >= 1
+
+    # Verify _build_direct_llm_inputs forwards teammate_speed_bias, last_hbw_sync_ago, and exact known_free_m2
+    self_state, mates_list = env._build_direct_llm_inputs(
+        0, env.topo_managers[0].community_graph, (float(env.robot_positions[0][0]), float(env.robot_positions[0][1]))
+    )
+    assert "teammate_speed_bias" in self_state
+    assert self_state["teammate_speed_bias"].get(1) == pytest.approx(0.9125, abs=1e-9)
+    known_free_cells = int(np.count_nonzero(env.robot_beliefs[0] == 255))
+    assert self_state["known_free_m2"] == pytest.approx(round(float(known_free_cells) / (PX_PER_M ** 2), 1))
+    assert len(mates_list) == 1
+    assert mates_list[0]["last_hbw_sync_ago"] == 6
+    assert mates_list[0]["steps_since_high_bw"] == 6
+
+    # Verify unseen_branch_forecast stays Dict[str, str] in adopt_plan and direct _poll_async_plan
+    forecast_dict = {"C0": "CORRIDOR_SPINE", "C1": "SHALLOW_DEADEND"}
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="EXPLORE",
+            target_sequence=[pred_cid],
+            rendezvous_hub=None,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="dict_forecast",
+            macro_path=[(90.0, 90.0)],
+            unseen_branch_forecast=forecast_dict,
+        ),
+        step=6,
+    )
+    assert isinstance(env.unseen_branch_forecasts[0], dict)
+    assert env.unseen_branch_forecasts[0] == forecast_dict
+    assert isinstance(env.current_plans[0].unseen_branch_forecast, dict)
+    assert env.current_plans[0].unseen_branch_forecast == forecast_dict
+
+    class _StubDirectPlanner:
+        def __init__(self, plan_obj):
+            self._plan = plan_obj
+        def is_request_pending(self, robot_id: int) -> bool:
+            return False
+        def poll_completed_plan(self, **kwargs):
+            return SimpleNamespace(
+                plan=self._plan,
+                ordered_target_cids=[pred_cid],
+                macro_path=[(90.0, 90.0)],
+                async_llm_latency_sec=0.01,
+            )
+        def submit_plan_request(self, **kwargs) -> int:
+            return 1
+
+    raw_plan = SimpleNamespace(
+        mode="EXPLORE",
+        target_sequence=[pred_cid],
+        rendezvous_hub=None,
+        predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False,
+        reason_summary="poll_dict_forecast",
+        fast_behavior="BACKBONE_FAST",
+        guidance_confidence=0.85,
+        unseen_branch_forecast={"C2": "DEEP_WING"},
+        divergence_diagnosis="none",
+        zone_priority_cids=[pred_cid],
+    )
+    env_poll = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        slow_planner=_StubDirectPlanner(raw_plan),
+        reflection_manager=rm,
+        enable_lipschitz_portal=False,
+    )
+    env_poll._direct_submit_step[0] = 0
+    env_poll._poll_async_plan(0, env.topo_managers[0].community_graph, (90.0, 90.0))
+    assert isinstance(env_poll.unseen_branch_forecasts[0], dict)
+    assert env_poll.unseen_branch_forecasts[0] == {"C2": "DEEP_WING"}
+    assert isinstance(env_poll.current_plans[0].unseen_branch_forecast, dict)
+    assert env_poll.current_plans[0].unseen_branch_forecast == {"C2": "DEEP_WING"}
+
+    # Verify in-flight Event A flags are preserved while in_flight=True and consumed once False
+    rm.reset()
+    env.step_count = 7
+    env._pending_blockage_discovered[0] = True
+    env._pending_rf_blackout_entry[0] = True
+    assert env._check_event_a_trigger(0, env.topo_managers[0].community_graph, (90.0, 90.0), in_flight=True) is False
+    assert env._pending_blockage_discovered[0] is True
+    assert env._pending_rf_blackout_entry[0] is True
+
+    # Also verify RDV mode does not discard pending Event A flags
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[pred_cid],
+            rendezvous_hub=pred_cid,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="hold_flags",
+            macro_path=[(90.0, 90.0)],
+        ),
+        step=7,
+    )
+    assert env._check_event_a_trigger(0, env.topo_managers[0].community_graph, (90.0, 90.0), in_flight=False) is False
+    assert env._pending_blockage_discovered[0] is True
+    assert env._pending_rf_blackout_entry[0] is True
+
+    # Return to EXPLORE & deliver flags cleanly
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="EXPLORE",
+            target_sequence=[pred_cid],
+            rendezvous_hub=None,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="deliver_flags",
+            macro_path=[(90.0, 90.0)],
+        ),
+        step=8,
+    )
+    env.step_count = 8
+    assert env._check_event_a_trigger(0, env.topo_managers[0].community_graph, (90.0, 90.0), in_flight=False) is True
+    assert env._pending_blockage_discovered[0] is False
+    assert env._pending_rf_blackout_entry[0] is False
+    assert any("Blk" in m or "Blocked" in m for m in rm.get_memories(0))
+
+
+def test_task5_pick_scout_bonus_step_local_hazards_and_budget():
+    from env.fs_env import FastSlowEnv
+    from maps.procthor_adapter import HAZARD_DEBRIS_SLOW, HAZARD_HEAVY_ONLY
+
+    b = _make_synthetic_procthor_building()
+    env = FastSlowEnv(
+        n_agent=2,
+        building=b,
+        team_roles=("SCOUT", "HEAVY"),
+        regime="ideal",
+        seed=31,
+        enable_lipschitz_portal=False,
+    )
+    line_coords = np.array([[40, 240], [55, 240], [70, 240]], dtype=np.int64)
+    gg = env.graph_generators[0]
+    env._scan_and_reveal_local_layers(0, np.array([55, 240], dtype=np.int64))
+    env.robot_positions[0] = np.array([40, 240], dtype=np.int64)
+    gg.node_coords = line_coords.copy()
+    gg.node_utility = np.zeros(len(line_coords), dtype=np.float32)
+    gg.guidepost = np.zeros((len(line_coords), 1), dtype=np.float32)
+    gg._rebuild_graph_edges(line_coords, env.robot_beliefs[0], gg.graph, max_edge_len=20.0)
+
+    # (a) Unscanned GT hazard MUST NOT leak into _pick_scout_bonus_step
+    env._gt_hazard_grid[235:246, 60:66] = HAZARD_HEAVY_ONLY
+    env.known_hazard_grids[0][235:246, 60:66] = 0
+    bonus_no_leak = env._pick_scout_bonus_step(0, gg, np.array([40, 240]), np.array([55, 240]))
+    assert bonus_no_leak is not None and tuple(bonus_no_leak) == (70, 240)
+
+    # (b) When known_hazard_grids blocks all forward exits, return None and preserve _move_budgets[0]
+    env._gt_hazard_grid[235:246, 60:66] = HAZARD_DEBRIS_SLOW
+    env.known_hazard_grids[0][235:246, 60:66] = HAZARD_DEBRIS_SLOW
+    assert env._pick_scout_bonus_step(0, gg, np.array([40, 240]), np.array([55, 240])) is None
+
+    env._move_budgets[0] = 1.0  # +1.25 = 2.25 -> primary hop leaves 1.25 >= 1.0
+    env._last_prepared_obs = [
+        {"edge_inputs": np.array([[1] + [0] * 29], dtype=np.int64), "node_features_raw": np.zeros((3, 11), dtype=np.float32)},
+        {"edge_inputs": np.array([[0] * 30], dtype=np.int64), "node_features_raw": np.zeros((len(env.graph_generators[1].node_coords), 11), dtype=np.float32)},
+    ]
+    env.step([0, 0])
+    assert tuple(env.robot_positions[0]) == (55, 240)
+    assert env._move_budgets[0] == pytest.approx(1.25)
+
+
+
 

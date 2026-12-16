@@ -955,6 +955,139 @@ def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
     env_cls.prepare_step_observations()
     assert env_cls.current_plans[0].mode == "EXPLORE"
 
+    # (e) Staying with already-synced peer 1 (len(comp_0) > 1) MUST NOT suppress 20-step missed_rdv_timeout!
+    rm_stay = ReflectionManager(memory_maxlen=5, window_size=10)
+    env_stay = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt_open,
+        start_position=(50, 50),
+        regime="range_25m",
+        fs_config=cfg_25,
+        seed=78,
+        reflection_manager=rm_stay,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    env_stay.robot_beliefs[0] = gt_open.astype(np.uint8)
+    env_stay.self_only_beliefs[0] = gt_open.astype(np.uint8)
+    env_stay.frontiers[0] = np.zeros((0, 2), dtype=np.int32)
+    for vp in ((50, 50), (280, 50), (300, 300), (50, 310)):
+        env_stay.graph_generators[0].update_decentralized_graph(
+            own_pos=np.array(vp, dtype=np.int64),
+            robot_belief=env_stay.robot_beliefs[0],
+            frontiers=env_stay.frontiers[0],
+            known_teammate_positions=[],
+            step=0,
+        )
+    env_stay.robot_positions[0] = np.array([50, 50], dtype=np.int64)
+    env_stay.robot_positions[1] = np.array([280, 50], dtype=np.int64)
+    env_stay.robot_positions[2] = np.array([300, 300], dtype=np.int64)
+    env_stay.robot_positions[3] = np.array([50, 310], dtype=np.int64)
+    env_stay.prepare_step_observations()
+
+    cids_stay = sorted(env_stay.topo_managers[0].communities.keys())
+    cid_s1 = min(cids_stay, key=lambda c: math.hypot(env_stay.topo_managers[0].communities[c].centroid[0] - 280, env_stay.topo_managers[0].communities[c].centroid[1] - 50))
+    cid_s2 = min(cids_stay, key=lambda c: math.hypot(env_stay.topo_managers[0].communities[c].centroid[0] - 300, env_stay.topo_managers[0].communities[c].centroid[1] - 300))
+    cid_s3 = min(cids_stay, key=lambda c: math.hypot(env_stay.topo_managers[0].communities[c].centroid[0] - 50, env_stay.topo_managers[0].communities[c].centroid[1] - 310))
+    env_stay.teammate_intent_beliefs[0][1] = {"robot_id": 1, "matched_cid": cid_s1, "unsynced_gain_lvl": 6, "known_free_lvl": 15, "target_coord": (280.0, 50.0), "last_comm_step": 0}
+    env_stay.teammate_intent_beliefs[0][2] = {"robot_id": 2, "matched_cid": cid_s2, "unsynced_gain_lvl": 7, "known_free_lvl": 18, "target_coord": (300.0, 300.0), "last_comm_step": 0}
+    env_stay.teammate_intent_beliefs[0][3] = {"robot_id": 3, "matched_cid": cid_s3, "unsynced_gain_lvl": 8, "known_free_lvl": 19, "target_coord": (50.0, 310.0), "last_comm_step": 0}
+    for k in (1, 2, 3):
+        env_stay.pair_unsynced[0, k] = True
+    env_stay.adopt_plan(
+        0,
+        SlowPlan(
+            mode="CLOSURE_RDV",
+            target_sequence=[cid_s1],
+            rendezvous_hub=cid_s1,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="closure_stay_peer1",
+            macro_path=[tuple(env_stay.topo_managers[0].communities[cid_s1].centroid)],
+            created_step=1,
+            fast_behavior="THOROUGH_CLOSURE",
+        ),
+        step=1,
+    )
+    # Peer 1 arrives and syncs with robot 0 at step 2, then STAYS within HIGH_BW (len(comp_0) > 1) for 20+ steps!
+    env_stay.step_count = 2
+    env_stay.robot_positions[1] = np.array([55, 50], dtype=np.int64)
+    env_stay.prepare_step_observations()
+    assert env_stay.current_plans[0].mode == "CLOSURE_RDV"
+    hub_stay_before = env_stay.current_plans[0].rendezvous_hub
+    for st in range(3, 24):
+        env_stay.step_count = st
+        # Keep peer 1 inside HIGH_BW with robot 0 while peers 2 and 3 remain far away
+        env_stay.prepare_step_observations()
+        assert env_stay.last_comm_result.link_states[0][1] == "HIGH_BW"
+        assert env_stay.current_plans[0].mode == "CLOSURE_RDV"
+    assert any(
+        ev.get("event") == "closure_rdv_hub_rotated" for ev in env_stay.events_log
+    ), "Expected CLOSURE_RDV hub rotation even while already-synced peer 1 remains in HIGH_BW"
+    assert any("MissRDV" in m for m in rm_stay.get_memories(0)), (
+        f"Expected missed_rdv_timeout memory while peer 1 stayed in HIGH_BW, got {rm_stay.get_memories(0)}"
+    )
+    assert env_stay.current_plans[0].rendezvous_hub != hub_stay_before
+
+    # (f) Partial HIGH_BW merge during CLOSURE_RDV revealing unseen frontiers -> exit to EXPLORE with merge_revealed_frontiers
+    env_rev = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt_open,
+        start_position=(50, 50),
+        regime="range_25m",
+        fs_config=cfg_25,
+        seed=79,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    # Robot 0 knows ONLY NW quadrant (all 255/1 within NW, 127 elsewhere -> 0 local frontiers)
+    env_rev.robot_beliefs[0][:] = 127
+    env_rev.robot_beliefs[0][0:178, 0:178] = gt_open[0:178, 0:178].astype(np.uint8)
+    env_rev.robot_beliefs[0][178, :] = 1
+    env_rev.robot_beliefs[0][:, 178] = 1
+    env_rev.self_only_beliefs[0] = env_rev.robot_beliefs[0].copy()
+    from env.topo_community import _extract_frontiers
+    env_rev.frontiers[0] = _extract_frontiers(env_rev.robot_beliefs[0])
+    assert len(env_rev.frontiers[0]) == 0
+    # Robot 1 explored a slice in NE quadrant bordering unknown SE space -> merging introduces new frontiers!
+    env_rev.robot_beliefs[1][:] = 127
+    env_rev.robot_beliefs[1][2:140, 185:320] = 255
+    env_rev.robot_positions[0] = np.array([50, 50], dtype=np.int64)
+    env_rev.robot_positions[1] = np.array([280, 50], dtype=np.int64)
+    env_rev.robot_positions[2] = np.array([300, 300], dtype=np.int64)
+    env_rev.robot_positions[3] = np.array([50, 310], dtype=np.int64)
+    env_rev.prepare_step_observations()
+    cids_rev = sorted(env_rev.topo_managers[0].communities.keys())
+    for k in (1, 2, 3):
+        env_rev.pair_unsynced[0, k] = True
+    env_rev.adopt_plan(
+        0,
+        SlowPlan(
+            mode="CLOSURE_RDV",
+            target_sequence=[cids_rev[0]],
+            rendezvous_hub=cids_rev[0],
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="closure_merge_frontiers",
+            macro_path=[tuple(env_rev.topo_managers[0].communities[cids_rev[0]].centroid)],
+            created_step=1,
+            fast_behavior="THOROUGH_CLOSURE",
+        ),
+        step=1,
+    )
+    assert env_rev.current_plans[0].mode == "CLOSURE_RDV"
+    # Partial merge with ONLY peer 1 while peers 2 & 3 remain un-synced!
+    env_rev.step_count = 2
+    env_rev.robot_positions[1] = np.array([55, 50], dtype=np.int64)
+    env_rev.prepare_step_observations()
+    assert len(env_rev.frontiers[0]) > 0
+    assert env_rev.current_plans[0].mode == "EXPLORE"
+    assert env_rev.i_rdv[0] == 0.0
+    assert any(
+        e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "merge_revealed_frontiers" and e.get("robot_id") == 0
+        for e in env_rev.events_log
+    )
+
 
 def test_probe7_reward_shaper_lambda_dev_scaling():
     """Verify RewardShaper.compute_step_reward honors lambda_dev = 0.25 < 1.0."""

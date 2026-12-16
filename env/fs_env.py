@@ -39,6 +39,7 @@ from config.fs_config import (  # noqa: E402
     K_SIZE,
     MAX_TEAMMATES,
     NODE_INPUT_DIM,
+    PX_PER_M,
     SCENARIO_DIRECTIVES,
     SENSOR_RANGE,
     CommConfig,
@@ -83,6 +84,34 @@ from maps.procthor_adapter import (  # noqa: E402
     canonicalize_room_type,
 )
 from planner.mock_slow_planner import MockSlowPlanner, SlowPlan, _astar_community_path  # noqa: E402
+
+
+def _call_with_supported_kwargs(
+    fn: Any,
+    required_kwargs: Dict[str, Any],
+    optional_kwargs: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Invoke fn with required_kwargs plus any optional_kwargs accepted by its signature."""
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = dict(required_kwargs)
+    if optional_kwargs:
+        for k, v in optional_kwargs.items():
+            p = params.get(k)
+            if accepts_kwargs or (
+                p is not None
+                and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            ):
+                kwargs[k] = v
+    return fn(**kwargs)
+
+
+def _coerce_forecast_dict(raw_forecast: Any) -> Dict[str, str]:
+    """Normalize SlowPlan.unseen_branch_forecast to Dict[str, str] without string coercion."""
+    if isinstance(raw_forecast, dict):
+        return {str(k): str(v) for k, v in raw_forecast.items()}
+    return {}
 
 
 _RAY_ANGLES = np.arange(0.0, 2.0 * np.pi, 0.5 / 180.0 * np.pi, dtype=np.float64)[:, None]
@@ -653,7 +682,7 @@ class FastSlowEnv:
         self.i_rdv: List[float] = [0.0 for _ in range(self.n_agent)]
         self.fast_behaviors: List[str] = ["BALANCED_SWEEP" for _ in range(self.n_agent)]
         self.guidance_confidences: List[float] = [1.0 for _ in range(self.n_agent)]
-        self.unseen_branch_forecasts: List[str] = ["" for _ in range(self.n_agent)]
+        self.unseen_branch_forecasts: List[Dict[str, str]] = [{} for _ in range(self.n_agent)]
         self.divergence_diagnoses: List[str] = ["" for _ in range(self.n_agent)]
         self.zone_priority_cids: List[List[int]] = [[] for _ in range(self.n_agent)]
 
@@ -936,31 +965,26 @@ class FastSlowEnv:
         if tid == robot_id and self.n_agent > 1:
             tid = (robot_id + 1) % self.n_agent
         tm = self.topo_managers[robot_id]
-        try:
-            self.reflection_manager.evaluate_event_b(
-                robot_id=robot_id,
-                teammate_id=tid,
-                prev_belief=self.robot_beliefs[robot_id],
-                merged_belief=self.robot_beliefs[robot_id],
-                post_merge_communities=tm.communities,
-                disconnected_steps=max(1, int(actual_steps)),
-                topo_manager=tm,
-                step=self.step_count,
-                missed_rdv_peer=tid,
-                expected_rdv_steps=int(expected_steps),
-                actual_rdv_steps=int(actual_steps),
-            )
-        except TypeError:
-            self.reflection_manager.evaluate_event_b(
-                robot_id=robot_id,
-                teammate_id=tid,
-                prev_belief=self.robot_beliefs[robot_id],
-                merged_belief=self.robot_beliefs[robot_id],
-                post_merge_communities=tm.communities,
-                disconnected_steps=max(1, int(actual_steps)),
-                topo_manager=tm,
-                step=self.step_count,
-            )
+        bias_out: Dict[int, float] = {}
+        _call_with_supported_kwargs(
+            self.reflection_manager.evaluate_event_b,
+            required_kwargs={
+                "robot_id": robot_id,
+                "teammate_id": tid,
+                "prev_belief": self.robot_beliefs[robot_id],
+                "merged_belief": self.robot_beliefs[robot_id],
+                "post_merge_communities": tm.communities,
+                "disconnected_steps": max(1, int(actual_steps)),
+                "topo_manager": tm,
+                "step": self.step_count,
+            },
+            optional_kwargs={
+                "missed_rdv_peer": tid,
+                "expected_rdv_steps": int(expected_steps),
+                "actual_rdv_steps": int(actual_steps),
+                "teammate_speed_bias_out": bias_out,
+            },
+        )
 
     def _pick_explore_fallback(
         self,
@@ -1040,8 +1064,8 @@ class FastSlowEnv:
         fast_behavior = str(getattr(plan, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP").upper()
         if fast_behavior not in ("BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"):
             fast_behavior = "BALANCED_SWEEP"
-        guidance_conf = float(np.clip(float(getattr(plan, "guidance_confidence", 1.0)), 0.0, 1.0))
-        forecast = str(getattr(plan, "unseen_branch_forecast", "") or "")
+        guidance_conf = float(np.clip(float(getattr(plan, "guidance_confidence", 1.0)), 0.2, 1.0))
+        forecast = _coerce_forecast_dict(getattr(plan, "unseen_branch_forecast", None))
         diag = str(getattr(plan, "divergence_diagnosis", "") or "")
         zone_cids = [int(c) for c in (getattr(plan, "zone_priority_cids", []) or [])]
         issued_step = int(getattr(plan, "guidance_issued_step", cur_step))
@@ -1390,6 +1414,21 @@ class FastSlowEnv:
             disc = sum(1 for k, st in enumerate(links) if k != robot_id and st in ("OFFLINE", "DISCONNECTED"))
             rssi_summary = f"HIGH_BW={hbw},NARROWBAND={nbw},OFFLINE={disc}"
 
+        speed_biases: Dict[int, float] = {}
+        if self.reflection_manager is not None:
+            if hasattr(self.reflection_manager, "get_teammate_speed_biases"):
+                speed_biases = {
+                    int(k): float(v)
+                    for k, v in self.reflection_manager.get_teammate_speed_biases(robot_id).items()
+                }
+            elif hasattr(self.reflection_manager, "rm") and hasattr(
+                self.reflection_manager.rm, "get_teammate_speed_biases"
+            ):
+                speed_biases = {
+                    int(k): float(v)
+                    for k, v in self.reflection_manager.rm.get_teammate_speed_biases(robot_id).items()
+                }
+
         rs = self.role_specs[robot_id]
         self_state = {
             "robot_id": int(robot_id),
@@ -1410,13 +1449,14 @@ class FastSlowEnv:
             ),
             "priority_room_types": list(self.priority_room_types),
             "known_free_cells": known_free_cells,
-            "known_free_m2": round(float(known_free_cells) * 0.25, 1),
+            "known_free_m2": round(float(known_free_cells) / (float(PX_PER_M) ** 2), 1),
             "local_frontier_cnt": int(len(self.frontiers[robot_id])),
             "steps_since_last_high_bw_sync": int(max(0, self.step_count - self.last_highbw_sync_step[robot_id])),
             "unsynced_peers": unsynced_peers,
             "stale_peers_count": int(len(unsynced_peers)),
             "rssi_summary": rssi_summary,
             "fast_behavior": self.fast_behaviors[robot_id],
+            "teammate_speed_bias": speed_biases,
         }
         mates_list: List[Dict[str, Any]] = []
         for tid, tb in sorted(self.teammate_intent_beliefs[robot_id].items()):
@@ -1442,6 +1482,7 @@ class FastSlowEnv:
                     "clearance": str(tb.get("clearance", "unknown")),
                     "relayed_via": tb.get("relayed_via"),
                     "hop_delay": int(tb.get("hop_delay", 0)),
+                    "last_hbw_sync_ago": steps_since_hbw_t,
                     "steps_since_high_bw": steps_since_hbw_t,
                     "age_steps": max(0, int(self.step_count) - last_c),
                 }
@@ -1600,8 +1641,8 @@ class FastSlowEnv:
                 }
                 extra_raw = {
                     "fast_behavior": str(getattr(raw, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP"),
-                    "guidance_confidence": float(getattr(raw, "guidance_confidence", 1.0)),
-                    "unseen_branch_forecast": str(getattr(raw, "unseen_branch_forecast", "") or ""),
+                    "guidance_confidence": float(np.clip(float(getattr(raw, "guidance_confidence", 1.0)), 0.2, 1.0)),
+                    "unseen_branch_forecast": _coerce_forecast_dict(getattr(raw, "unseen_branch_forecast", None)),
                     "divergence_diagnosis": str(getattr(raw, "divergence_diagnosis", "") or ""),
                     "zone_priority_cids": list(getattr(raw, "zone_priority_cids", []) or []),
                     "guidance_issued_step": int(self._direct_submit_step.get(rid, self.step_count)),
@@ -1715,63 +1756,51 @@ class FastSlowEnv:
                             communities=nodes,
                             step=self.step_count,
                         )
+            if in_flight or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
+                return False
             blockage_disc = bool(self._pending_blockage_discovered[rid])
             rf_blackout = bool(self._pending_rf_blackout_entry[rid])
             self._pending_blockage_discovered[rid] = False
             self._pending_rf_blackout_entry[rid] = False
             local_frontiers_cleared = bool(len(self.frontiers[rid]) == 0)
             has_unsynced_peers = bool(len(self._get_unsynced_peers(rid)) > 0)
-            if in_flight or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
-                return False
             target_comm_obj = nodes.get(target_cid) if (target_cid is not None and isinstance(nodes, dict)) else None
-            try:
-                res = self.reflection_manager.update_step(
-                    step=self.step_count,
-                    delta_free=delta_free,
-                    target_community_id=target_cid,
-                    target_frontier_count=target_frontiers,
-                    geo_dist_to_target=geo_dist,
-                    target_community=target_comm_obj,
-                    robot_id=rid,
-                    blockage_discovered=blockage_disc,
-                    rf_blackout_entry=rf_blackout,
-                    local_frontiers_cleared=local_frontiers_cleared,
-                    has_unsynced_peers=has_unsynced_peers,
-                )
-            except TypeError:
-                res = self.reflection_manager.update_step(
-                    step=self.step_count,
-                    delta_free=delta_free,
-                    target_community_id=target_cid,
-                    target_frontier_count=target_frontiers,
-                    geo_dist_to_target=geo_dist,
-                    robot_id=rid,
-                )
+            res = _call_with_supported_kwargs(
+                self.reflection_manager.update_step,
+                required_kwargs={
+                    "step": self.step_count,
+                    "delta_free": delta_free,
+                    "target_community_id": target_cid,
+                    "target_frontier_count": target_frontiers,
+                    "geo_dist_to_target": geo_dist,
+                    "robot_id": rid,
+                },
+                optional_kwargs={
+                    "target_community": target_comm_obj,
+                    "blockage_discovered": blockage_disc,
+                    "rf_blackout_entry": rf_blackout,
+                    "local_frontiers_cleared": local_frontiers_cleared,
+                    "has_unsynced_peers": has_unsynced_peers,
+                },
+            )
             force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", False)))
             if force_re and str(getattr(res, "trigger_reason", "")) in ("STALL", "REPEATED_FAIL"):
                 self._recent_stall_step[rid] = int(self.step_count)
             return force_re
 
         if hasattr(self.reflection_manager, "check_event_a"):
-            try:
-                res = self.reflection_manager.check_event_a(
-                    robot_id=rid,
-                    step=self.step_count,
-                    community_graph=cg,
-                    current_plan=plan,
-                    own_pos=pos_xy,
-                    robot_belief=self.robot_beliefs[rid],
-                    in_flight=in_flight,
-                )
-            except TypeError:
-                res = self.reflection_manager.check_event_a(
-                    robot_id=rid,
-                    step=self.step_count,
-                    community_graph=cg,
-                    current_plan=plan,
-                    own_pos=pos_xy,
-                    robot_belief=self.robot_beliefs[rid],
-                )
+            res = _call_with_supported_kwargs(
+                self.reflection_manager.check_event_a,
+                required_kwargs={
+                    "robot_id": rid,
+                    "step": self.step_count,
+                    "community_graph": cg,
+                    "current_plan": plan,
+                    "own_pos": pos_xy,
+                    "robot_belief": self.robot_beliefs[rid],
+                },
+                optional_kwargs={"in_flight": in_flight},
+            )
             return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
         return False
 
@@ -1792,34 +1821,21 @@ class FastSlowEnv:
                 last_s = self._rm_last_sync_step.get((rid, tid), max(0, last_hbw))
                 disc_steps = max(1, int(self.step_count) - last_s)
                 self._rm_last_sync_step[(rid, tid)] = int(self.step_count)
-                tb = self.teammate_intent_beliefs[rid].get(tid, {})
-                tm_role = str(tb.get("role", "UNKNOWN")).upper()
-                speed_bias_out: Optional[float] = None
-                if tm_role in ("SCOUT", "RELAY", "HEAVY"):
-                    speed_bias_out = float(get_role_spec(tm_role).speed_mult)
-                try:
-                    ev_b = self.reflection_manager.evaluate_event_b(
-                        robot_id=rid,
-                        teammate_id=tid,
-                        prev_belief=self.prev_belief_before_merge[rid],
-                        merged_belief=self.robot_beliefs[rid],
-                        post_merge_communities=tm.communities,
-                        disconnected_steps=disc_steps,
-                        topo_manager=tm,
-                        step=self.step_count,
-                        teammate_speed_bias_out=speed_bias_out,
-                    )
-                except TypeError:
-                    ev_b = self.reflection_manager.evaluate_event_b(
-                        robot_id=rid,
-                        teammate_id=tid,
-                        prev_belief=self.prev_belief_before_merge[rid],
-                        merged_belief=self.robot_beliefs[rid],
-                        post_merge_communities=tm.communities,
-                        disconnected_steps=disc_steps,
-                        topo_manager=tm,
-                        step=self.step_count,
-                    )
+                bias_out: Dict[int, float] = {}
+                ev_b = _call_with_supported_kwargs(
+                    self.reflection_manager.evaluate_event_b,
+                    required_kwargs={
+                        "robot_id": rid,
+                        "teammate_id": tid,
+                        "prev_belief": self.prev_belief_before_merge[rid],
+                        "merged_belief": self.robot_beliefs[rid],
+                        "post_merge_communities": tm.communities,
+                        "disconnected_steps": disc_steps,
+                        "topo_manager": tm,
+                        "step": self.step_count,
+                    },
+                    optional_kwargs={"teammate_speed_bias_out": bias_out},
+                )
                 if bool(getattr(ev_b, "force_replan", getattr(ev_b, "triggered", False))):
                     any_force = True
             return any_force
@@ -1922,6 +1938,7 @@ class FastSlowEnv:
                 or len(tm.communities) == 0
                 or self.last_reconnected_step[i] == self.step_count - 1
                 or target_cleared
+                or self._pending_blockage_discovered[i]
             )
             if need_topo:
                 tm.update(
@@ -1938,6 +1955,8 @@ class FastSlowEnv:
                     local_shield_grid=self.known_shield_grids[i],
                     local_hazard_grid=self.known_hazard_grids[i],
                 )
+                if self.reflection_manager is None:
+                    self._pending_blockage_discovered[i] = False
 
             cg = tm.community_graph
             pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
@@ -2383,6 +2402,11 @@ class FastSlowEnv:
                     if k_out != i and k_out not in comp_i:
                         self.pair_unsynced[i][k_out] = True
 
+            synced_new_peer = any(
+                k_in != i
+                and (self.pair_unsynced[i][k_in] or int(self.last_highbw_sync_matrix[i, k_in]) < 0)
+                for k_in in comp_i
+            )
             any_semantic_merged = False
             if len(comp_i) > 1:
                 self.last_highbw_sync_step[i] = int(self.step_count)
@@ -2486,7 +2510,7 @@ class FastSlowEnv:
             reconnected_with = [k for (ri, k) in comm_res.reconnected_pairs if ri == i]
             graph_updated_stage3 = False
             topo_updated_stage3 = False
-            if reconnected_with:
+            if reconnected_with or delta_sum > 0 or any_semantic_merged:
                 if delta_sum > 0 or self.synced_route_nodes[i]:
                     self.graph_generators[i].update_decentralized_graph(
                         own_pos=self.robot_positions[i],
@@ -2611,15 +2635,17 @@ class FastSlowEnv:
                 )
                 if self._closure_last_sync_step[i] < 0:
                     self._closure_last_sync_step[i] = entered
-                if reconnected_with or len(comp_i) > 1:
+                if reconnected_with or delta_sum > 0 or synced_new_peer:
                     self._closure_last_sync_step[i] = int(self.step_count)
                 unsynced_peers = self._get_unsynced_peers(i)
                 if self._is_ideal_comm():
                     exited_rdv = self._exit_rdv_to_explore(i, reason="ideal_comm")
+                elif (reconnected_with or delta_sum > 0) and len(self.frontiers[i]) > 0:
+                    exited_rdv = self._exit_rdv_to_explore(i, reason="merge_revealed_frontiers")
                 elif not unsynced_peers:
                     exited_rdv = self._exit_rdv_to_explore(i, reason="closure_all_peers_synced")
                 else:
-                    if reconnected_with or delta_sum > 0:
+                    if reconnected_with or delta_sum > 0 or synced_new_peer:
                         if self._retask_closure_hub(i, unsynced_peers, rotate=False):
                             hub_rotated = True
                         self.events_log.append(
@@ -2808,8 +2834,9 @@ class FastSlowEnv:
             dist = float(np.linalg.norm(step_vec))
             if dist < 1.0:
                 continue
-            has_heavy, _, _ = _segment_heavy_only_info(cur_pos, cand, self._gt_hazard_grid)
-            if has_heavy or _segment_has_debris(cur_pos, cand, self._gt_hazard_grid):
+            local_hazard = self.known_hazard_grids[robot_id]
+            has_heavy, _, _ = _segment_heavy_only_info(cur_pos, cand, local_hazard)
+            if has_heavy or _segment_has_debris(cur_pos, cand, local_hazard):
                 continue
             cos_sim = float(np.dot(step_vec / dist, heading))
             util = float(gg.node_utility[int(nb_idx)]) if gg.node_utility is not None else 0.0
@@ -2889,7 +2916,7 @@ class FastSlowEnv:
                             ns2, nt2 = self._scan_and_reveal_local_layers(i, next_pos)
                             new_self_delta += ns2
                             new_team_delta += nt2
-                        self._move_budgets[i] -= 1.0
+                            self._move_budgets[i] -= 1.0
                 else:
                     next_pos = prev_positions[i].copy()
                     d_step = 0.0
