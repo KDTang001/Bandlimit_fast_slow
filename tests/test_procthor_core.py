@@ -37,7 +37,9 @@ from env.comm_channel import (  # noqa: E402
     ANOMALY_DEEP_WING,
     ANOMALY_FRONTIERS_CLEARED,
     ANOMALY_HEAVY_RF_SHIELD,
+    ANOMALY_MISSION_COMPLETE_RECALL,
     ANOMALY_NONE,
+    ANOMALY_RECALL_ACK,
     ANOMALY_STALL_NEED_ASSIST,
     MODE_CLOSURE_RDV,
     MODE_EXPLORE,
@@ -511,6 +513,146 @@ def test_surprise_gating_suppression_anomaly_flush_and_blackout_recovery():
     assert r_reconn.link_states[2][0] == "NARROWBAND"
     assert 0 in r_reconn.received_packets[2]
     assert 1 in r_reconn.received_packets[2]
+
+
+def test_recall_32bit_codes_surprise_bypass_and_relay_forwarding():
+    # (a) 32-bit (4-byte) roundtrip for ANOMALY_MISSION_COMPLETE_RECALL (6) and ANOMALY_RECALL_ACK (7)
+    assert ANOMALY_MISSION_COMPLETE_RECALL == 6
+    assert ANOMALY_RECALL_ACK == 7
+
+    for code in (ANOMALY_MISSION_COMPLETE_RECALL, ANOMALY_RECALL_ACK):
+        raw = encode_semantic_packet(0, MODE_CLOSURE_RDV, 21, 43, 5, 3, code, 29)
+        assert isinstance(raw, bytes) and len(raw) == 4
+        dec = decode_semantic_packet(raw)
+        assert dec["anomaly_flag"] == code
+        assert dec["mode"] == MODE_CLOSURE_RDV
+        assert IntentPacket32Bit.from_bytes(raw).anomaly_flag == code
+
+    # (b) Surprise-gate bypass for anomaly_flag >= 6 in range_12m_drop50 with heartbeat=8
+    # Peer 1 receives step 0 TX (recording last_tx_state[0] at step=0); peer 2 is shielded
+    # on steps 0..1 and comes online at step 2 (steps_since=2 < 8).
+    pos_3 = [(40.0, 100.0), (110.0, 100.0), (40.0, 175.0)]  # all pairs > 48 px -> NARROWBAND/OFFLINE
+    beliefs_3 = [np.full((300, 300), 127, dtype=np.uint8) for _ in range(3)]
+    rf_shield_p2 = np.zeros((300, 300), dtype=np.float32)
+    rf_shield_p2[130:155, :] = 15.0  # cuts (0,2) and (1,2) -> guaranteed OFFLINE on steps 0..1
+
+    for recall_code in (ANOMALY_MISSION_COMPLETE_RECALL, ANOMALY_RECALL_ACK):
+        # Deterministic seed where link_states[1][0] == "NARROWBAND" on step 0 and
+        # link_states[2][0] == "NARROWBAND" on step 2 under range_12m_drop50 (drop_prob=0.5)
+        ch = CommChannel(
+            regime="range_12m_drop50",
+            n_agents=3,
+            map_shape=(300, 300),
+            enable_ddcl=False,
+            surprise_heartbeat_steps=8,
+            seed=2,
+        )
+        p0 = encode_semantic_packet(0, MODE_CLOSURE_RDV, 12, 18, 4, 2, recall_code, 28)
+        p1 = encode_semantic_packet(1, MODE_EXPLORE, 30, 18, 3, 1, ANOMALY_NONE, 10)
+        p2 = encode_semantic_packet(2, MODE_EXPLORE, 12, 42, 3, 1, ANOMALY_NONE, 10)
+
+        res0 = ch.step_communicate(
+            step=0,
+            positions=pos_3,
+            beliefs=beliefs_3,
+            intent_packets=[p0, p1, p2],
+            rf_attenuation_grid=rf_shield_p2,
+            surprise_gate=True,
+        )
+        assert res0.link_states[1][0] == "NARROWBAND"
+        assert res0.link_states[2][0] == "OFFLINE"
+        assert res0.received_packets[1][0]["anomaly_flag"] == recall_code
+
+        ch.step_communicate(
+            step=1,
+            positions=pos_3,
+            beliefs=beliefs_3,
+            intent_packets=[p0, p1, p2],
+            rf_attenuation_grid=rf_shield_p2,
+            surprise_gate=True,
+        )
+
+        res2 = ch.step_communicate(
+            step=2,
+            positions=pos_3,
+            beliefs=beliefs_3,
+            intent_packets=[p0, p1, p2],
+            rf_attenuation_grid=None,
+            surprise_gate=True,
+        )
+        assert res2.link_states[2][0] == "NARROWBAND"
+        assert 0 in res2.received_packets[2]
+        assert res2.received_packets[2][0]["anomaly_flag"] == recall_code
+
+    # Confirm anomaly_flag <= 5 still throttles within heartbeat window (unchanged behavior)
+    ch_5 = CommChannel(
+        regime="range_12m_drop50",
+        n_agents=3,
+        map_shape=(300, 300),
+        enable_ddcl=False,
+        surprise_heartbeat_steps=8,
+        seed=2,
+    )
+    p0_5 = encode_semantic_packet(0, MODE_EXPLORE, 12, 18, 4, 2, ANOMALY_FRONTIERS_CLEARED, 28)
+    p1_b = encode_semantic_packet(1, MODE_EXPLORE, 30, 18, 3, 1, ANOMALY_NONE, 10)
+    p2_b = encode_semantic_packet(2, MODE_EXPLORE, 12, 42, 3, 1, ANOMALY_NONE, 10)
+    ch_5.step_communicate(
+        step=0, positions=pos_3, beliefs=beliefs_3, intent_packets=[p0_5, p1_b, p2_b],
+        rf_attenuation_grid=rf_shield_p2, surprise_gate=True,
+    )
+    ch_5.step_communicate(
+        step=1, positions=pos_3, beliefs=beliefs_3, intent_packets=[p0_5, p1_b, p2_b],
+        rf_attenuation_grid=rf_shield_p2, surprise_gate=True,
+    )
+    res_5_2 = ch_5.step_communicate(
+        step=2, positions=pos_3, beliefs=beliefs_3, intent_packets=[p0_5, p1_b, p2_b],
+        rf_attenuation_grid=None, surprise_gate=True,
+    )
+    assert res_5_2.link_states[2][0] == "NARROWBAND"
+    assert 0 not in res_5_2.received_packets[2]
+
+    # (c) 1-hop RELAY forwarding of ANOMALY_MISSION_COMPLETE_RECALL (6) and ANOMALY_RECALL_ACK (7)
+    # to an OFFLINE 2-hop peer with hop_delay == 1, even across repeated steps under surprise_gate=True.
+    ch_rel = CommChannel(
+        regime="range_8m_blackout30",
+        n_agents=3,
+        map_shape=(220, 220),
+        enable_ddcl=False,
+        surprise_heartbeat_steps=8,
+        seed=11,
+    )
+    pos_rel = [(40.0, 60.0), (120.0, 60.0), (120.0, 140.0)]  # 0--80px--1--80px--2 (high_bw=32px)
+    rf_diag_block = np.zeros((220, 220), dtype=np.float32)
+    rf_diag_block[85:115, 65:95] = 8.0  # cuts (0,2) and (2,0) cleanly -> OFFLINE
+    b_rel = [np.full((220, 220), 127, dtype=np.uint8) for _ in range(3)]
+    pkt_recall = encode_semantic_packet(0, MODE_CLOSURE_RDV, 10, 15, 2, 1, ANOMALY_MISSION_COMPLETE_RECALL, 30)
+    pkt_relay = encode_semantic_packet(1, MODE_EXPLORE, 30, 15, 1, 1, ANOMALY_NONE, 20)
+    pkt_ack = encode_semantic_packet(2, MODE_CLOSURE_RDV, 30, 35, 2, 1, ANOMALY_RECALL_ACK, 30)
+
+    for st in (35, 36):  # outside blackout [0..29], consecutive steps with surprise_gate=True
+        res_r = ch_rel.step_communicate(
+            step=st,
+            positions=pos_rel,
+            beliefs=b_rel,
+            intent_packets=[pkt_recall, pkt_relay, pkt_ack],
+            rf_attenuation_grid=rf_diag_block,
+            robot_roles=["HEAVY", "RELAY", "HEAVY"],
+            surprise_gate=True,
+        )
+        assert res_r.link_states[0][2] == "OFFLINE"
+        assert res_r.link_states[2][0] == "OFFLINE"
+        assert res_r.effective_link_states[2][0] == "RELAY_1HOP"
+        assert res_r.effective_link_states[0][2] == "RELAY_1HOP"
+
+        assert res_r.relayed_packets[2][0]["anomaly_flag"] == ANOMALY_MISSION_COMPLETE_RECALL
+        assert res_r.relayed_packets[2][0]["relayed_via"] == 1
+        assert res_r.relayed_packets[2][0]["hop_delay"] == 1
+        assert res_r.received_packets[2][0]["anomaly_flag"] == ANOMALY_MISSION_COMPLETE_RECALL
+
+        assert res_r.relayed_packets[0][2]["anomaly_flag"] == ANOMALY_RECALL_ACK
+        assert res_r.relayed_packets[0][2]["relayed_via"] == 1
+        assert res_r.relayed_packets[0][2]["hop_delay"] == 1
+        assert res_r.received_packets[0][2]["anomaly_flag"] == ANOMALY_RECALL_ACK
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,8 @@ ANOMALY_DEEP_WING: int = 2
 ANOMALY_HEAVY_RF_SHIELD: int = 3
 ANOMALY_STALL_NEED_ASSIST: int = 4
 ANOMALY_FRONTIERS_CLEARED: int = 5
+ANOMALY_MISSION_COMPLETE_RECALL: int = 6
+ANOMALY_RECALL_ACK: int = 7
 
 
 def _validate_int_range(name: str, value: int, low: int, high: int) -> int:
@@ -904,6 +906,10 @@ class CommChannel:
             pkt = decoded_packets[k]
             if pkt is None:
                 continue
+            anom_now = int(pkt.get("anomaly_flag", 0))
+            if anom_now >= ANOMALY_MISSION_COMPLETE_RECALL:
+                flags[k] = True
+                continue
             prev = self.last_tx_state[k]
             reconn_after_long_offline = any(
                 link_states[i][k] == "NARROWBAND"
@@ -917,7 +923,6 @@ class CommChannel:
 
             steps_since = int(step) - int(prev["step"])
             kfree_now = int(pkt.get("known_free_lvl", pkt.get("unsynced_gain_lvl", 0)))
-            anom_now = int(pkt.get("anomaly_flag", 0))
             flags[k] = bool(
                 int(pkt["mode"]) != prev["mode"]
                 or int(pkt["qx"]) != prev["qx"]
