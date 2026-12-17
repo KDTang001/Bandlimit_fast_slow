@@ -1575,16 +1575,17 @@ def test_task5_strict_per_robot_closure_check_done():
     from model.attention_net import AttentionPolicyNet
 
     gt = np.full((180, 180), 255, dtype=np.int32)
-    gt[0:2, :] = 1
-    gt[-2:, :] = 1
-    gt[:, 0:2] = 1
-    gt[:, -2:] = 1
+    gt[0:4, :] = 1
+    gt[-4:, :] = 1
+    gt[:, 0:4] = 1
+    gt[:, -4:] = 1
 
     env = FastSlowEnv(
         n_agent=4,
         ground_truth_array=gt,
         start_position=(40, 40),
-        regime="range_8m_blackout30",
+        team_roles=("HEAVY", "SCOUT", "SCOUT", "SCOUT"),
+        regime="range_25m",
         max_steps=40,
         seed=42,
         done_explored_thresh=0.95,
@@ -1593,13 +1594,13 @@ def test_task5_strict_per_robot_closure_check_done():
     # Robots 0, 1, 2 collectively cover >= 96% of gt free space (team_union >= 0.96),
     # while robot 3 sits disconnected with < 50% individual belief!
     for rid in (0, 1, 2):
-        env.robot_beliefs[rid][2:178, 2:178] = 255
-        env.self_only_beliefs[rid][2:178, 2:178] = 255
-    env._team_union_belief[2:178, 2:178] = 255
+        env.robot_beliefs[rid] = gt.astype(np.uint8)
+        env.self_only_beliefs[rid] = gt.astype(np.uint8)
+    env._team_union_belief = gt.astype(np.uint8)
     env.robot_beliefs[3][:] = 127
-    env.robot_beliefs[3][2:80, 2:80] = 255
+    env.robot_beliefs[3][4:80, 4:80] = 255
     env.self_only_beliefs[3][:] = 127
-    env.self_only_beliefs[3][2:80, 2:80] = 255
+    env.self_only_beliefs[3][4:80, 4:80] = 255
     env.robot_positions[0] = np.array([40, 40], dtype=np.int64)
     env.robot_positions[1] = np.array([45, 40], dtype=np.int64)
     env.robot_positions[2] = np.array([40, 45], dtype=np.int64)
@@ -1611,10 +1612,13 @@ def test_task5_strict_per_robot_closure_check_done():
     assert info_partial["min_ind_explored_rate"] < 0.95
     assert done_partial is False
     assert env.done is False
+    assert env._check_decentralized_done() is False
+    assert info_partial["decentralized_done"] is False
+    assert info_partial["host_99_success"] is False
     assert info_partial["success"] is False
     assert info_partial["all_merged_success_rate"] == 0.0
 
-    # Also verify run_episode term_done == 0 when team_union >= 0.96 but min_ind < 0.95
+    # Also verify run_episode term_done == 0 when team_union >= 0.96 but max_steps < 15
     env_re = FastSlowEnv(
         n_agent=4,
         ground_truth_array=gt,
@@ -1626,13 +1630,13 @@ def test_task5_strict_per_robot_closure_check_done():
         enable_lipschitz_portal=False,
     )
     for rid in (0, 1, 2):
-        env_re.robot_beliefs[rid][2:178, 2:178] = 255
-        env_re.self_only_beliefs[rid][2:178, 2:178] = 255
-    env_re._team_union_belief[2:178, 2:178] = 255
+        env_re.robot_beliefs[rid] = gt.astype(np.uint8)
+        env_re.self_only_beliefs[rid] = gt.astype(np.uint8)
+    env_re._team_union_belief = gt.astype(np.uint8)
     env_re.robot_beliefs[3][:] = 127
-    env_re.robot_beliefs[3][100:178, 100:178] = 255
+    env_re.robot_beliefs[3][100:176, 100:176] = 255
     env_re.self_only_beliefs[3][:] = 127
-    env_re.self_only_beliefs[3][100:178, 100:178] = 255
+    env_re.self_only_beliefs[3][100:176, 100:176] = 255
     env_re.robot_positions[3] = np.array([150, 150], dtype=np.int64)
     env_re.graph_generators[3].initialize_graph(
         env_re.robot_positions[3],
@@ -1640,20 +1644,84 @@ def test_task5_strict_per_robot_closure_check_done():
         np.zeros((0, 2), dtype=np.int32),
     )
     out_re = env_re.run_episode(policy_net=AttentionPolicyNet(), greedy=True, collect_experience=True)
+    assert out_re["metrics"]["decentralized_done"] is False
+    assert out_re["metrics"]["host_99_success"] is False
     assert out_re["metrics"]["success"] is False
     assert out_re["metrics"]["explored_rate"] >= 0.96
     assert all(float(t.item()) == 0.0 for t in out_re["buffer"][10])
 
-    # Now bring robot 3 within HIGH_BW range (<= 32 px) of robot 0 -> all merged beliefs reach >= 0.95
+    # Bringing robot 3 within HIGH_BW at step < 15 merges beliefs (min_ind >= 0.95) WITHOUT triggering done
     env.robot_positions[3] = env.robot_positions[0].copy()
     env.prepare_step_observations()
+    _, done_early_merge, info_early_merge = env.step([0, 0, 0, 0])
+    assert info_early_merge["min_ind_explored_rate"] >= 0.95
+    assert info_early_merge["all_merged_success_rate"] == 1.0
+    assert done_early_merge is False
+    assert env._check_decentralized_done() is False
+
+    # At step >= 15, 2 consecutive valid_frontiers==0 steps on heavy host -> host_confirmed + RECALL -> done!
+    env.step_count = 14
+    env.prepare_step_observations()
+    _, done_s15, _ = env.step([0, 0, 0, 0])  # step_count becomes 15 -> streak 1
+    assert done_s15 is False
+    assert env.host_confirmed[0] is False
+    env.prepare_step_observations()
+    _, done_s16, _ = env.step([0, 0, 0, 0])  # step_count becomes 16 -> streak 2 -> host_confirmed!
+    assert env.host_confirmed[0] is True
+    assert done_s16 is False  # peers still need to receive RECALL (6)
+    env.prepare_step_observations()  # delivers RECALL (6) in range_25m to peers 1..3
+    assert all(env.recall_received[k] for k in (1, 2, 3))
+    assert env._check_decentralized_done() is True
     _, done_full, info_full = env.step([0, 0, 0, 0])
-    assert info_full["min_ind_explored_rate"] >= 0.95
     assert done_full is True
     assert env.done is True
+    assert info_full["decentralized_done"] is True
+    assert info_full["host_explored_rate"] >= 0.99
+    assert info_full["host_99_success"] is True
+    assert info_full["premature_closure"] is False
     assert info_full["success"] is True
-    assert info_full["all_merged_success_rate"] == 1.0
-    assert info_full["steps_to_full_merge"] in (1, 2)
+    assert info_full["steps_to_host_closure"] == 16
+    assert info_full["recall_propagation_steps"] >= 1
+
+    # Truth audit: if decentralized closure happens while host_explored_rate < 0.99, mark premature_closure=True
+    gt_prem = gt.copy()
+    gt_prem[92:96, 4:96] = 1
+    gt_prem[4:96, 92:96] = 1
+    env_prem = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt_prem,
+        start_position=(40, 40),
+        team_roles=("HEAVY", "SCOUT"),
+        regime="range_25m",
+        max_steps=40,
+        seed=43,
+        done_explored_thresh=0.99,
+        enable_lipschitz_portal=False,
+    )
+    # Host belief covers only sealed NW room [4..92, 4..92] (~28% of total GT free) with 0 valid frontiers
+    sub_box = np.full((180, 180), 127, dtype=np.uint8)
+    sub_box[0:4, :96] = 1
+    sub_box[:96, 0:4] = 1
+    sub_box[92:96, :96] = 1
+    sub_box[:96, 92:96] = 1
+    sub_box[4:92, 4:92] = 255
+    for rid in (0, 1):
+        env_prem.robot_beliefs[rid] = sub_box.copy()
+        env_prem.self_only_beliefs[rid] = sub_box.copy()
+    env_prem._team_union_belief = sub_box.copy()
+    env_prem.step_count = 14
+    for _ in range(2):
+        env_prem.prepare_step_observations()
+        env_prem.step([0, 0])
+    assert env_prem.host_confirmed[0] is True
+    env_prem.prepare_step_observations()
+    _, done_prem, info_prem = env_prem.step([0, 0])
+    assert done_prem is True
+    assert info_prem["decentralized_done"] is True
+    assert info_prem["host_explored_rate"] < 0.99
+    assert info_prem["host_99_success"] is False
+    assert info_prem["premature_closure"] is True
+    assert info_prem["success"] is False
 
 
 def test_task5_event_b_single_call_ema_direct_llm_inputs_and_inflight_event_a():
@@ -2100,74 +2168,478 @@ def test_run_episode_high_bw_merge_closure_propagates_terminal_bonus_and_done():
             logits[0, min(1, edge_inputs.shape[1] - 1)] = 0.0
             return logits
 
-    def _run_merge_completion_case(use_shaper: bool, bonus: float):
+    def _run_merge_completion_case(
+        use_shaper: bool,
+        bonus: float,
+        fast_rl_mode: bool = False,
+        premature: bool = False,
+    ):
         gt = np.full((180, 180), 255, dtype=np.uint8)
-        gt[0:2, :] = 1
-        gt[-2:, :] = 1
-        gt[:, 0:2] = 1
-        gt[:, -2:] = 1
+        gt[0:4, :] = 1
+        gt[-4:, :] = 1
+        gt[:, 0:4] = 1
+        gt[:, -4:] = 1
+        if premature:
+            gt[92:96, :96] = 1
+            gt[:96, 92:96] = 1
 
         shaper = RewardShaper(RewardConfig(team_completion_bonus=bonus)) if use_shaper else None
         env = FastSlowEnv(
             n_agent=2,
             ground_truth_array=gt,
-            start_position=(50, 90),
-            team_roles=("HEAVY", "HEAVY"),
-            regime="range_8m_blackout30",
-            max_steps=5,
+            start_position=(50, 90) if not premature else (50, 50),
+            team_roles=("HEAVY", "SCOUT"),
+            regime="range_25m",
+            max_steps=25,
             seed=61,
             done_explored_thresh=0.95,
             reward_shaper=shaper,
             enable_reward_shaping=use_shaper,
+            fast_rl_mode=fast_rl_mode,
             enable_lipschitz_portal=False,
         )
-        # Robot 0 knows x in [45, 178) (~76% < 95%); Robot 1 knows x in [2, 60) (~33% < 95%).
-        # Initially distance between (60, 90) and (105, 90) is 45 px > 32 px HIGH_BW range.
+        # Robot 0 knows x in [45, 176) (~76% < 95%); Robot 1 knows x in [4, 60) (~33% < 95%).
+        # Initially distance between (60, 90) and (170, 90) is 110 px > 100 px HIGH_BW range.
         env.robot_positions[0] = np.array([60, 90], dtype=np.int64)
-        env.robot_positions[1] = np.array([105, 90], dtype=np.int64)
-        env.robot_beliefs[0][:] = 127
-        env.robot_beliefs[0][2:178, 45:178] = 255
+        env.robot_positions[1] = np.array([170, 90], dtype=np.int64)
+        if premature:
+            # Sealed NW room so host belief has 0 valid frontiers at ~28% GT coverage
+            sub_box = np.full((180, 180), 127, dtype=np.uint8)
+            sub_box[0:4, :96] = 1
+            sub_box[:96, 0:4] = 1
+            sub_box[92:96, :96] = 1
+            sub_box[:96, 92:96] = 1
+            sub_box[4:92, 4:92] = 255
+            env.robot_beliefs[0] = sub_box.copy()
+            env.robot_beliefs[1] = sub_box.copy()
+            env.robot_positions[0] = np.array([60, 50], dtype=np.int64)
+            env.robot_positions[1] = np.array([85, 50], dtype=np.int64)
+        else:
+            env.robot_beliefs[0][:] = 127
+            env.robot_beliefs[0][0:4, 45:] = 1
+            env.robot_beliefs[0][-4:, 45:] = 1
+            env.robot_beliefs[0][:, -4:] = 1
+            env.robot_beliefs[0][4:176, 45:176] = 255
+            env.robot_beliefs[1][:] = 127
+            env.robot_beliefs[1][0:4, :60] = 1
+            env.robot_beliefs[1][-4:, :60] = 1
+            env.robot_beliefs[1][:, 0:4] = 1
+            env.robot_beliefs[1][4:176, 4:60] = 255
         env.self_only_beliefs[0] = env.robot_beliefs[0].copy()
-        env.robot_beliefs[1][:] = 127
-        env.robot_beliefs[1][2:178, 2:60] = 255
         env.self_only_beliefs[1] = env.robot_beliefs[1].copy()
         env._team_union_belief = env.robot_beliefs[0].copy()
         env._team_union_belief[env.robot_beliefs[1] == 255] = 255
 
-        # Give Robot 0 a 2-node graph [(60, 90), (80, 90)] so edge 1 moves Robot 0 to (80, 90) (25 px <= 32 px from Robot 1!)
-        # and Robot 1 a 1-node graph [(105, 90)] so it stays put at (105, 90).
-        coords0 = np.array([[60, 90], [80, 90]], dtype=np.int64)
+        # Give Robot 0 a 2-node graph [(60, 90), (80, 90)] so edge 1 moves Robot 0 to (80, 90) (90 px <= 100 px HIGH_BW from Robot 1!)
+        # and Robot 1 a 1-node graph so it stays put.
+        p0_start = tuple(env.robot_positions[0].tolist())
+        p1_start = tuple(env.robot_positions[1].tolist())
+        coords0 = np.array([p0_start, (80, int(p0_start[1]))], dtype=np.int64)
         gg0 = env.graph_generators[0]
         gg0.node_coords = coords0
         gg0.node_utility = np.zeros(2, dtype=np.float32)
         gg0.guidepost = np.zeros((2, 1), dtype=np.float32)
         gg0._rebuild_graph_edges(coords0, env.robot_beliefs[0], gg0.graph, max_edge_len=30.0)
 
-        coords1 = np.array([[105, 90]], dtype=np.int64)
+        coords1 = np.array([p1_start], dtype=np.int64)
         gg1 = env.graph_generators[1]
         gg1.node_coords = coords1
         gg1.node_utility = np.zeros(1, dtype=np.float32)
         gg1.guidepost = np.zeros((1, 1), dtype=np.float32)
         gg1._rebuild_graph_edges(coords1, env.robot_beliefs[1], gg1.graph, max_edge_len=30.0)
 
+        # Start at step 14 so merge happens at step 15 -> 2-step closure streak completes at step 16 -> recall closes at step 17
+        env.step_count = 14
         out = env.run_episode(policy_net=_PickNodeZeroNet(), greedy=True, collect_experience=True)
         return env, out
 
-    env_no, out_no = _run_merge_completion_case(use_shaper=False, bonus=40.0)
-    assert out_no["metrics"]["steps"] == 1
-    assert out_no["metrics"]["success"] is True
-    assert env_no.done is True
-    buf_no = out_no["buffer"]
-    assert len(buf_no[9]) == 2 and len(buf_no[10]) == 2
-    assert all(float(t.item()) == 1.0 for t in buf_no[10])
-    assert all(float(r.item()) >= 35.0 for r in buf_no[9]), f"Missing +40 bonus in buffer[9]: {[r.item() for r in buf_no[9]]}"
+    # 1. RL mode (fast_rl_mode=True, use_shaper=False) -> +40.0 bonus + term_done=1.0 on last active tuples
+    env_rl, out_rl = _run_merge_completion_case(use_shaper=False, bonus=40.0, fast_rl_mode=True)
+    assert out_rl["metrics"]["decentralized_done"] is True
+    assert out_rl["metrics"]["success"] is True
+    assert env_rl.done is True
+    buf_rl = out_rl["buffer"]
+    # SCOUT peer 1 enters stand_down at step 17 (before step 18), so its stand_down wait tuple at step 18 MUST be masked!
+    assert len(buf_rl[9]) == 7  # 4 active steps for host 0 (steps 15..18) + 3 active steps for peer 1 (steps 15..17)
+    assert len(buf_rl[10]) == 7
+    # Each robot's last active tuple must have term_done=1.0 and terminal +40 bonus; earlier tuples stay 0.0
+    assert float(buf_rl[10][-1].item()) == 1.0  # host 0 last active tuple
+    assert float(buf_rl[10][-2].item()) == 1.0  # peer 1 last active tuple (step 16, before stand_down skip!)
+    assert sum(float(t.item()) for t in buf_rl[10]) == pytest.approx(2.0)
+    assert float(buf_rl[9][-1].item()) >= 35.0
+    assert float(buf_rl[9][-2].item()) >= 35.0
 
-    env_sh, out_sh = _run_merge_completion_case(use_shaper=True, bonus=42.5)
-    assert out_sh["metrics"]["steps"] == 1
+    # 2. Custom shaper bonus (42.5)
+    env_sh, out_sh = _run_merge_completion_case(use_shaper=True, bonus=42.5, fast_rl_mode=True)
     assert out_sh["metrics"]["success"] is True
     buf_sh = out_sh["buffer"]
-    assert all(float(t.item()) == 1.0 for t in buf_sh[10])
-    assert all(float(r.item()) >= 37.0 for r in buf_sh[9]), f"Missing custom shaper bonus in buffer[9]: {[r.item() for r in buf_sh[9]]}"
+    assert sum(float(t.item()) for t in buf_sh[10]) == pytest.approx(2.0)
+    assert float(buf_sh[9][-1].item()) >= 37.0
+    assert float(buf_sh[9][-2].item()) >= 37.0
+
+    # 3. Evaluation mode (fast_rl_mode=False, enable_reward_shaping=False) -> NO privileged +40 bonus!
+    env_ev, out_ev = _run_merge_completion_case(use_shaper=False, bonus=40.0, fast_rl_mode=False)
+    assert out_ev["metrics"]["decentralized_done"] is True
+    assert all(float(r.item()) < 10.0 for r in out_ev["buffer"][9])
+
+    # 4. Premature closure in RL mode -> -10.0 penalty (NO +40 bonus!)
+    env_pm, out_pm = _run_merge_completion_case(use_shaper=False, bonus=40.0, fast_rl_mode=True, premature=True)
+    assert out_pm["metrics"]["decentralized_done"] is True
+    assert out_pm["metrics"]["premature_closure"] is True
+    assert out_pm["metrics"]["success"] is False
+    buf_pm = out_pm["buffer"]
+    assert sum(float(t.item()) for t in buf_pm[10]) == pytest.approx(2.0)
+    assert float(buf_pm[9][-1].item()) <= -5.0
+    assert float(buf_pm[9][-2].item()) <= -5.0
+
+
+def test_task3_host_closure_32bit_recall_termination_and_scout_safety():
+    from env.fs_env import FastSlowEnv
+    from maps.procthor_adapter import HAZARD_HEAVY_ONLY, ROOM_TYPE_IDS, ProcTHORBuilding
+    from planner.mock_slow_planner import SlowPlan
+
+    class _SpyAsyncPlanner:
+        def __init__(self):
+            self.submit_calls = []
+
+        def is_request_pending(self, robot_id: int) -> bool:
+            return False
+
+        def submit_plan_request(self, **kwargs) -> int:
+            rid = int(kwargs.get("self_state", {}).get("robot_id", kwargs.get("robot_id", -1)))
+            self.submit_calls.append(rid)
+            return len(self.submit_calls)
+
+        def poll_completed_plan(self, **kwargs):
+            return None
+
+    # (a) Light SCOUT with empty valid_frontiers behind HAZARD_HEAVY_ONLY NEVER sets host_confirmed
+    h, w = 320, 320
+    occ = np.full((h, w), 1, dtype=np.uint8)
+    occ[20:300, 20:300] = 255
+    occ[20:300, 156:164] = 1
+    occ[140:180, 156:164] = 255  # heavy-only doorway
+    hz = np.zeros((h, w), dtype=np.uint8)
+    hz[140:180, 156:164] = HAZARD_HEAVY_ONLY
+    room = np.full((h, w), ROOM_TYPE_IDS["CORRIDOR"], dtype=np.uint8)
+    room[occ == 1] = ROOM_TYPE_IDS["WALL"]
+    b_scout = ProcTHORBuilding(
+        house_id="t3_scout_trap",
+        split="train",
+        occupancy=occ,
+        room_type_grid=room,
+        rf_shield_grid=np.zeros((h, w), dtype=np.float32),
+        hazard_grid=hz,
+        start_position=(80, 160),
+        num_rooms=2,
+        map_h=h,
+        map_w=w,
+    )
+    env_sc = FastSlowEnv(
+        n_agent=2,
+        building=b_scout,
+        team_roles=("SCOUT", "HEAVY"),
+        regime="range_8m_blackout30",
+        max_steps=40,
+        seed=11,
+        enable_lipschitz_portal=False,
+    )
+    # SCOUT (robot 0) has scanned west wing completely (closed walls + heavy_only barrier -> 0 valid frontiers)
+    env_sc.robot_beliefs[0][:] = 127
+    env_sc.robot_beliefs[0][16:304, 16:164] = 1
+    env_sc.robot_beliefs[0][20:300, 20:156] = 255
+    env_sc.robot_positions[0] = np.array([80, 160], dtype=np.int64)
+    env_sc.robot_positions[1] = np.array([250, 160], dtype=np.int64)
+    env_sc.step_count = 15
+    for _ in range(3):
+        env_sc.prepare_step_observations()
+        env_sc.step([0, 0])
+    assert len(env_sc.valid_frontiers[0]) == 0
+    assert env_sc.host_confirmed[0] is False
+    assert env_sc.closure_confirm_streak[0] == 0
+    assert env_sc._check_decentralized_done() is False
+    assert env_sc.done is False
+
+    # (b) Zero-GT invariance: mutating hidden GT / explored_rate / all_explored_rate CANNOT trigger closure
+    gt_open = np.full((360, 420), 255, dtype=np.uint8)
+    gt_open[0:8, :] = 1
+    gt_open[-8:, :] = 1
+    gt_open[:, 0:8] = 1
+    gt_open[:, -8:] = 1
+    env_gt_a = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt_open,
+        start_position=(60, 180),
+        team_roles=("HEAVY", "HEAVY"),
+        regime="range_25m",
+        max_steps=40,
+        seed=13,
+        done_explored_thresh=0.95,
+        enable_lipschitz_portal=False,
+    )
+    env_gt_b = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt_open,
+        start_position=(60, 180),
+        team_roles=("HEAVY", "HEAVY"),
+        regime="range_25m",
+        max_steps=40,
+        seed=13,
+        done_explored_thresh=0.95,
+        enable_lipschitz_portal=False,
+    )
+    for e in (env_gt_a, env_gt_b):
+        # Leave genuine open frontier around x=300 so valid_frontiers is non-empty
+        e.robot_beliefs[0][:] = 127
+        e.robot_beliefs[0][0:8, :300] = 1
+        e.robot_beliefs[0][-8:, :300] = 1
+        e.robot_beliefs[0][:, 0:8] = 1
+        e.robot_beliefs[0][8:352, 8:300] = 255
+        e.step_count = 16
+    env_gt_b.ground_truth[:, 310:] = 1
+    env_gt_b.explored_rate = 1.0
+    env_gt_b.all_explored_rate = [1.0, 1.0]
+    assert env_gt_b._check_decentralized_done() is False
+    env_gt_a.prepare_step_observations()
+    env_gt_b.prepare_step_observations()
+    assert env_gt_a.host_confirmed == env_gt_b.host_confirmed == [False, False]
+    assert env_gt_a.closure_confirm_streak == env_gt_b.closure_confirm_streak == [0, 0]
+    assert env_gt_b._check_decentralized_done() is False
+
+    # (c) HEAVY 2-step closure -> LLM skip -> 32-bit RECALL(6) -> blackout guard -> active CLOSURE_RDV sweep -> peer ACK(7) -> stand_down -> done
+    spy = _SpyAsyncPlanner()
+    room_open = np.full((360, 420), ROOM_TYPE_IDS["CORRIDOR"], dtype=np.uint8)
+    room_open[gt_open == 1] = ROOM_TYPE_IDS["WALL"]
+    b_open = ProcTHORBuilding(
+        house_id="t3_open_recall",
+        split="train",
+        occupancy=gt_open.copy(),
+        room_type_grid=room_open,
+        rf_shield_grid=np.zeros((360, 420), dtype=np.float32),
+        hazard_grid=np.zeros((360, 420), dtype=np.uint8),
+        start_position=(60, 180),
+        num_rooms=2,
+        map_h=360,
+        map_w=420,
+    )
+    env = FastSlowEnv(
+        n_agent=3,
+        building=b_open,
+        team_roles=("HEAVY", "SCOUT", "HEAVY"),
+        regime="range_8m_blackout30",
+        max_steps=60,
+        seed=19,
+        slow_planner=spy,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    # Full clean belief for host 0 (0 valid frontiers)
+    env.robot_beliefs[0] = gt_open.copy()
+    env.self_only_beliefs[0] = gt_open.copy()
+    for vp in ((60, 180), (140, 180), (240, 180), (340, 180)):
+        env.graph_generators[0].update_decentralized_graph(
+            own_pos=np.array(vp, dtype=np.int64),
+            robot_belief=env.robot_beliefs[0],
+            frontiers=np.zeros((0, 2), dtype=np.int32),
+            known_teammate_positions=[],
+            step=0,
+        )
+    # Robot 1 within 5*32=160px (80px away), Robot 2 beyond 160px (280px away)
+    env.robot_positions[0] = np.array([60, 180], dtype=np.int64)
+    env.robot_positions[1] = np.array([140, 180], dtype=np.int64)
+    env.robot_positions[2] = np.array([340, 180], dtype=np.int64)
+    env.graph_generators[1].initialize_graph(
+        env.robot_positions[1], env.robot_beliefs[1], np.zeros((0, 2), dtype=np.int32)
+    )
+    env.graph_generators[2].initialize_graph(
+        env.robot_positions[2], env.robot_beliefs[2], np.zeros((0, 2), dtype=np.int32)
+    )
+    env.teammate_intent_beliefs[0][2] = {
+        "robot_id": 2,
+        "mode": "EXPLORE",
+        "wx": 340.0,
+        "wy": 180.0,
+        "matched_cid": None,
+        "target_coord": (340.0, 180.0),
+        "unsynced_gain_lvl": 3,
+        "last_comm_step": 10,
+    }
+
+    env.step_count = 14
+    env.step([0, 0, 0])  # step_count = 15 -> streak 1
+    assert env.closure_confirm_streak[0] == 1
+    assert env.host_confirmed[0] is False
+
+    env.step([0, 0, 0])  # step_count = 16 -> streak 2 -> host_confirmed[0] = True
+    assert env.host_confirmed[0] is True
+    assert env.steps_to_host_closure == 16
+    assert env.recall_host_id == 0
+    assert env._check_decentralized_done() is False
+
+    # During blackout (step 16 % 45 < 30): LLM skipped, flag==6, active CLOSURE_RDV sweep, NO blackout teleport!
+    calls_before = len(spy.submit_calls)
+    env.prepare_step_observations()
+    assert 0 not in spy.submit_calls[calls_before:]
+    assert env._compute_local_anomaly_flag(0) == ANOMALY_MISSION_COMPLETE_RECALL
+    assert env.stand_down[0] is False
+    assert env.current_plans[0] is not None
+    assert env.current_plans[0].mode == "CLOSURE_RDV"
+    assert len(env.current_plans[0].macro_path) >= 1
+    assert env.recall_received[1] is False and env.recall_received[2] is False
+
+    # Clear RF window (step 30 % 45 >= 30): Peer 1 (80px <= 160px) receives 6, Peer 2 (280px > 160px) stays False
+    env.step_count = 30
+    env.prepare_step_observations()
+    assert env.recall_received[1] is True
+    assert env.stand_down[1] is True
+    assert env.recall_source_anchor[1] is not None
+    assert env.recall_received[2] is False
+    assert env.stand_down[2] is False
+    assert env._check_decentralized_done() is False
+
+    # Peer 1 holds stationary (d_step == 0) & skips slow LLM & emits ACK (7)
+    p1_pos = env.robot_positions[1].copy()
+    env.graph_generators[1].node_coords = np.array([[140, 180], [160, 180]], dtype=np.int64)
+    env.graph_generators[1].node_utility = np.zeros(2, dtype=np.float32)
+    env.graph_generators[1].guidepost = np.zeros((2, 1), dtype=np.float32)
+    env._last_prepared_obs[1]["edge_inputs"][0, 0] = 1
+    calls_before_p1 = len(spy.submit_calls)
+    env.step([0, 0, 0])  # step_count = 31
+    assert np.array_equal(env.robot_positions[1], p1_pos)
+    assert env._compute_local_anomaly_flag(1) == ANOMALY_RECALL_ACK
+
+    env.prepare_step_observations()
+    assert 1 not in spy.submit_calls[calls_before_p1:]
+    assert env.peer_recall_confirmed[0][1] is True
+    assert env.peer_recall_confirmed[0][2] is False
+    assert env.stand_down[0] is False
+    # Sweep target for host 0 points toward un-ACKed Peer 2 side (x > 200)
+    assert float(env.current_plans[0].macro_path[-1][0]) >= 200.0
+
+    # Bring host 0 within reliable narrowband range (60 px <= 3.5*32=112 px, still > 32 px HIGH_BW) of Peer 2 -> Peer 2 receives 6 -> ACK 7 -> host stands down -> episode terminates!
+    p2_now = env.robot_positions[2]
+    env.robot_positions[0] = np.array([max(20, int(p2_now[0]) - 60), int(p2_now[1])], dtype=np.int64)
+    env.step_count = 32
+    env.prepare_step_observations()
+    assert env.recall_received[2] is True
+    assert env.stand_down[2] is True
+    assert env._check_decentralized_done() is True
+
+    # Peer 2 emits 7 back on next comm cycle -> host 0 learns all peers confirmed -> host stands down!
+    env.step_count = 33
+    env.prepare_step_observations()
+    assert env.peer_recall_confirmed[0][2] is True
+    assert env.stand_down[0] is True
+
+    p0_hold = env.robot_positions[0].copy()
+    env.graph_generators[0].node_coords = np.array([[220, 180], [240, 180]], dtype=np.int64)
+    env.graph_generators[0].node_utility = np.zeros(2, dtype=np.float32)
+    env.graph_generators[0].guidepost = np.zeros((2, 1), dtype=np.float32)
+    env._last_prepared_obs[0]["edge_inputs"][0, 0] = 1
+    _, done_end, info_end = env.step([0, 0, 0])
+    assert np.array_equal(env.robot_positions[0], p0_hold)
+    assert done_end is True
+    assert env.done is True
+    assert info_end["decentralized_done"] is True
+    assert info_end["steps_to_host_closure"] == 16
+    assert info_end["recall_propagation_steps"] >= 1
+
+
+def test_task3_rendezvous_ignores_zero_delta_already_synced_peer():
+    from env.fs_env import FastSlowEnv
+    from planner.mock_slow_planner import SlowPlan
+
+    b = _make_synthetic_procthor_building()
+    env = FastSlowEnv(
+        n_agent=3,
+        building=b,
+        team_roles=("HEAVY", "HEAVY", "HEAVY"),
+        regime="range_25m",
+        max_steps=40,
+        seed=77,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    # Sync robot 0 and robot 1 at step 0 while robot 2 stays far out of HIGH_BW
+    env.robot_positions[0] = np.array([70, 100], dtype=np.int64)
+    env.robot_positions[1] = np.array([85, 100], dtype=np.int64)
+    env.robot_positions[2] = np.array([340, 340], dtype=np.int64)
+    env.prepare_step_observations()
+    assert bool(env.pair_unsynced[0][1]) is False
+    assert int(env.last_highbw_sync_matrix[0, 1]) == 0
+    assert bool(env.pair_unsynced[0][2]) is True
+
+    # Separate robot 1 beyond HIGH_BW (100px) so CommChannel marks was_disconnected=True, keeping 0&1 identical
+    env.robot_beliefs[0] = env.robot_beliefs[1].copy()
+    env.unsynced_cells[0] = 0
+    env.unsynced_cells[1] = 0
+    env.robot_positions[1] = np.array([210, 100], dtype=np.int64)
+    env.step_count = 1
+    env.prepare_step_observations()
+
+    cids = sorted(env.topo_managers[0].communities.keys())
+    hub = cids[-1]
+    env.step_count = 5
+    env.last_replan_step[0] = 5
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[hub],
+            rendezvous_hub=hub,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="wait_for_peer2",
+            macro_path=[tuple(env.topo_managers[0].communities[hub].centroid)],
+            created_step=5,
+        ),
+        step=5,
+    )
+    # Robot 1 crosses back within HIGH_BW (delta_sum==0, pair_unsynced[0][1]==False) while peer 2 is still unsynced
+    env.robot_positions[1] = np.array([85, 100], dtype=np.int64)
+    env.step_count = 6
+    env.prepare_step_observations()
+    assert env.last_delta_m_synced[0] == 0
+    assert env.current_plans[0].mode == "RENDEZVOUS"
+    assert env.i_rdv[0] == 1.0
+    assert env.last_replan_step[0] == 5
+    assert not any(
+        e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "highbw_sync_complete"
+        for e in env.events_log
+    )
+
+    # Normal timeout exit also preserves interval cooldown (does NOT rewind last_replan_step)
+    env.step_count = 20
+    env.prepare_step_observations()
+    assert env.current_plans[0].mode == "EXPLORE"
+    assert env.last_replan_step[0] == 5
+
+    # Actual sync with unsynced peer 2 DOES exit on highbw_sync_complete and allows immediate replan
+    env.step_count = 25
+    env.last_replan_step[0] = 25
+    env.adopt_plan(
+        0,
+        SlowPlan(
+            mode="RENDEZVOUS",
+            target_sequence=[hub],
+            rendezvous_hub=hub,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="sync_peer2",
+            macro_path=[tuple(env.topo_managers[0].communities[hub].centroid)],
+            created_step=25,
+        ),
+        step=25,
+    )
+    env.robot_positions[2] = np.array([85, 100], dtype=np.int64)
+    env.step_count = 26
+    env.prepare_step_observations()
+    assert env.current_plans[0].mode == "EXPLORE"
+    assert env.last_replan_step[0] < 25
+    assert any(
+        e.get("event") == "exit_rdv_to_explore" and e.get("reason") == "highbw_sync_complete"
+        for e in env.events_log
+    )
 
 
 def test_task8_extended_metrics_and_reflection_enable_memory_flag():
