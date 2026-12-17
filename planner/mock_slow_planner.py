@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import heapq
+import itertools
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -298,22 +299,37 @@ def _solve_open_tsp_ortools(
     if m <= 1:
         return list(range(m))
 
+    all_pts = [start_pos] + list(waypoints)
+    dist_f = [[0.0] * (m + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        for j in range(1, m + 1):
+            if i == j:
+                continue
+            if pairwise_dist_fn is not None:
+                dist_f[i][j] = float(pairwise_dist_fn(i, j, all_pts[i], all_pts[j]))
+            else:
+                dist_f[i][j] = math.hypot(all_pts[i][0] - all_pts[j][0], all_pts[i][1] - all_pts[j][1])
+
+    if m <= 6:
+        best_cost = float("inf")
+        best_order: Optional[List[int]] = None
+        for perm in itertools.permutations(range(m)):
+            cost = dist_f[0][perm[0] + 1]
+            for a, b in zip(perm, perm[1:]):
+                cost += dist_f[a + 1][b + 1]
+            if cost < best_cost - 1e-12:
+                best_cost = cost
+                best_order = list(perm)
+        return best_order if best_order is not None else list(range(m))
+
     # Node 0 = start_pos, Nodes 1..m = waypoints, Node m+1 = dummy end (zero-cost sink)
     n_nodes = m + 2
     end_idx = m + 1
     cost_matrix = [[0] * n_nodes for _ in range(n_nodes)]
-    all_pts = [start_pos] + list(waypoints)
-
     for i in range(m + 1):
         for j in range(1, m + 1):
-            if i == j:
-                cost_matrix[i][j] = 0
-            else:
-                if pairwise_dist_fn is not None:
-                    d = float(pairwise_dist_fn(i, j, all_pts[i], all_pts[j]))
-                else:
-                    d = math.hypot(all_pts[i][0] - all_pts[j][0], all_pts[i][1] - all_pts[j][1])
-                cost_matrix[i][j] = int(round(d * 100.0))
+            if i != j:
+                cost_matrix[i][j] = int(round(dist_f[i][j] * 100.0))
         cost_matrix[i][end_idx] = 0
 
     manager = pywrapcp.RoutingIndexManager(n_nodes, 1, [0], [end_idx])
@@ -329,18 +345,18 @@ def _solve_open_tsp_ortools(
 
     search_params = pywrapcp.DefaultRoutingSearchParameters()
     search_params.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
-    search_params.time_limit.FromMilliseconds(2)
+    search_params.time_limit.FromMilliseconds(15)
 
     solution = routing.SolveWithParameters(search_params)
     if solution is None:
-        # Fallback greedy nearest neighbor
+        # Deterministic nearest-neighbor fallback
         remaining = list(range(m))
         order = []
-        cur = start_pos
+        cur_node = 0
         while remaining:
-            best_i = min(remaining, key=lambda idx: math.hypot(waypoints[idx][0] - cur[0], waypoints[idx][1] - cur[1]))
+            best_i = min(remaining, key=lambda idx: (dist_f[cur_node][idx + 1], idx))
             order.append(best_i)
-            cur = waypoints[best_i]
+            cur_node = best_i + 1
             remaining.remove(best_i)
         return order
 
@@ -869,7 +885,11 @@ class MockSlowPlanner:
                     )
                     rendezvous_hub = int(hub_cid)
                     selected_cids = [rendezvous_hub]
-                    if tm_cid != rendezvous_hub and tm_cid in accessible_set and communities[tm_cid]["frontier_count"] > 0:
+                    if (
+                        tm_cid != rendezvous_hub
+                        and tm_cid in accessible_set
+                        and _effective_node_frontiers(communities, tm_cid, valid_fr=valid_fr, has_vfr=has_vfr) > 0
+                    ):
                         selected_cids.append(int(tm_cid))
                     reason_summary = (
                         f"active_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')} "
@@ -890,7 +910,8 @@ class MockSlowPlanner:
 
                 def _score_cid(cid: int) -> float:
                     info = communities[cid]
-                    util = max(float(info["total_utility"]), float(info["frontier_count"]), 1.0)
+                    eff_fr = _effective_node_frontiers(communities, cid, valid_fr=valid_fr, has_vfr=has_vfr)
+                    util = max(float(eff_fr), 1.0) if has_vfr else max(float(info["total_utility"]), float(eff_fr), 1.0)
                     d = geo_dists.get(
                         cid,
                         math.hypot(info["centroid"][0] - pos_xy[0], info["centroid"][1] - pos_xy[1]) + 500.0,

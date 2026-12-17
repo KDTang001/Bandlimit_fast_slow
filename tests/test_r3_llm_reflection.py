@@ -1345,3 +1345,152 @@ def test_llm_slow_planner_valid_fr_stale_lag_budget_and_autonomous_closure_on_no
         assert s_env["stale_lag"] == 22
     finally:
         planner.close()
+
+
+def test_llm_slow_planner_valid_fr_selection_repair_and_fallback_guards():
+    """Verify _effective_comm_frontiers threading in _select_top_communities, repair, and _fallback_heuristic_plan guards."""
+    from planner.llm_slow_planner import _effective_comm_frontiers
+
+    planner = LLMSlowPlanner(use_guided_json=False, allow_rendezvous=True, allow_closure_rdv=True)
+    try:
+        # 1. _select_top_communities: sliver-only communities (valid_frontier_count==0) never displace valid communities on 30-node graphs
+        comms_30 = {}
+        for cid in range(30):
+            is_valid = cid >= 26
+            comms_30[cid] = {
+                "cid": cid,
+                "centroid": (float(cid) * 10.0, 50.0),
+                "frontier_count": 0 if cid == 0 else (4 if is_valid else 12),
+                "valid_frontier_count": 4 if is_valid else 0,
+            }
+        selected = planner._select_top_communities(
+            comms=comms_30,
+            curr_cid=0,
+            own_pos=(0.0, 50.0),
+            teammate_cids=set(),
+            max_count=10,
+        )
+        sel_ids = {c["cid"] for c in selected}
+        assert {0, 26, 27, 28, 29}.issubset(sel_ids), f"Valid frontier cids displaced by slivers: {sorted(sel_ids)}"
+
+        # Backward compat: valid_frontier_count omitted (None) still uses frontier_count
+        comms_none = {
+            cid: {
+                "cid": cid,
+                "centroid": (float(cid) * 10.0, 50.0),
+                "frontier_count": 4 if cid >= 26 else 0,
+                "valid_frontier_count": None,
+            }
+            for cid in range(30)
+        }
+        sel_none = planner._select_top_communities(comms_none, 0, (0.0, 50.0), set(), 10)
+        assert {0, 26, 27, 28, 29}.issubset({c["cid"] for c in sel_none})
+        assert _effective_comm_frontiers({"frontier_count": 7, "valid_frontier_count": 0}, True) == 0
+        assert _effective_comm_frontiers({"frontier_count": 7, "valid_frontier_count": None}, True) == 7
+        assert _effective_comm_frontiers({"frontier_count": 7, "valid_frontier_count": 0}, False) == 7
+
+        # 2. validate_and_repair_plan: filters/avoids sliver-only communities when valid communities exist; zero mode overrides
+        cg_mix = {
+            "nodes": {
+                0: {"cid": 0, "centroid": (50.0, 50.0), "frontier_count": 0, "valid_frontier_count": 0, "has_heavy_only": False},
+                1: {"cid": 1, "centroid": (100.0, 50.0), "frontier_count": 15, "valid_frontier_count": 0, "has_heavy_only": False},
+                2: {"cid": 2, "centroid": (200.0, 50.0), "frontier_count": 5, "valid_frontier_count": 5, "has_heavy_only": False},
+                3: {"cid": 3, "centroid": (120.0, 100.0), "frontier_count": 8, "valid_frontier_count": 8, "has_heavy_only": True},
+            },
+            "edges": {0: {1: 50.0, 2: 150.0, 3: 70.0}, 1: {0: 50.0}, 2: {0: 150.0}, 3: {0: 70.0}},
+        }
+        raw_blk = SlowPlanSchema(
+            mode="EXPLORE",
+            target_sequence=[3],
+            rendezvous_hub=None,
+            reason_summary="blocked heavy target",
+        )
+        rep_blk, was_rep_blk = planner.validate_and_repair_plan(
+            raw_blk, curr_cid=0, own_pos=(50.0, 50.0), community_graph=cg_mix, robot_clearance="light"
+        )
+        assert was_rep_blk is True
+        assert rep_blk.mode == "EXPLORE"
+        assert rep_blk.target_sequence == [2]
+
+        raw_mix = SlowPlanSchema(
+            mode="EXPLORE",
+            target_sequence=[1, 2],
+            rendezvous_hub=None,
+            reason_summary="drop sliver keep valid",
+        )
+        rep_mix, _ = planner.validate_and_repair_plan(
+            raw_mix, curr_cid=0, own_pos=(50.0, 50.0), community_graph=cg_mix, robot_clearance="heavy"
+        )
+        assert rep_mix.mode == "EXPLORE"
+        assert rep_mix.target_sequence == [2]
+
+        # Zero mode override on cleared graph
+        raw_stay_exp = SlowPlanSchema(mode="EXPLORE", target_sequence=[0], rendezvous_hub=None, reason_summary="keep mode")
+        rep_stay, _ = planner.validate_and_repair_plan(
+            raw_stay_exp,
+            curr_cid=0,
+            own_pos=(50.0, 50.0),
+            community_graph=_make_synthetic_community_graph(4, semantic=True, all_cleared=True),
+            teammate_beliefs=[{"rid": 1, "matched_cid": 2, "unsynced_gain_lvl": 8, "age_steps": 15}],
+        )
+        assert rep_stay.mode == "EXPLORE"
+
+        # 3. _fallback_heuristic_plan guards: allow_closure_rdv=False, clr="light", stale_peers_count=0, and valid_frontier_count ranking
+        cg_cleared = _make_synthetic_community_graph(4, semantic=True, all_cleared=True)
+        mates = [{"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 2, "unsynced_gain_lvl": 5, "age_steps": 15}]
+        base_state = {
+            "robot_id": 0,
+            "curr_cid": 0,
+            "own_pos": (80.0, 80.0),
+            "role": "HEAVY",
+            "clearance": "heavy",
+            "valid_fr": 0,
+            "stale_peers_count": 1,
+            "stale_lag": 20,
+            "is_ideal_comm": False,
+        }
+        # Positive case: heavy + allow_closure_rdv=True + stale > 0 -> CLOSURE_RDV
+        p_ok = planner._fallback_heuristic_plan(dict(base_state), cg_cleared, mates)
+        assert p_ok.mode == "CLOSURE_RDV"
+
+        # Guard a) allow_closure_rdv=False via self_state & planner flag -> EXPLORE
+        p_no_cls = planner._fallback_heuristic_plan({**base_state, "allow_closure_rdv": False}, cg_cleared, mates)
+        assert p_no_cls.mode == "EXPLORE"
+        p_no_cls_arg = planner._fallback_heuristic_plan(dict(base_state), cg_cleared, mates, allow_closure_rdv=False)
+        assert p_no_cls_arg.mode == "EXPLORE"
+
+        # Guard b) clr="light" / SCOUT -> EXPLORE (never CLOSURE_RDV)
+        p_scout = planner._fallback_heuristic_plan({**base_state, "role": "SCOUT", "clearance": "light"}, cg_cleared, mates)
+        assert p_scout.mode == "EXPLORE"
+
+        # Guard c) stale_peers_count=0 (and stale_lag=0 or omitted) -> EXPLORE
+        p_synced = planner._fallback_heuristic_plan({**base_state, "stale_peers_count": 0, "stale_lag": 0}, cg_cleared, mates)
+        assert p_synced.mode == "EXPLORE"
+        st_no_lag = {k: v for k, v in base_state.items() if k != "stale_lag"}
+        p_synced2 = planner._fallback_heuristic_plan({**st_no_lag, "stale_peers_count": 0}, cg_cleared, mates)
+        assert p_synced2.mode == "EXPLORE"
+
+        # Backward compat: standalone caller omitting both stale keys with teammates -> CLOSURE_RDV
+        st_standalone = {k: v for k, v in base_state.items() if k not in ("stale_peers_count", "stale_lag")}
+        p_standalone = planner._fallback_heuristic_plan(st_standalone, cg_cleared, mates)
+        assert p_standalone.mode == "CLOSURE_RDV"
+
+        # Fallback EXPLORE ranks by _effective_comm_frontiers when mixed valid/sliver nodes exist
+        p_fb_mix = planner._fallback_heuristic_plan(
+            {"robot_id": 0, "curr_cid": 0, "own_pos": (50.0, 50.0), "clearance": "heavy"},
+            cg_mix,
+            [],
+        )
+        assert p_fb_mix.mode == "EXPLORE"
+        assert 1 not in p_fb_mix.target_sequence
+        assert p_fb_mix.target_sequence == [3, 2]
+        p_fb_mix_light = planner._fallback_heuristic_plan(
+            {"robot_id": 0, "curr_cid": 0, "own_pos": (50.0, 50.0), "clearance": "light"},
+            cg_mix,
+            [],
+        )
+        assert p_fb_mix_light.mode == "EXPLORE"
+        assert p_fb_mix_light.target_sequence == [2]
+    finally:
+        planner.close()
+

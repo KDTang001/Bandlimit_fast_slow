@@ -1678,6 +1678,7 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert m_so["success"] is False
     assert m_so["recall_propagation_steps"] == 0
     assert m_so["steps_to_host_closure"] == 22
+    assert m_so["explored_rate"] >= 0.90
 
     # (b) Multi-step recall propagation (>= 2 steps), peer stand_down (dist == 0), ACK(7), & NB bits
     h_sep, w_sep = 200, 200
@@ -1736,15 +1737,22 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert m_multi["narrowband_packet_bits"] >= 32
     assert m_multi["narrowband_packet_bits"] % 32 == 0
     assert m_multi["narrowband_bits"] == m_multi["narrowband_packet_bits"]
-    stationary_peers = [
-        rid
-        for rid, tr in enumerate(out_multi["trajectories"])
-        if any(
-            math.hypot(tr[k + 1][0] - tr[k][0], tr[k + 1][1] - tr[k][1]) == 0.0
+    host_rid = int(m_multi.get("recall_host_id", 0))
+    stationary_peers = []
+    for rid, tr in enumerate(out_multi["trajectories"]):
+        if rid == host_rid:
+            continue
+        dists_after_hc = [
+            math.hypot(tr[k + 1][0] - tr[k][0], tr[k + 1][1] - tr[k][1])
             for k in range(hc_multi, len(tr) - 1)
-        )
-    ]
-    assert len(stationary_peers) >= 1, "Expected >=1 recalled peer to stand down (dist == 0.0) during multi-step recall"
+        ]
+        first_zero = next((idx for idx, d in enumerate(dists_after_hc) if d == 0.0), None)
+        if first_zero is not None:
+            assert all(d == 0.0 for d in dists_after_hc[first_zero:]), (
+                f"Recalled peer {rid} moved after stand-down: {dists_after_hc}"
+            )
+            stationary_peers.append(rid)
+    assert len(stationary_peers) >= 1, "Expected >=1 non-host recalled peer to stay stationary (dist == 0.0) after stand-down"
 
     # 3b. IR2 High-BW hazard sync (no spurious violations near teammate-explored heavy_only) & 1.25x SCOUT bonus moves
     h_hz, w_hz = 320, 320
@@ -1874,9 +1882,54 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         )
         llm_ad.drain_inflight_outcomes()
         st_cap = captured["self_state"]
-        for k_v2 in ("role", "clearance", "mission_directive", "known_free_m2", "local_frontier_cnt", "stale_peers_count", "rssi_summary"):
+        for k_v2 in ("role", "clearance", "mission_directive", "known_free_m2", "local_frontier_cnt", "valid_fr", "stale_peers_count", "stale_lag", "rssi_summary"):
             assert k_v2 in st_cap, f"Adapter missing {k_v2}"
         assert captured["mates"] and "known_free_lvl" in captured["mates"][0]
+
+        # Unbound LLMSlowPlannerEnvAdapter._build_inputs fallback also includes valid_fr & stale_lag
+        llm_ad_unb = LLMSlowPlannerEnvAdapter(planner=pl_ad_tgt, reflection_adapter=rm_ad, allow_rendezvous=True)
+        st_unb, _ = llm_ad_unb._build_inputs(
+            robot_id=0,
+            community_graph=fs_env.topo_managers[0].community_graph,
+            own_pos=tuple(fs_env.robot_positions[0]),
+            step=25,
+            teammate_beliefs={1: {"robot_id": 1, "unsynced_gain_lvl": 2, "last_comm_step": 5}},
+        )
+        assert "valid_fr" in st_unb and "stale_lag" in st_unb
+        assert st_unb["stale_lag"] == 20
+
+        # ReflectionManagerEnvAdapter.check_event_a treats sliver-only (valid_frontier_count==0) as local_frontiers_cleared even with raw frontiers > 0
+        from planner.mock_slow_planner import SlowPlan
+
+        fs_env._update_topo_for_robot(0)
+        cg_sliv = fs_env.topo_managers[0].community_graph
+        assert len(cg_sliv.nodes) >= 1
+        sliv_cid = sorted(cg_sliv.nodes.keys())[0]
+        cg_sliv.nodes[sliv_cid].frontier_count = 6
+        for cn in cg_sliv.nodes.values():
+            cn.valid_frontier_count = 0
+        fs_env.frontiers[0] = np.array([[50, 50], [54, 50]], dtype=np.int32)
+        fs_env.valid_frontiers[0] = np.zeros((0, 2), dtype=np.int32)
+        fs_env._last_vf_belief[0] = fs_env.robot_beliefs[0].copy()
+        fs_env.pair_unsynced[0, 1] = True
+        plan_sliv = SlowPlan(
+            mode="EXPLORE",
+            target_sequence=[int(sliv_cid)],
+            rendezvous_hub=None,
+            predicted_teammate_cleared=[],
+            switch_to_rdv_after_first_comm=False,
+            reason_summary="sliver check",
+        )
+        ev_before = rm_ad.event_a_triggers
+        trig_sliv = rm_ad.check_event_a(
+            robot_id=0,
+            step=10,
+            community_graph=cg_sliv,
+            current_plan=plan_sliv,
+            own_pos=tuple(fs_env.robot_positions[0]),
+            robot_belief=fs_env.robot_beliefs[0],
+        )
+        assert trig_sliv is True and rm_ad.event_a_triggers > ev_before
     finally:
         pl_ad_tgt.close()
 
@@ -2137,3 +2190,16 @@ def test_probe9_summary_worker_and_visualize_smoke(tmp_path):
     assert plot_fig4_trajectories(str(sc_json_p), str(sc_npz_p), str(f4))
     for fig_p in (f1, f2, f3, f4):
         assert fig_p.is_file() and fig_p.stat().st_size > 1000
+
+    # Explicit None values in Fig 4 showcase metrics must not crash rendering
+    sc_none_p = tmp_path / "fig4_none_metrics.json"
+    with open(sc_json_p, "r", encoding="utf-8") as f:
+        sc_none_obj = json.load(f)
+    sc_none_obj["configs"]["IR2"]["metrics"]["steps_to_host_closure"] = None
+    sc_none_obj["configs"]["IR2"]["metrics"]["recall_propagation_steps"] = None
+    sc_none_obj["configs"]["IR2"]["metrics"]["steps"] = None
+    with open(sc_none_p, "w", encoding="utf-8") as f:
+        json.dump(sc_none_obj, f)
+    f4_none = tmp_path / "fig4_none.png"
+    assert plot_fig4_trajectories(str(sc_none_p), str(sc_npz_p), str(f4_none))
+    assert f4_none.is_file() and f4_none.stat().st_size > 1000

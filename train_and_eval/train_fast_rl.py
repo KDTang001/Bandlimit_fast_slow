@@ -324,8 +324,8 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
                 macro_path = [communities[c]["centroid"] for c in cid_path if c in communities]
                 if macro_path:
                     is_residual_pocket = (
-                        plan.fast_behavior == "THOROUGH_CLOSURE"
-                        or (valid_fr is not None and 0 < int(valid_fr) <= 16)
+                        (valid_fr is not None and 0 < int(valid_fr) <= 16)
+                        or (valid_fr is None and plan.fast_behavior == "THOROUGH_CLOSURE")
                     )
                     fast_beh = (
                         "THOROUGH_CLOSURE"

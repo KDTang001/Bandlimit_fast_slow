@@ -359,8 +359,10 @@ def _extract_graph_structures(
         raw_nodes = community_graph.communities.values()
     elif hasattr(community_graph, "nodes") and isinstance(community_graph.nodes, dict):
         raw_nodes = community_graph.nodes.values()
-    elif isinstance(community_graph, dict) and "communities" in community_graph:
-        c_obj = community_graph["communities"]
+    elif isinstance(community_graph, dict) and (
+        "communities" in community_graph or "nodes" in community_graph
+    ):
+        c_obj = community_graph.get("communities", community_graph.get("nodes"))
         raw_nodes = c_obj.values() if isinstance(c_obj, dict) else c_obj
     elif isinstance(community_graph, dict):
         raw_nodes = community_graph.values()
@@ -476,6 +478,13 @@ def _extract_graph_structures(
         adj[cid] = sorted({v for v in adj[cid] if v in comms and v != cid})
 
     return comms, adj
+
+
+def _effective_comm_frontiers(node_info: Dict[str, Any], use_valid: bool) -> int:
+    """Return effective frontier count honoring valid_frontier_count when populated."""
+    if use_valid and node_info.get("valid_frontier_count") is not None:
+        return int(node_info["valid_frontier_count"])
+    return int(node_info.get("frontier_count", 0))
 
 
 def _bfs_reachable(
@@ -995,10 +1004,12 @@ class LLMSlowPlanner:
             items.sort(key=lambda c: c["cid"])
             return items
 
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in comms.values())
+
         def _priority(c: Dict[str, Any]) -> Tuple[int, float, int]:
             cid = c["cid"]
             is_curr = 1 if cid == curr_cid else 0
-            has_front = 1 if c["frontier_count"] > 0 else 0
+            has_front = 1 if _effective_comm_frontiers(c, has_vfr) > 0 else 0
             is_mate = 1 if cid in teammate_cids else 0
             cx, cy = c["centroid"]
             dist = math.hypot(cx - own_pos[0], cy - own_pos[1])
@@ -1471,17 +1482,24 @@ class LLMSlowPlanner:
             cx, cy = comms[c]["centroid"]
             return float(math.hypot(cx - own_pos[0], cy - own_pos[1]))
 
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in comms.values())
         if mode == "EXPLORE":
-            frontier_acc = [c for c in accessible if comms[c]["frontier_count"] > 0]
+            frontier_acc = [
+                c for c in accessible if _effective_comm_frontiers(comms[c], has_vfr) > 0
+            ]
             if frontier_acc:
-                seq_with_fr = [c for c in valid_seq if comms[c]["frontier_count"] > 0]
+                seq_with_fr = [
+                    c for c in valid_seq if _effective_comm_frontiers(comms[c], has_vfr) > 0
+                ]
                 if seq_with_fr:
                     valid_seq = seq_with_fr[:3]
-                elif not valid_seq or all(comms[c]["frontier_count"] == 0 for c in valid_seq):
+                elif not valid_seq or all(
+                    _effective_comm_frontiers(comms[c], has_vfr) == 0 for c in valid_seq
+                ):
                     best_c = max(
                         frontier_acc,
                         key=lambda c: (0.35 if c in teammate_targets else 1.0)
-                        * (comms[c]["frontier_count"] + 1.0)
+                        * (_effective_comm_frontiers(comms[c], has_vfr) + 1.0)
                         / (_rep_dist(c) + 80.0),
                     )
                     valid_seq = [best_c]
@@ -1697,6 +1715,7 @@ class LLMSlowPlanner:
         self_state: Dict[str, Any],
         community_graph: Any,
         teammate_beliefs: Optional[Sequence[Dict[str, Any]]],
+        allow_closure_rdv: bool = True,
     ) -> SlowPlanSchema:
         comms, adj = _extract_graph_structures(community_graph)
         curr_cid = self_state.get("curr_cid")
@@ -1717,7 +1736,13 @@ class LLMSlowPlanner:
             )
         own_pos_raw = self_state.get("own_pos", (0.0, 0.0))
         own_pos = (float(own_pos_raw[0]), float(own_pos_raw[1]))
-        clr = str(self_state.get("clearance", self_state.get("robot_clearance", "heavy"))).strip().lower()
+        role_str = str(self_state.get("role", "HEAVY")).strip().upper()
+        clr = str(
+            self_state.get(
+                "clearance",
+                self_state.get("robot_clearance", "light" if role_str == "SCOUT" else "heavy"),
+            )
+        ).strip().lower()
         reachable, _ = _resolve_clearance_reachability(
             curr_cid=curr_cid,
             own_pos=own_pos,
@@ -1727,10 +1752,42 @@ class LLMSlowPlanner:
         )
         if not reachable:
             reachable = set(comms.keys())
-        frontiers = [c for c in reachable if comms[c]["frontier_count"] > 0]
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in comms.values())
         raw_vfr = self_state.get("valid_fr")
         vfr_zero = raw_vfr is not None and int(raw_vfr) == 0
-        if (not frontiers or vfr_zero) and self.allow_rendezvous and not bool(self_state.get("is_ideal_comm", False)) and teammate_beliefs:
+        frontiers = (
+            []
+            if vfr_zero
+            else [c for c in reachable if _effective_comm_frontiers(comms[c], has_vfr) > 0]
+        )
+        mates_list = (
+            list(teammate_beliefs.values())
+            if isinstance(teammate_beliefs, dict)
+            else list(teammate_beliefs or [])
+        )
+        eff_allow_closure = (
+            bool(self.allow_rendezvous)
+            and bool(self.allow_closure_rdv)
+            and bool(allow_closure_rdv)
+            and bool(self_state.get("allow_closure_rdv", True))
+        )
+        raw_stale_cnt = self_state.get("stale_peers_count")
+        raw_stale_lag = self_state.get("stale_lag")
+        if raw_stale_cnt is None and raw_stale_lag is None:
+            has_unsynced_peers = True
+        else:
+            has_unsynced_peers = (
+                (raw_stale_cnt is not None and int(raw_stale_cnt) > 0)
+                or (raw_stale_lag is not None and int(raw_stale_lag) > 0)
+            )
+        if (
+            not frontiers
+            and eff_allow_closure
+            and clr != "light"
+            and not bool(self_state.get("is_ideal_comm", False))
+            and bool(mates_list)
+            and has_unsynced_peers
+        ):
             hub = min(
                 reachable,
                 key=lambda c: (-len(adj.get(c, [])), math.hypot(comms[c]["centroid"][0] - own_pos[0], comms[c]["centroid"][1] - own_pos[1])),
@@ -1750,7 +1807,11 @@ class LLMSlowPlanner:
         if not frontiers:
             frontiers = sorted(reachable)
         frontiers.sort(
-            key=lambda c: -comms[c]["frontier_count"]
+            key=lambda c: -(
+                comms[c]["frontier_count"]
+                if vfr_zero
+                else _effective_comm_frontiers(comms[c], has_vfr)
+            )
             / (math.hypot(comms[c]["centroid"][0] - own_pos[0], comms[c]["centroid"][1] - own_pos[1]) + 50.0)
         )
         return SlowPlanSchema(
@@ -1867,6 +1928,7 @@ class LLMSlowPlanner:
             self_state=self_state,
             community_graph=community_graph,
             teammate_beliefs=teammate_beliefs,
+            allow_closure_rdv=bool(self_state.get("allow_closure_rdv", self.allow_closure_rdv)),
         )
         return {
             "raw_plan": fb_plan,

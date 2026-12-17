@@ -869,3 +869,88 @@ def test_mock_slow_planner_valid_fr_stale_lag_and_thorough_closure_residual_swee
     assert sp_inputs["valid_fr"] == int(len(env.valid_frontiers[0]))
     assert sp_inputs["stale_lag"] == 27
 
+
+def test_solve_open_tsp_exact_deterministic_for_small_m_and_sliver_scoring():
+    import itertools
+    import math
+    from planner.mock_slow_planner import _solve_open_tsp_ortools
+
+    # 1. Exact global open-path TSP optimum for m <= 6 (beats greedy NN and is 100% deterministic)
+    start = (0.0, 0.0)
+    # Greedy NN picks (10, 0) -> (20, 0) -> (20, 100) -> (-5, 0) -> (-5, 50) -> (200, 0) (suboptimal jump!)
+    # Whereas visiting (-5, 0) -> (-5, 50) or (10, 0) -> ... has a strict unique optimum.
+    waypoints = [
+        (10.0, 0.0),
+        (20.0, 0.0),
+        (-8.0, 0.0),
+        (-8.0, 12.0),
+        (20.0, 60.0),
+        (100.0, 0.0),
+    ]
+    pts = [start] + list(waypoints)
+    best_bf_cost = float("inf")
+    best_bf_order = None
+    for perm in itertools.permutations(range(len(waypoints))):
+        cost = math.hypot(pts[0][0] - pts[perm[0] + 1][0], pts[0][1] - pts[perm[0] + 1][1])
+        for a, b in zip(perm, perm[1:]):
+            cost += math.hypot(pts[a + 1][0] - pts[b + 1][0], pts[a + 1][1] - pts[b + 1][1])
+        if cost < best_bf_cost - 1e-12:
+            best_bf_cost = cost
+            best_bf_order = list(perm)
+
+    got_orders = [_solve_open_tsp_ortools(start, waypoints) for _ in range(30)]
+    assert all(o == best_bf_order for o in got_orders), f"Expected exact {best_bf_order}, got {got_orders[0]}"
+
+    # Custom pairwise_dist_fn + deterministic tie-break
+    tie_wps = [(10.0, 0.0), (0.0, 10.0), (10.0, 10.0)]
+    order_tie = _solve_open_tsp_ortools((0.0, 0.0), tie_wps)
+    assert len(order_tie) == 3 and set(order_tie) == {0, 1, 2}
+
+    # m = 7 (> 6) OR-Tools fallback returns valid permutation deterministically
+    wps_7 = [(10.0 * k, (k % 2) * 15.0) for k in range(1, 8)]
+    order_7 = _solve_open_tsp_ortools((0.0, 0.0), wps_7)
+    assert len(order_7) == 7 and set(order_7) == set(range(7))
+
+    # 2. MockSlowPlanner skips sliver-only (valid_frontier_count==0) communities in _score_cid & RDV second-hop
+    cg_mixed = _make_sample_community_graph(16)
+    for nid in cg_mixed["nodes"]:
+        cg_mixed["nodes"][nid]["frontier_count"] = 0
+        cg_mixed["nodes"][nid]["valid_frontier_count"] = 0
+        cg_mixed["nodes"][nid]["total_utility"] = 0.0
+    # Node 1: close sliver-only with high inflated raw utility
+    cg_mixed["nodes"][1]["frontier_count"] = 20
+    cg_mixed["nodes"][1]["valid_frontier_count"] = 0
+    cg_mixed["nodes"][1]["total_utility"] = 40.0
+    # Node 14: genuine valid frontiers
+    cg_mixed["nodes"][14]["frontier_count"] = 5
+    cg_mixed["nodes"][14]["valid_frontier_count"] = 5
+    cg_mixed["nodes"][14]["total_utility"] = 5.0
+
+    pl = MockSlowPlanner(rng_seed=0)
+    # Draw heuristic explore plans and verify sliver node 1 is never prioritized over valid node 14
+    exp_targets = []
+    for s in range(10):
+        p = pl.plan(0, cg_mixed, (50.0, 50.0), step=s, teammate_beliefs=None, valid_fr=5)
+        if p.mode == "EXPLORE":
+            exp_targets.append(p.target_sequence)
+    assert exp_targets and all(t == [14] for t in exp_targets)
+
+    # Active RDV second-hop check (line 872): skips sliver-only tm_cid
+    cg_rdv = _make_sample_community_graph(16)
+    for nid in cg_rdv["nodes"]:
+        cg_rdv["nodes"][nid]["frontier_count"] = 5
+        cg_rdv["nodes"][nid]["valid_frontier_count"] = 5
+    cg_rdv["nodes"][15]["frontier_count"] = 10
+    cg_rdv["nodes"][15]["valid_frontier_count"] = 0
+    pl_rdv = MockSlowPlanner(rng_seed=1)
+    # Force u_draw >= 0.80 to trigger RENDEZVOUS toward tm_cid=15
+    mates_rdv = {1: {"robot_id": 1, "matched_cid": 15, "unsynced_gain_lvl": 8, "age_steps": 1}}
+    saw_rdv = False
+    for s in range(30):
+        p_r = pl_rdv.plan(0, cg_rdv, (50.0, 50.0), step=s, teammate_beliefs=mates_rdv, valid_fr=20)
+        if p_r.mode == "RENDEZVOUS":
+            saw_rdv = True
+            assert 15 not in p_r.target_sequence
+    assert saw_rdv
+
+

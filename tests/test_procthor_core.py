@@ -764,6 +764,16 @@ def test_extract_valid_frontiers_preserves_doorways_filters_slivers_and_zero_gt(
     )
     assert sum(c.valid_frontier_count for c in cg_door.nodes.values()) >= 4
 
+    # 4. Non-divisible map dimensions (e.g., 41x41 with res=4): edge block centers stay in bounds
+    odd_belief = np.full((41, 41), 127, dtype=np.uint8)
+    odd_belief[4:36, 4:36] = 255
+    odd_belief[36:41, :] = 127
+    odd_belief[:, 36:41] = 127
+    v_odd, n_odd, _ = extract_valid_frontiers(odd_belief)
+    assert n_odd >= 1 and len(v_odd) >= 8
+    assert int(np.min(v_odd[:, 0])) >= 0 and int(np.max(v_odd[:, 0])) < 41
+    assert int(np.min(v_odd[:, 1])) >= 0 and int(np.max(v_odd[:, 1])) < 41
+
 
 # ---------------------------------------------------------------------------
 # Task 3: Decentralized Semantic Communities & 11-Dim Gated Local Graph
@@ -2923,6 +2933,108 @@ def test_task8_extended_metrics_and_reflection_enable_memory_flag():
         assert pl_ret.llm_success_calls == 2 and pl_ret.llm_fallback_calls == 0
     finally:
         pl_ret.close()
+
+
+def test_manage_host_recall_sweep_target_stability_and_rotation():
+    """Host recall sweep holds target_pid across distance swaps for 15 steps and rotates across sorted(unacked)."""
+    import math
+    from env.fs_env import FastSlowEnv
+
+    h, w = 320, 320
+    gt = np.full((h, w), 255, dtype=np.uint8)
+    gt[0:8, :] = 1
+    gt[-8:, :] = 1
+    gt[:, 0:8] = 1
+    gt[:, -8:] = 1
+
+    env = FastSlowEnv(
+        n_agent=4,
+        ground_truth_array=gt,
+        start_position=(160, 160),
+        regime="range_12m_drop50",
+        max_steps=60,
+        seed=5,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    env.robot_beliefs[0] = gt.copy()
+    env.self_only_beliefs[0] = gt.copy()
+    env.host_confirmed[0] = True
+    env.stand_down[0] = False
+    for pt in ((160, 160), (200, 160), (260, 160), (60, 160)):
+        env.graph_generators[0].update_decentralized_graph(
+            own_pos=np.array(pt, dtype=np.int64),
+            robot_belief=env.robot_beliefs[0],
+            frontiers=np.zeros((0, 2), dtype=np.int32),
+            known_teammate_positions=[],
+            step=0,
+        )
+    env._update_topo_for_robot(0)
+    cg = env.topo_managers[0].community_graph
+    pos_xy = (160.0, 160.0)
+
+    def _set_peer_xy(pid: int, x: float, y: float, step: int) -> None:
+        env.teammate_known_positions[0][pid] = np.array([x, y], dtype=np.float64)
+        env.teammate_intent_beliefs[0][pid] = {
+            "robot_id": pid,
+            "mode": "EXPLORE",
+            "wx": float(x),
+            "wy": float(y),
+            "matched_cid": None,
+            "last_comm_step": step,
+        }
+
+    # Step 0: peer 1 is closest (d=30), peer 2 d=100, peer 3 d=100 -> selects peer 1
+    _set_peer_xy(1, 190.0, 160.0, 0)
+    _set_peer_xy(2, 260.0, 160.0, 0)
+    _set_peer_xy(3, 60.0, 160.0, 0)
+    env.step_count = 0
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 1
+    assert env._recall_sweep_last_rotate_step[0] == 0
+
+    # Step 5: peer 1 moves far (d=140) while peer 2 becomes nearest (d=10) -> MUST still hold peer 1 and refresh coords!
+    _set_peer_xy(1, 300.0, 160.0, 5)
+    _set_peer_xy(2, 170.0, 160.0, 5)
+    env.step_count = 5
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 1
+    assert math.hypot(env.current_plans[0].macro_path[-1][0] - 300.0, env.current_plans[0].macro_path[-1][1] - 160.0) <= 25.0
+
+    # Step 15: rotates deterministically in sorted([1, 2, 3]) from 1 -> 2
+    env.step_count = 15
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 2
+    assert env._recall_sweep_last_rotate_step[0] == 15
+
+    # Step 22: swap distances again (peer 3 closer than peer 2) -> MUST hold peer 2
+    _set_peer_xy(3, 165.0, 160.0, 22)
+    _set_peer_xy(2, 280.0, 160.0, 22)
+    env.step_count = 22
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 2
+
+    # Step 30: rotates deterministically 2 -> 3
+    env.step_count = 30
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 3
+
+    # Step 45: rotates deterministically 3 -> 1 (wrap-around without skipping)
+    env.step_count = 45
+    env._manage_host_recall_sweep(0, cg, pos_xy, [1, 2, 3])
+    assert env._recall_sweep_target_pid[0] == 1
+
+    # Step 48: peer 1 ACKs -> unacked=[2, 3], immediately selects nearest of [2, 3] (peer 3 at d=5) and resets timer
+    env.step_count = 48
+    env._manage_host_recall_sweep(0, cg, pos_xy, [2, 3])
+    assert env._recall_sweep_target_pid[0] == 3
+    assert env._recall_sweep_last_rotate_step[0] == 48
+
+    # Reset clears cached target & rotation step cleanly
+    env.reset()
+    assert env._recall_sweep_target_pid == [None, None, None, None]
+    assert env._recall_sweep_last_rotate_step == [-1, -1, -1, -1]
+
 
 
 

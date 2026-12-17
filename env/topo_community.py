@@ -203,9 +203,13 @@ def extract_valid_frontiers(
 
     cluster_sizes = [int(raw_sizes[cid]) for cid in valid_cids]
     keep_pts = keep_flags[f_lbls]
+    h, w = belief.shape[:2]
     half = res // 2
     valid_xy = np.column_stack(
-        [f_xs[keep_pts] * res + half, f_ys[keep_pts] * res + half]
+        [
+            np.clip(f_xs[keep_pts] * res + half, 0, w - 1),
+            np.clip(f_ys[keep_pts] * res + half, 0, h - 1),
+        ]
     ).astype(np.int32)
     return valid_xy, len(valid_cids), cluster_sizes
 

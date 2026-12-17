@@ -1221,6 +1221,36 @@ def test_reward_shaper_and_trainer_host_99_closure_gating(tmp_path, monkeypatch)
     )
     assert plan_pocket.fast_behavior == "THOROUGH_CLOSURE"
 
+    # Non-pocket distant plan (valid_fr > 16) does not inherit THOROUGH_CLOSURE from plan.fast_behavior alone
+    cg_big = {
+        "nodes": {
+            0: {"cid": 0, "centroid": (50.0, 50.0), "frontier_count": 20, "valid_frontier_count": 20, "dominant_room_type": "CORRIDOR", "exit_degree": 3, "has_heavy_only": False},
+            1: {"cid": 1, "centroid": (150.0, 50.0), "frontier_count": 20, "valid_frontier_count": 20, "dominant_room_type": "CORRIDOR", "exit_degree": 3, "has_heavy_only": False},
+            2: {"cid": 2, "centroid": (280.0, 50.0), "frontier_count": 20, "valid_frontier_count": 20, "dominant_room_type": "CORRIDOR", "exit_degree": 3, "has_heavy_only": False},
+        },
+        "edges": {0: {1: 100.0}, 1: {0: 100.0, 2: 130.0}, 2: {1: 130.0}},
+    }
+    cp_dist = tfr._CurriculumSlowPlanner(rng_seed=99, distant_prob=1.0, mission_directive="A")
+    saw_non_thorough = False
+    for st_i in range(0, 200, 25):
+        p_d = cp_dist.plan(
+            robot_id=0,
+            community_graph=cg_big,
+            own_pos=(50.0, 50.0),
+            step=st_i,
+            teammate_beliefs=None,
+            robot_clearance="heavy",
+            allow_rendezvous=False,
+            is_ideal_comm=False,
+            local_frontier_cnt=60,
+            valid_fr=60,
+            stale_lag=0,
+        )
+        if p_d.fast_behavior != "THOROUGH_CLOSURE":
+            saw_non_thorough = True
+            break
+    assert saw_non_thorough
+
     # 5) 2-episode smoke rollout through train_fast_rl verifying host_explored_rate, zero LLM calls, and best_score
     orig_select_spec = tfr._select_curriculum_spec
 

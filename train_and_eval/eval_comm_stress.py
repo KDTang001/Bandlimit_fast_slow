@@ -508,7 +508,17 @@ class ReflectionManagerEnvAdapter:
                 if tcid in nodes:
                     target_cid = tcid
                     cn = nodes[tcid]
-                    target_frontiers = int(cn.frontier_count) if plan_mode == "EXPLORE" else None
+                    if plan_mode == "EXPLORE":
+                        if self._env is not None and hasattr(self._env, "_node_effective_frontiers"):
+                            target_frontiers = self._env._node_effective_frontiers(rid, cn, nodes)
+                        else:
+                            raw_fr = int(getattr(cn, "frontier_count", 0))
+                            if raw_fr > 0 and nodes and any(int(getattr(n, "valid_frontier_count", 0)) > 0 for n in nodes.values()):
+                                target_frontiers = min(raw_fr, int(getattr(cn, "valid_frontier_count", 0)))
+                            else:
+                                target_frontiers = raw_fr
+                    else:
+                        target_frontiers = None
                     geo_dist = float(math.hypot(float(cn.centroid[0]) - own_pos[0], float(cn.centroid[1]) - own_pos[1]))
                     if nodes:
                         curr_cid = min(
@@ -557,7 +567,14 @@ class ReflectionManagerEnvAdapter:
             rf_blackout = bool(self._env._pending_rf_blackout_entry[rid])
             self._env._pending_blockage_discovered[rid] = False
             self._env._pending_rf_blackout_entry[rid] = False
-            local_frontiers_cleared = bool(len(self._env.frontiers[rid]) == 0)
+            if hasattr(self._env, "_sync_valid_frontiers"):
+                self._env._sync_valid_frontiers(rid)
+            vf_list = getattr(self._env, "valid_frontiers", None)
+            local_frontiers_cleared = bool(
+                len(vf_list[rid]) == 0
+                if vf_list is not None
+                else len(self._env.frontiers[rid]) == 0
+            )
             has_unsynced_peers = bool(len(self._env._get_unsynced_peers(rid)) > 0)
 
         target_comm_obj = nodes.get(target_cid) if (target_cid is not None and isinstance(nodes, dict)) else None
@@ -722,6 +739,22 @@ class LLMSlowPlannerEnvAdapter:
                     ),
                 )
             )
+        local_fr_cnt = sum(int(getattr(cn, "frontier_count", 0)) for cn in nodes.values()) if nodes else 0
+        has_vfr_nodes = bool(nodes and any(int(getattr(cn, "valid_frontier_count", 0)) > 0 for cn in nodes.values()))
+        valid_fr_fb = (
+            sum(int(getattr(cn, "valid_frontier_count", 0)) for cn in nodes.values())
+            if has_vfr_nodes
+            else local_fr_cnt
+        )
+        stale_peers_fb = 0
+        stale_lag_fb = 0
+        if isinstance(teammate_beliefs, dict):
+            for tb in teammate_beliefs.values():
+                last_c = int(tb.get("last_comm_step", step))
+                age_s = max(0, int(step) - last_c)
+                if age_s > 10 or int(tb.get("unsynced_gain_lvl", 0)) > 0:
+                    stale_peers_fb += 1
+                    stale_lag_fb = max(stale_lag_fb, age_s)
         self_state = {
             "robot_id": rid,
             "curr_cid": curr_cid,
@@ -740,8 +773,10 @@ class LLMSlowPlannerEnvAdapter:
             "priority_room_types": [],
             "known_free_cells": 0,
             "known_free_m2": 0.0,
-            "local_frontier_cnt": 0,
-            "stale_peers_count": 0,
+            "local_frontier_cnt": int(local_fr_cnt),
+            "valid_fr": int(valid_fr_fb),
+            "stale_peers_count": int(stale_peers_fb),
+            "stale_lag": int(stale_lag_fb),
             "rssi_summary": "ideal",
             "fast_behavior": "BALANCED_SWEEP",
             "teammate_speed_bias": {},

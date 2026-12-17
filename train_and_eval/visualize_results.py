@@ -702,9 +702,14 @@ def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str)
             dec_done_val = bool(raw_dec)
         else:
             dec_done_val = str(raw_dec).strip().lower() in ("true", "1", "1.0", "yes")
-        hc_steps = int(float(m.get("steps_to_host_closure", m.get("steps", 0))))
-        rec_prop = int(float(m.get("recall_propagation_steps", 0)))
-        stop_steps = int(float(m.get("steps", 0)))
+        raw_hc = m.get("steps_to_host_closure", m.get("steps", 0))
+        if raw_hc is None:
+            raw_hc = m.get("steps", 0) or 0
+        hc_steps = int(float(raw_hc))
+        raw_rec = m.get("recall_propagation_steps", 0)
+        rec_prop = int(float(0 if raw_rec is None else raw_rec))
+        raw_stop = m.get("steps", 0)
+        stop_steps = int(float(0 if raw_stop is None else raw_stop))
         info_txt = (
             f"Union: {float(m.get('team_union_explored_rate', m.get('explored_rate', 0.0))) * 100:.1f}% | "
             f"Host: {host_exp_val * 100:.1f}%\n"
