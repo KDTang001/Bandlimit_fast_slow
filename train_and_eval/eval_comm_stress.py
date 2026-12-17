@@ -1,21 +1,24 @@
-"""ProcTHOR Communication Stress Evaluation & Ablation Benchmark (5 configs x 4 regimes).
+"""ProcTHOR Communication Stress Evaluation & Ablation Benchmark (7 configs x 4 regimes).
 
 Strictly zero fabricated or hardcoded metrics: every number in eval_episodes.csv,
 eval_summary.csv, eval_summary.json, and fig4_trajectory_showcase.json comes from
 real multi-seed execution on held-out multi-room ProcTHOR-10K houses (val + test):
-  1. IR2                    : Native PolicyNet(6, 128) + _IR2StressEnv under shared
-                              ProcTHOR physics (role speed, debris slow, heavy-only
-                              clearance, RF/wall attenuation) & strict min_ind>=0.95.
-  2. Heuristic-FS           : Trained 11-dim Fast-RL + zero-NLP HeuristicSlowPlanner
-                              (32-bit packets, geometric RDV/CLOSURE_RDV, clearance).
-  3. Passive-Sync           : LLMSlowPlanner v2 + ReflectionManager v2 + 11-dim
-                              Fast-RL with allow_rendezvous=False, allow_closure_rdv=False.
-  4. w/o Forecast & Mode-Mod: Ablated LLMSlowPlanner (use_forecast_mode_mod=False)
-                              + ReflectionManager(enabled_event_b=False) retaining
-                              Event A, 32-bit packets, RDV & CLOSURE_RDV.
-  5. Ours                   : Complete v2 system (11-dim Fast-RL + 32-bit packets
-                              + DDCL + RELAY RF bridging + live LLMSlowPlanner v2
-                              + Event A/B ReflectionManager + RDV & CLOSURE_RDV).
+  1. IR2               : Native PolicyNet(6, 128) + _IR2StressEnv under shared
+                         ProcTHOR physics (role speed, debris slow, heavy-only
+                         clearance, RF/wall attenuation) & strict closure thresh.
+  2. Heuristic-FS      : Trained 11-dim Fast-RL + zero-NLP HeuristicSlowPlanner
+                         (32-bit packets, geometric RDV/CLOSURE_RDV, clearance).
+  3. Fixed-30 LLM      : Live LLMSlowPlanner triggered purely on fixed 30-step
+                         periods (adaptive Event A MI & Event B reflection off).
+  4. Passive-Sync      : LLMSlowPlanner v2 + ReflectionManager v2 + 11-dim
+                         Fast-RL with allow_rendezvous=False, allow_closure_rdv=False.
+  5. w/o MI (Event A)  : Live LLMSlowPlanner v2 + Event B ToM reflection/memory `m`,
+                         disabling adaptive Event A MI/execution-deviation triggers.
+  6. w/o Reflection (m): Live LLMSlowPlanner v2 + Event A MI triggers, disabling
+                         Event B calibration and persistent reflection memory `m`.
+  7. Ours              : Complete v2 system (11-dim Fast-RL + 32-bit packets
+                         + DDCL + RELAY RF bridging + live LLMSlowPlanner v2
+                         + Event A/B ReflectionManager & `m` + RDV & CLOSURE_RDV).
 """
 
 from __future__ import annotations
@@ -90,10 +93,75 @@ DEFAULT_OUTPUT_DIR: str = os.path.join(_PROJECT_ROOT, "results_v2")
 ALL_CONFIGS: Tuple[str, ...] = (
     "IR2",
     "Heuristic-FS",
+    "Fixed-30 LLM",
     "Passive-Sync",
-    "w/o Forecast & Mode-Mod",
+    "w/o MI (Event A)",
+    "w/o Reflection (m)",
     "Ours",
 )
+
+LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
+    "Fixed-30 LLM": {
+        "plan_interval_max": 30,
+        "enable_event_a": False,
+        "enable_event_b": False,
+        "enable_memory": False,
+        "allow_rendezvous": True,
+        "allow_closure_rdv": True,
+        "use_forecast_mode_mod": True,
+        "enable_reconnect_refl": False,
+    },
+    "Passive-Sync": {
+        "plan_interval_max": 18,
+        "enable_event_a": True,
+        "enable_event_b": True,
+        "enable_memory": True,
+        "allow_rendezvous": False,
+        "allow_closure_rdv": False,
+        "use_forecast_mode_mod": True,
+        "enable_reconnect_refl": True,
+    },
+    "w/o MI (Event A)": {
+        "plan_interval_max": 18,
+        "enable_event_a": False,
+        "enable_event_b": True,
+        "enable_memory": True,
+        "allow_rendezvous": True,
+        "allow_closure_rdv": True,
+        "use_forecast_mode_mod": True,
+        "enable_reconnect_refl": True,
+    },
+    "w/o Reflection (m)": {
+        "plan_interval_max": 18,
+        "enable_event_a": True,
+        "enable_event_b": False,
+        "enable_memory": False,
+        "allow_rendezvous": True,
+        "allow_closure_rdv": True,
+        "use_forecast_mode_mod": True,
+        "enable_reconnect_refl": False,
+    },
+    "w/o Forecast & Mode-Mod": {
+        "plan_interval_max": 18,
+        "enable_event_a": True,
+        "enable_event_b": False,
+        "enable_memory": True,
+        "allow_rendezvous": True,
+        "allow_closure_rdv": True,
+        "use_forecast_mode_mod": False,
+        "enable_reconnect_refl": True,
+    },
+    "Ours": {
+        "plan_interval_max": 18,
+        "enable_event_a": True,
+        "enable_event_b": True,
+        "enable_memory": True,
+        "allow_rendezvous": True,
+        "allow_closure_rdv": True,
+        "use_forecast_mode_mod": True,
+        "enable_reconnect_refl": True,
+    },
+}
 
 ALL_REGIMES: Tuple[str, ...] = (
     "ideal",
@@ -120,16 +188,23 @@ EPISODE_CSV_FIELDS: List[str] = [
     "mean_ind_explored_rate",
     "min_ind_explored_rate",
     "all_merged_success_rate",
+    "merged_95_success",
+    "merged_99_success",
     "mission_compliance_rate",
     "scout_heavy_only_violations",
     "success",
     "max_travel_dist",
+    "total_travel_dist",
     "mean_travel_dist",
     "steps_to_95_coverage",
+    "steps_to_99_coverage",
     "steps_to_full_merge",
     "overlap_ratio",
+    "target_overlap_rate_pct",
     "bits_per_step",
     "total_bits",
+    "total_comm_mb",
+    "high_bw_sync_pair_steps",
     "llm_calls",
     "llm_success_calls",
     "llm_fallback_calls",
@@ -152,18 +227,29 @@ SUMMARY_METRIC_KEYS: Tuple[str, ...] = (
     "mean_ind_explored_rate",
     "min_ind_explored_rate",
     "all_merged_success_rate",
+    "merged_95_success",
+    "merged_99_success",
     "mission_compliance_rate",
     "max_travel_dist",
+    "total_travel_dist",
     "mean_travel_dist",
+    "steps",
     "steps_to_95_coverage",
+    "steps_to_99_coverage",
     "steps_to_full_merge",
     "overlap_ratio",
+    "target_overlap_rate_pct",
     "bits_per_step",
+    "total_comm_mb",
+    "high_bw_sync_pair_steps",
     "llm_calls",
     "blocking_wait_ratio",
     "async_llm_compute_ratio",
+    "reconnect_events",
     "rdv_switch_events",
     "closure_rdv_events",
+    "event_a_triggers",
+    "event_b_triggers",
 )
 
 
@@ -171,38 +257,43 @@ SUMMARY_METRIC_KEYS: Tuple[str, ...] = (
 # Held-Out ProcTHOR-10K Scenario Suite Builder
 # ---------------------------------------------------------------------------
 
-_PROCTHOR_POOL_CACHE: Dict[Tuple[str, int], List[ProcTHORBuilding]] = {}
+_PROCTHOR_POOL_CACHE: Dict[Tuple[str, int, int], List[ProcTHORBuilding]] = {}
 _PROCTHOR_BY_ID: Dict[Tuple[str, str], ProcTHORBuilding] = {}
 
 
-def _get_cached_procthor_pool(split: str, min_rooms: int = 6) -> List[ProcTHORBuilding]:
-    key = (str(split), int(min_rooms))
+def _get_cached_procthor_pool(
+    split: str,
+    min_rooms: int = 6,
+    limit: int = 180,
+) -> List[ProcTHORBuilding]:
+    key = (str(split), int(min_rooms), int(limit))
     if key not in _PROCTHOR_POOL_CACHE:
-        pool = load_procthor_pool(split=str(split), min_rooms=int(min_rooms), limit=64)
+        pool = load_procthor_pool(split=str(split), min_rooms=int(min_rooms), limit=int(limit))
         _PROCTHOR_POOL_CACHE[key] = pool
         for b in pool:
             _PROCTHOR_BY_ID[(str(b.split), str(b.house_id))] = b
     return _PROCTHOR_POOL_CACHE[key]
 
 
-def _resolve_procthor_building(split: str, house_id: str) -> ProcTHORBuilding:
+def _resolve_procthor_building(split: str, house_id: str, limit: int = 180) -> ProcTHORBuilding:
     key = (str(split), str(house_id))
     if key not in _PROCTHOR_BY_ID:
-        _get_cached_procthor_pool(split=str(split), min_rooms=6)
+        _get_cached_procthor_pool(split=str(split), min_rooms=6, limit=limit)
     if key not in _PROCTHOR_BY_ID:
-        _get_cached_procthor_pool(split=str(split), min_rooms=4)
+        _get_cached_procthor_pool(split=str(split), min_rooms=4, limit=limit)
     return _PROCTHOR_BY_ID[key]
 
 
-def build_eval_scenarios(n_seeds: int = 6, base_seed: int = 4200) -> List[Dict[str, Any]]:
+def build_eval_scenarios(n_seeds: int = 30, base_seed: int = 4200) -> List[Dict[str, Any]]:
     """Build balanced held-out ProcTHOR-10K scenarios (val + test, min_rooms >= 6).
 
-    Selects multi-room houses filtered for healthy navigable free area (>= 0.40),
+    Selects distinct multi-room houses filtered for healthy navigable free area (>= 0.40),
     balanced across 800x800 (5 heterogeneous robots, max_steps=360) and 500x500
     (4 heterogeneous robots, max_steps=260), paired cleanly with Directives A/B/C.
     """
-    val_pool = _get_cached_procthor_pool("val", min_rooms=6)
-    test_pool = _get_cached_procthor_pool("test", min_rooms=6)
+    pool_limit = 64 if int(n_seeds) <= 12 else max(180, int(n_seeds) * 5)
+    val_pool = _get_cached_procthor_pool("val", min_rooms=6, limit=pool_limit)
+    test_pool = _get_cached_procthor_pool("test", min_rooms=6, limit=pool_limit)
 
     def _free_ratio(b: ProcTHORBuilding) -> float:
         return float(np.count_nonzero(b.occupancy > 150)) / float(max(1, b.map_h * b.map_w))
@@ -288,6 +379,7 @@ class ReflectionManagerEnvAdapter:
         self,
         enable_event_a: bool = True,
         enable_event_b: bool = True,
+        enable_memory: bool = True,
         window_size: int = 10,
         i_min: float = 0.35,
         tom_error_threshold: float = 0.3,
@@ -300,6 +392,7 @@ class ReflectionManagerEnvAdapter:
             tom_error_threshold=tom_error_threshold,
             enabled_event_a=enable_event_a,
             enabled_event_b=enable_event_b,
+            enable_memory=enable_memory,
         )
         self.is_periodic_only = (not bool(enable_event_a)) and (not bool(enable_event_b))
         self._env: Optional[FastSlowEnv] = None
@@ -910,6 +1003,7 @@ def run_ir2_episode(
     ir2_checkpoint_path: str,
     greedy: bool = True,
     record_history: bool = False,
+    done_explored_thresh: float = 0.95,
 ) -> Dict[str, Any]:
     """Run native IR2 PolicyNet(6, 128) under identical ProcTHOR physics & strict closure."""
     import test_parameter as tp  # noqa: F401
@@ -925,7 +1019,12 @@ def run_ir2_episode(
 
     building: Optional[ProcTHORBuilding] = scenario.get("building")
     if building is None and scenario.get("building_split") and scenario.get("house_id"):
-        building = _resolve_procthor_building(str(scenario["building_split"]), str(scenario["house_id"]))
+        building = _resolve_procthor_building(
+            str(scenario["building_split"]),
+            str(scenario["house_id"]),
+            limit=int(scenario.get("pool_limit", 180)),
+        )
+    eff_done_thresh = float(done_explored_thresh)
 
     roles = tuple(scenario.get("team_roles") or get_default_team_roles(n_agent))
     role_specs = [get_role_spec(r) for r in roles]
@@ -1074,7 +1173,7 @@ def run_ir2_episode(
         def check_done(self):
             total_free = max(1, int(np.count_nonzero(self.ground_truth == 255)))
             for idx in range(self.n_agent):
-                if float(np.count_nonzero(self.all_robot_belief[idx][idx] == 255)) / float(total_free) < 0.95:
+                if float(np.count_nonzero(self.all_robot_belief[idx][idx] == 255)) / float(total_free) < eff_done_thresh:
                     return False
             return True
 
@@ -1281,6 +1380,7 @@ def run_ir2_episode(
         return (node_in_t, edge_in_t, cur_idx_t, None, edge_pad_t, edge_mask_t), True
 
     steps_to_95: Optional[int] = None
+    steps_to_99: Optional[int] = None
     steps_to_full_merge: Optional[int] = None
     steps_taken = 0
     reconnect_events = 0
@@ -1292,7 +1392,9 @@ def run_ir2_episode(
     ]
     if init_team >= 0.95:
         steps_to_95 = 0
-    if init_ind and min(init_ind) >= 0.95:
+    if init_team >= 0.99:
+        steps_to_99 = 0
+    if init_ind and min(init_ind) >= eff_done_thresh:
         steps_to_full_merge = 0
 
     for step_idx in range(max_steps):
@@ -1440,10 +1542,12 @@ def run_ir2_episode(
         min_ind_step = float(min(ind_rates_step)) if ind_rates_step else 0.0
         if steps_to_95 is None and team_explored >= 0.95:
             steps_to_95 = steps_taken
-        if steps_to_full_merge is None and min_ind_step >= 0.95:
+        if steps_to_99 is None and team_explored >= 0.99:
+            steps_to_99 = steps_taken
+        if steps_to_full_merge is None and min_ind_step >= eff_done_thresh:
             steps_to_full_merge = steps_taken
 
-        if astar_failed or min_ind_step >= 0.95 or env.check_done():
+        if astar_failed or min_ind_step >= eff_done_thresh or env.check_done():
             break
 
     wall_s = time.perf_counter() - t0
@@ -1453,12 +1557,15 @@ def run_ir2_episode(
         for i in range(n_agent)
     ]
     min_ind_rate = float(min(ind_rates)) if ind_rates else 0.0
-    all_merged_ok = bool(min_ind_rate >= 0.95)
+    all_merged_ok = bool(min_ind_rate >= eff_done_thresh)
     mission_compliance = float(max(0.0, 1.0 - float(scout_heavy_only_violations) / float(max(1, steps_taken))))
     sum_self = sum(int(np.count_nonzero(b == 255)) for b in self_only_beliefs)
     union_cnt = max(1, int(np.count_nonzero(team_union_belief == 255)))
     overlap_ratio = float(max(0, sum_self - union_cnt)) / float(union_cnt)
     travel_dists = [float(r.travel_dist) for r in robot_list]
+    total_bits = int(comm_channel.get_total_bits())
+    total_comm_mb = float(total_bits) / (8.0 * 1024.0 * 1024.0)
+    high_bw_pair_steps = int(comm_channel.get_total_high_bw_pair_steps())
 
     metrics = {
         "steps": int(steps_taken),
@@ -1469,17 +1576,24 @@ def run_ir2_episode(
         "mean_ind_explored_rate": float(np.mean(ind_rates)),
         "min_ind_explored_rate": float(min_ind_rate),
         "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
+        "merged_95_success": bool(min_ind_rate >= 0.95),
+        "merged_99_success": bool(min_ind_rate >= 0.99),
         "mission_compliance_rate": float(mission_compliance),
         "scout_heavy_only_violations": int(scout_heavy_only_violations),
         "scout_bonus_moves": int(scout_bonus_moves),
         "success": all_merged_ok,
         "max_travel_dist": float(max(travel_dists)) if travel_dists else 0.0,
+        "total_travel_dist": float(sum(travel_dists)) if travel_dists else 0.0,
         "mean_travel_dist": float(np.mean(travel_dists)) if travel_dists else 0.0,
         "steps_to_95_coverage": int(steps_to_95) if steps_to_95 is not None else int(max_steps),
+        "steps_to_99_coverage": int(steps_to_99) if steps_to_99 is not None else int(max_steps),
         "steps_to_full_merge": int(steps_to_full_merge) if steps_to_full_merge is not None else int(max_steps),
         "overlap_ratio": float(overlap_ratio),
+        "target_overlap_rate_pct": float("nan"),
         "bits_per_step": float(comm_channel.get_mean_bits_per_step()),
-        "total_bits": int(comm_channel.get_total_bits()),
+        "total_bits": total_bits,
+        "total_comm_mb": float(total_comm_mb),
+        "high_bw_sync_pair_steps": high_bw_pair_steps,
         "llm_calls": 0,
         "llm_success_calls": 0,
         "llm_fallback_calls": 0,
@@ -1590,6 +1704,30 @@ def _extract_rdv_events(env: FastSlowEnv, trajectories: List[List[Tuple[float, f
     return rdv_events
 
 
+def _sanitize_json_obj(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return None if not math.isfinite(obj) else obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+def _parse_metric_float(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return (1.0 if raw else 0.0) if isinstance(raw, bool) else None
+    s = str(raw).strip()
+    if not s or s.upper() == "N/A" or s.lower() == "nan":
+        return None
+    if s.lower() == "true":
+        return 1.0
+    if s.lower() == "false":
+        return 0.0
+    v = float(s)
+    return v if math.isfinite(v) else None
+
+
 def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Process worker executing a batch of Fast-Slow / LLM / IR2 episodes."""
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -1605,6 +1743,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     api_key = worker_cfg.get("api_key") or ""
     use_guided_json = bool(worker_cfg.get("use_guided_json", True))
     greedy = bool(worker_cfg["greedy"])
+    done_thresh = float(worker_cfg.get("done_thresh", 0.99))
+    pool_limit = int(worker_cfg.get("pool_limit", 180))
     showcase_targets = worker_cfg.get("showcase_targets")
     if showcase_targets is None and worker_cfg.get("showcase_target") is not None:
         showcase_targets = {tuple(worker_cfg["showcase_target"])}
@@ -1614,13 +1754,13 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     policy_net = None if config_name == "IR2" else _load_fs_policy(fs_ckpt)
     llm_planner: Optional[LLMSlowPlanner] = None
     refl_mgr: Optional[ReflectionManager] = None
+    llm_spec = LLM_ABLATION_SPECS.get(config_name)
 
-    if config_name in ("Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"):
-        is_passive = config_name == "Passive-Sync"
-        is_ablated = config_name == "w/o Forecast & Mode-Mod"
+    if llm_spec is not None:
         refl_mgr = ReflectionManager(
-            enabled_event_a=True,
-            enabled_event_b=(not is_ablated),
+            enabled_event_a=bool(llm_spec["enable_event_a"]),
+            enabled_event_b=bool(llm_spec["enable_event_b"]),
+            enable_memory=bool(llm_spec["enable_memory"]),
         )
         llm_planner = LLMSlowPlanner(
             base_url=vllm_url,
@@ -1628,9 +1768,9 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             timeout_sec=45.0,
             temperature=0.0,
             max_tokens=420,
-            allow_rendezvous=(not is_passive),
-            allow_closure_rdv=(not is_passive),
-            use_forecast_mode_mod=(not is_ablated),
+            allow_rendezvous=bool(llm_spec["allow_rendezvous"]),
+            allow_closure_rdv=bool(llm_spec["allow_closure_rdv"]),
+            use_forecast_mode_mod=bool(llm_spec["use_forecast_mode_mod"]),
             use_guided_json=use_guided_json,
             api_key=api_key or None,
             enable_tom_packet=True,
@@ -1641,10 +1781,12 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
         for task in task_batch:
             regime = task["regime"]
             scenario = dict(task["scenario"])
+            scenario["pool_limit"] = pool_limit
             if scenario.get("building") is None and scenario.get("building_split") and scenario.get("house_id"):
                 scenario["building"] = _resolve_procthor_building(
                     str(scenario["building_split"]),
                     str(scenario["house_id"]),
+                    limit=pool_limit,
                 )
 
             is_showcase = (
@@ -1659,6 +1801,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     ir2_checkpoint_path=ir2_ckpt,
                     greedy=greedy,
                     record_history=is_showcase,
+                    done_explored_thresh=done_thresh,
                 )
                 raw_row = {
                     "config": config_name,
@@ -1693,36 +1836,29 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
 
             building = scenario["building"]
             roles = list(scenario["team_roles"])
+            fs_cfg = FSConfig.for_regime(
+                regime=regime,
+                enable_narrowband=True,
+                enable_ddcl=True,
+                packet_bits=32,
+                enable_surprise_gate=True,
+            )
             if config_name == "Heuristic-FS":
-                fs_cfg = FSConfig.for_regime(
-                    regime=regime,
-                    enable_narrowband=True,
-                    enable_ddcl=True,
-                    packet_bits=32,
-                    enable_surprise_gate=True,
-                )
                 slow_planner: Any = HeuristicSlowPlanner(rng_seed=int(scenario["seed"]))
                 ep_refl: Any = None
                 directive_arg: Optional[str] = None
                 en_rdv = True
                 en_refl = False
             else:
-                fs_cfg = FSConfig.for_regime(
-                    regime=regime,
-                    enable_narrowband=True,
-                    enable_ddcl=True,
-                    packet_bits=32,
-                    enable_surprise_gate=True,
-                )
-                fs_cfg.llm.plan_interval_max = 18
-                assert llm_planner is not None and refl_mgr is not None
+                assert llm_spec is not None and llm_planner is not None and refl_mgr is not None
+                fs_cfg.llm.plan_interval_max = int(llm_spec["plan_interval_max"])
                 llm_planner.reset()
                 refl_mgr.reset()
                 slow_planner = llm_planner
                 ep_refl = refl_mgr
                 directive_arg = str(scenario["mission_directive"])
-                en_rdv = config_name != "Passive-Sync"
-                en_refl = True
+                en_rdv = bool(llm_spec["allow_rendezvous"])
+                en_refl = bool(llm_spec["enable_reconnect_refl"])
 
             env = FastSlowEnv(
                 n_agent=int(scenario["n_agent"]),
@@ -1743,7 +1879,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 enable_ddcl=bool(fs_cfg.comm.enable_ddcl),
                 enable_surprise_comm=bool(fs_cfg.comm.enable_surprise_gate),
                 packet_bits=32,
-                done_explored_thresh=0.95,
+                done_explored_thresh=done_thresh,
                 topo_update_interval=5,
                 record_history=is_showcase,
             )
@@ -1784,16 +1920,23 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "mean_ind_explored_rate": float(m["mean_ind_explored_rate"]),
                 "min_ind_explored_rate": float(m["min_ind_explored_rate"]),
                 "all_merged_success_rate": float(m["all_merged_success_rate"]),
+                "merged_95_success": bool(m["merged_95_success"]),
+                "merged_99_success": bool(m["merged_99_success"]),
                 "mission_compliance_rate": float(m["mission_compliance_rate"]),
                 "scout_heavy_only_violations": int(m["scout_heavy_only_violations"]),
                 "success": bool(m["success"]),
                 "max_travel_dist": float(m["max_travel_dist"]),
+                "total_travel_dist": float(m["total_travel_dist"]),
                 "mean_travel_dist": float(m["mean_travel_dist"]),
                 "steps_to_95_coverage": int(m["steps_to_95_coverage"]),
+                "steps_to_99_coverage": int(m["steps_to_99_coverage"]),
                 "steps_to_full_merge": int(m["steps_to_full_merge"]),
                 "overlap_ratio": float(m["overlap_ratio"]),
+                "target_overlap_rate_pct": float(m["target_overlap_rate_pct"]),
                 "bits_per_step": float(m["bits_per_step"]),
                 "total_bits": int(m["total_bits"]),
+                "total_comm_mb": float(m["total_comm_mb"]),
+                "high_bw_sync_pair_steps": int(m["high_bw_sync_pair_steps"]),
                 "llm_calls": int(m["llm_calls"]),
                 "llm_success_calls": int(llm_planner.llm_success_calls) if llm_planner is not None else 0,
                 "llm_fallback_calls": int(llm_planner.llm_fallback_calls) if llm_planner is not None else 0,
@@ -1851,8 +1994,9 @@ def aggregate_summary(
     episode_rows: List[Dict[str, Any]],
     configs: Sequence[str],
     regimes: Sequence[str],
+    done_thresh: float = 0.99,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Compute Mean ± Std and Degradation Rate (%) for all config x regime cells."""
+    """Compute Mean ± Std, X/N counts, and Degradation Rate (%) for all config x regime cells."""
     grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for r in episode_rows:
         grouped.setdefault((r["config"], r["regime"]), []).append(r)
@@ -1879,6 +2023,7 @@ def aggregate_summary(
     summary_json: Dict[str, Any] = {
         "configs": list(configs),
         "regimes": list(regimes),
+        "done_thresh": float(done_thresh),
         "cells": {},
         "total_episodes": len(episode_rows),
     }
@@ -1890,25 +2035,57 @@ def aggregate_summary(
             if not rows:
                 continue
 
+            n_ep = len(rows)
+            succ_cnt = sum(1 for x in rows if str(x["success"]).lower() == "true" or x["success"] is True)
+            m95_cnt = sum(
+                1 for x in rows
+                if (_parse_metric_float(x.get("merged_95_success")) or 0.0) >= 0.5
+                or float(x.get("min_ind_explored_rate", 0.0)) >= 0.95
+            )
+            m99_cnt = sum(
+                1 for x in rows
+                if (_parse_metric_float(x.get("merged_99_success")) or 0.0) >= 0.5
+                or float(x.get("min_ind_explored_rate", 0.0)) >= 0.99
+            )
+            sr = float(succ_cnt) / float(n_ep)
+
             cell_json: Dict[str, Any] = {
-                "n_episodes": len(rows),
-                "success_rate": float(np.mean([1.0 if str(x["success"]).lower() == "true" or x["success"] is True else 0.0 for x in rows])),
+                "n_episodes": n_ep,
+                "full_merge_count": succ_cnt,
+                "full_merge_fraction": f"{succ_cnt}/{n_ep}",
+                "merged_95_count": m95_cnt,
+                "merged_95_fraction": f"{m95_cnt}/{n_ep}",
+                "merged_99_count": m99_cnt,
+                "merged_99_fraction": f"{m99_cnt}/{n_ep}",
+                "success_rate": sr,
             }
             csv_row: Dict[str, Any] = {
                 "config": cfg,
                 "regime": reg,
-                "n_episodes": len(rows),
-                "success_rate": round(cell_json["success_rate"], 4),
+                "n_episodes": n_ep,
+                "full_merge_count": succ_cnt,
+                "full_merge_fraction": f"{succ_cnt}/{n_ep}",
+                "merged_95_fraction": f"{m95_cnt}/{n_ep}",
+                "merged_99_fraction": f"{m99_cnt}/{n_ep}",
+                "success_rate": round(sr, 4),
             }
 
             for k in SUMMARY_METRIC_KEYS:
-                vals = np.array([float(x[k]) for x in rows], dtype=np.float64)
-                m_val = float(np.mean(vals))
-                s_val = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
-                cell_json[k] = {"mean": m_val, "std": s_val}
-                csv_row[f"{k}_mean"] = round(m_val, 4)
-                csv_row[f"{k}_std"] = round(s_val, 4)
-                csv_row[f"{k}_mean_std"] = f"{m_val:.2f} ± {s_val:.2f}"
+                parsed = [_parse_metric_float(x.get(k)) for x in rows]
+                finite_vals = [v for v in parsed if v is not None]
+                if not finite_vals:
+                    cell_json[k] = {"mean": None, "std": None}
+                    csv_row[f"{k}_mean"] = ""
+                    csv_row[f"{k}_std"] = ""
+                    csv_row[f"{k}_mean_std"] = "N/A"
+                else:
+                    vals = np.array(finite_vals, dtype=np.float64)
+                    m_val = float(np.mean(vals))
+                    s_val = float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+                    cell_json[k] = {"mean": m_val, "std": s_val}
+                    csv_row[f"{k}_mean"] = round(m_val, 4)
+                    csv_row[f"{k}_std"] = round(s_val, 4)
+                    csv_row[f"{k}_mean_std"] = f"{m_val:.2f} ± {s_val:.2f}"
 
             base_ideal = ideal_means.get(cfg)
             if base_ideal is not None:
@@ -2028,8 +2205,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
     if not os.path.isfile(args.ir2_checkpoint):
         raise FileNotFoundError(f"IR2 checkpoint not found: {args.ir2_checkpoint}")
 
-    llm_configs = {"Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"}
+    llm_configs = set(LLM_ABLATION_SPECS.keys())
     needs_llm = any(c in llm_configs for c in configs)
+    pool_limit = 64 if int(args.seeds) <= 12 else max(180, int(args.seeds) * 5)
     api_key = (
         os.environ.get(args.api_key_env, "")
         or os.environ.get("LLM_API_KEY", "")
@@ -2111,6 +2289,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
                 "api_key": api_key,
                 "use_guided_json": (not args.no_guided_json),
                 "greedy": args.greedy,
+                "done_thresh": float(args.done_thresh),
+                "pool_limit": int(pool_limit),
                 "showcase_targets": showcase_targets,
             }
 
@@ -2246,7 +2426,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             }
         np.savez_compressed(sc_npz_path, **npz_payload)
         with open(sc_json_path, "w", encoding="utf-8") as jf:
-            json.dump(json_payload, jf, indent=2)
+            json.dump(_sanitize_json_obj(json_payload), jf, indent=2, allow_nan=False)
         print(f"[eval_comm_stress] Saved Fig 4 showcase -> {sc_json_path} & {sc_npz_path}", flush=True)
 
     present_cfgs = [c for c in ALL_CONFIGS if any(r["config"] == c for r in all_episode_rows)]
@@ -2262,6 +2442,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
         all_episode_rows,
         configs=present_cfgs or configs,
         regimes=present_regs or regimes,
+        done_thresh=float(args.done_thresh),
     )
     summary_csv_path = os.path.join(args.output_dir, "eval_summary.csv")
     summary_json_path = os.path.join(args.output_dir, "eval_summary.json")
@@ -2273,7 +2454,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
             sw.writeheader()
             sw.writerows(summary_rows)
     with open(summary_json_path, "w", encoding="utf-8") as sjf:
-        json.dump(summary_json, sjf, indent=2)
+        json.dump(_sanitize_json_obj(summary_json), sjf, indent=2, allow_nan=False)
 
     total_wall = time.perf_counter() - t0_all
     print(f"\n[eval_comm_stress] COMPLETE in {total_wall:.1f}s -> {summary_csv_path} & {summary_json_path}", flush=True)
@@ -2281,8 +2462,9 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="ProcTHOR Communication Stress Evaluation & Ablations.")
-    parser.add_argument("--seeds", type=int, default=6)
+    parser.add_argument("--seeds", type=int, default=30)
     parser.add_argument("--base-seed", type=int, default=4200)
+    parser.add_argument("--done-thresh", type=float, default=0.99, help="Strict per-robot merged coverage threshold.")
     parser.add_argument("--configs", nargs="+", default=list(ALL_CONFIGS))
     parser.add_argument("--regimes", nargs="+", default=list(ALL_REGIMES))
     parser.add_argument("--vllm-url", type=str, default="http://127.0.0.1:8000/v1")
@@ -2299,8 +2481,8 @@ def main() -> None:
         type=str,
         default=os.path.join(_PROJECT_ROOT, "model", "stage2", "checkpoint.pth"),
     )
-    parser.add_argument("--workers-fast", type=int, default=4)
-    parser.add_argument("--workers-llm", type=int, default=3)
+    parser.add_argument("--workers-fast", type=int, default=16)
+    parser.add_argument("--workers-llm", type=int, default=12)
     parser.add_argument("--output-dir", type=str, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--stochastic", action="store_true", help="Sample actions stochastically instead of greedy argmax.")
     parser.add_argument("--skip-llm-healthcheck", action="store_true")

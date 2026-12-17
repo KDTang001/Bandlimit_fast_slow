@@ -1918,6 +1918,176 @@ def test_run_episode_high_bw_merge_closure_propagates_terminal_bonus_and_done():
     assert all(float(r.item()) >= 37.0 for r in buf_sh[9]), f"Missing custom shaper bonus in buffer[9]: {[r.item() for r in buf_sh[9]]}"
 
 
+def test_task8_extended_metrics_and_reflection_enable_memory_flag():
+    """Verify ReflectionManager(enable_memory=False), FastSlowEnv extended stats, and aggregate_summary NaN safety."""
+    import json
+    import math
+    from env.fs_env import FastSlowEnv
+    from planner.reflection_manager import ReflectionManager
+    from planner.mock_slow_planner import SlowPlan
+    from train_and_eval.eval_comm_stress import aggregate_summary
+
+    # 1. ReflectionManager with enable_memory=False: Event A replan still triggers, memory queue stays empty
+    rm_nomem = ReflectionManager(
+        window_size=3,
+        i_min=0.35,
+        d_progress_min=8.0,
+        enabled_event_a=True,
+        enabled_event_b=False,
+        enable_memory=False,
+    )
+    rm_nomem.notify_plan_adopted(step=0, target_cid=1, robot_id=0)
+    ev_a = None
+    for st_i in range(1, 5):
+        ev_a = rm_nomem.update_step(
+            step=st_i,
+            delta_free=0.0,
+            target_community_id=1,
+            target_frontier_count=5,
+            geo_dist_to_target=100.0,
+            robot_id=0,
+        )
+        if ev_a.triggered:
+            break
+    assert ev_a is not None and ev_a.triggered is True and ev_a.force_replan is True
+    assert ev_a.memory_entry is None
+    assert rm_nomem.event_a_triggers == 1
+    assert rm_nomem.get_memories(0) == []
+    assert rm_nomem.get_divergence_log(0) == []
+
+    # 2. FastSlowEnv target_overlap_rate_pct, total_travel_dist, total_comm_mb, high_bw_sync_pair_steps
+    gt = np.full((180, 180), 255, dtype=np.uint8)
+    gt[0:4, :] = 1
+    gt[-4:, :] = 1
+    gt[:, 0:4] = 1
+    gt[:, -4:] = 1
+    env = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt,
+        start_position=(45, 90),
+        team_roles=("HEAVY", "HEAVY"),
+        regime="range_25m",
+        max_steps=6,
+        seed=71,
+        done_explored_thresh=0.99,
+        enable_lipschitz_portal=False,
+    )
+    # Same region target (< overlap radius)
+    env.current_plans[0] = SlowPlan(
+        mode="EXPLORE", target_sequence=[], rendezvous_hub=None, predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False, reason_summary="p0", macro_path=[(60.0, 60.0)], created_step=0,
+    )
+    env.current_plans[1] = SlowPlan(
+        mode="EXPLORE", target_sequence=[], rendezvous_hub=None, predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False, reason_summary="p1", macro_path=[(75.0, 60.0)], created_step=0,
+    )
+    env._record_step_target_overlap()
+    # Far apart targets (> overlap radius = 80 px on 180x180)
+    env.current_plans[1].macro_path = [(170.0, 170.0)]
+    env._record_step_target_overlap()
+    m_pre = env.get_episode_metrics()
+    assert abs(m_pre["target_overlap_rate_pct"] - 50.0) < 1e-6
+    env.prepare_step_observations()
+    env.step([0, 0])
+    m = env.get_episode_metrics()
+    assert m["total_travel_dist"] >= m["max_travel_dist"] >= 0.0
+    assert m["total_comm_mb"] >= 0.0
+    assert m["high_bw_sync_pair_steps"] >= 1
+    assert "steps_to_99_coverage" in m and "merged_95_success" in m and "merged_99_success" in m
+
+    # 3. aggregate_summary NaN/N/A handling and JSON allow_nan=False compliance
+    dummy_rows = [
+        {
+            "config": "IR2",
+            "regime": "ideal",
+            "seed_idx": 0,
+            "success": True,
+            "explored_rate": 0.995,
+            "team_union_explored_rate": 0.995,
+            "mean_ind_explored_rate": 0.995,
+            "min_ind_explored_rate": 0.995,
+            "all_merged_success_rate": 1.0,
+            "merged_95_success": True,
+            "merged_99_success": True,
+            "mission_compliance_rate": 1.0,
+            "max_travel_dist": 1200.0,
+            "total_travel_dist": 4000.0,
+            "mean_travel_dist": 1000.0,
+            "steps": 40,
+            "steps_to_95_coverage": 30,
+            "steps_to_99_coverage": 40,
+            "steps_to_full_merge": 40,
+            "overlap_ratio": 1.5,
+            "target_overlap_rate_pct": float("nan"),
+            "bits_per_step": 100000.0,
+            "total_comm_mb": 0.48,
+            "high_bw_sync_pair_steps": 120,
+            "llm_calls": 0,
+            "blocking_wait_ratio": 0.0,
+            "async_llm_compute_ratio": 0.0,
+            "reconnect_events": 0,
+            "rdv_switch_events": 0,
+            "closure_rdv_events": 0,
+            "event_a_triggers": 0,
+            "event_b_triggers": 0,
+        }
+    ]
+    s_rows, s_json = aggregate_summary(dummy_rows, configs=["IR2"], regimes=["ideal"], done_thresh=0.99)
+    assert len(s_rows) == 1
+    assert s_rows[0]["full_merge_fraction"] == "1/1"
+    assert s_rows[0]["target_overlap_rate_pct_mean_std"] == "N/A"
+    assert s_json["cells"]["IR2"]["ideal"]["target_overlap_rate_pct"]["mean"] is None
+    assert math.isclose(s_json["done_thresh"], 0.99)
+    json.dumps(s_json, allow_nan=False)
+
+    # 4. LLMSlowPlanner retired-future accounting when a done-but-unpolled future is replaced
+    from planner.llm_slow_planner import LLMSlowPlanner
+    from env.topo_community import CommunityGraph, CommunityNode
+
+    pl_ret = LLMSlowPlanner()
+    try:
+        cg_ret = CommunityGraph(
+            nodes={
+                0: CommunityNode(0, np.array([50.0, 50.0]), [(50, 50)], 100.0, 4, 4.0, 0.2, False, 0, "CORRIDOR", 2, 0.1, False, False, 2, 20.0),
+                1: CommunityNode(1, np.array([150.0, 50.0]), [(150, 50)], 100.0, 6, 6.0, 0.0, False, 0, "BEDROOM", 1, 0.2, False, False, 0, 20.0),
+            },
+            adj={0: {1: 100.0}, 1: {0: 100.0}},
+            node_to_cid={(50, 50): 0, (150, 50): 1},
+        )
+        call_idx = 0
+
+        async def _fast_fake_call(**kwargs):
+            nonlocal call_idx
+            call_idx += 1
+            return {
+                "raw_plan": pl_ret._fallback_heuristic_plan(
+                    kwargs["self_state"], kwargs["community_graph"], kwargs["teammate_beliefs"]
+                ),
+                "latency": 0.01,
+                "prompt_tokens": 750,
+                "completion_tokens": 20,
+                "used_fallback": False,
+                "error_message": "",
+                "raw_response_text": "{}",
+            }
+
+        pl_ret._async_call_vllm = _fast_fake_call  # type: ignore[method-assign]
+        st_ret = {"robot_id": 0, "curr_cid": 0, "own_pos": (50.0, 50.0), "step": 1}
+        pl_ret.submit_plan_request(st_ret, cg_ret)
+        # Wait until future finishes WITHOUT polling, then submit a 2nd request overwriting _inflight[0]
+        import time as _time
+        for _ in range(100):
+            if not pl_ret.is_request_pending(0):
+                break
+            _time.sleep(0.01)
+        pl_ret.submit_plan_request(st_ret, cg_ret)
+        pl_ret.drain_inflight_outcomes()
+        assert pl_ret.llm_success_calls == 2 and pl_ret.llm_fallback_calls == 0
+    finally:
+        pl_ret.close()
+
+
+
 
 
 

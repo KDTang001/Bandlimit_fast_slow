@@ -2,8 +2,10 @@
   "configs": [
     "IR2",
     "Heuristic-FS",
+    "Fixed-30 LLM",
     "Passive-Sync",
-    "w/o Forecast & Mode-Mod",
+    "w/o MI (Event A)",
+    "w/o Reflection (m)",
     "Ours"
   ],
   "regimes": [
@@ -12,28 +14,43 @@
     "range_12m_drop50",
     "range_8m_blackout30"
   ],
+  "done_thresh": 0.99,
   "cells": {
     "IR2": {
       "ideal": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.958948396067736,
-          "std": 0.0026645475588600994
+          "mean": 0.9921910842478824,
+          "std": 0.0017693112391944724
         },
         "team_union_explored_rate": {
-          "mean": 0.958948396067736,
-          "std": 0.0026645475588600994
+          "mean": 0.9921910842478824,
+          "std": 0.0017693112391944724
         },
         "mean_ind_explored_rate": {
-          "mean": 0.958903214407902,
-          "std": 0.0026310124062027883
+          "mean": 0.9920837318141373,
+          "std": 0.001803904218601016
         },
         "min_ind_explored_rate": {
-          "mean": 0.958903214407902,
-          "std": 0.0026310124062027883
+          "mean": 0.9920837318141373,
+          "std": 0.0018039042186010178
         },
         "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -42,28 +59,52 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 2301.9693524208337,
-          "std": 786.8243641297623
+          "mean": 3457.2219884825104,
+          "std": 1246.3030933837529
+        },
+        "total_travel_dist": {
+          "mean": 13333.562305526055,
+          "std": 6317.399746312239
         },
         "mean_travel_dist": {
-          "mean": 1972.188714004503,
-          "std": 701.2420892130943
+          "mean": 2861.392647647568,
+          "std": 1111.686179442874
+        },
+        "steps": {
+          "mean": 36.36666666666667,
+          "std": 9.929000829452296
         },
         "steps_to_95_coverage": {
-          "mean": 27.0,
-          "std": 5.403702434442518
+          "mean": 29.033333333333335,
+          "std": 9.015248895270622
+        },
+        "steps_to_99_coverage": {
+          "mean": 36.36666666666667,
+          "std": 9.929000829452296
         },
         "steps_to_full_merge": {
-          "mean": 27.0,
-          "std": 5.403702434442518
+          "mean": 36.36666666666667,
+          "std": 9.929000829452296
         },
         "overlap_ratio": {
-          "mean": 1.7606888196624488,
-          "std": 0.33425535896708897
+          "mean": 1.9237042296241085,
+          "std": 0.31985229863935627
+        },
+        "target_overlap_rate_pct": {
+          "mean": null,
+          "std": null
         },
         "bits_per_step": {
-          "mean": 874973.9340329835,
-          "std": 429711.20549892663
+          "mean": 725899.862935385,
+          "std": 354350.40968669055
+        },
+        "total_comm_mb": {
+          "mean": 3.3996790568033854,
+          "std": 2.176600935691694
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 305.93333333333334,
+          "std": 145.38176457611308
         },
         "llm_calls": {
           "mean": 0.0,
@@ -77,11 +118,23 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
         },
         "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
           "mean": 0.0,
           "std": 0.0
         },
@@ -99,25 +152,39 @@
         }
       },
       "range_25m": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.978690001732048,
-          "std": 0.013256497695271348
+          "mean": 0.9931125159085816,
+          "std": 0.0017156127561018504
         },
         "team_union_explored_rate": {
-          "mean": 0.978690001732048,
-          "std": 0.013256497695271348
+          "mean": 0.9931125159085816,
+          "std": 0.0017156127561018504
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9774758057225142,
-          "std": 0.013950723848618176
+          "mean": 0.9928271585983821,
+          "std": 0.00168771825460977
         },
         "min_ind_explored_rate": {
-          "mean": 0.9756449621104544,
-          "std": 0.01615837543996735
+          "mean": 0.992694641997694,
+          "std": 0.0016836055939940214
         },
         "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -126,28 +193,52 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 3574.7259989314553,
-          "std": 1511.9370240481207
+          "mean": 4580.5259488345455,
+          "std": 1888.758798988639
+        },
+        "total_travel_dist": {
+          "mean": 18006.909459665498,
+          "std": 8914.674721971885
         },
         "mean_travel_dist": {
-          "mean": 2878.4507852767224,
-          "std": 1402.7496318342464
+          "mean": 3860.3684945230225,
+          "std": 1614.6659285028632
+        },
+        "steps": {
+          "mean": 50.166666666666664,
+          "std": 16.404548009692277
         },
         "steps_to_95_coverage": {
-          "mean": 33.166666666666664,
-          "std": 8.635199283552561
+          "mean": 35.2,
+          "std": 11.366617790706258
+        },
+        "steps_to_99_coverage": {
+          "mean": 45.166666666666664,
+          "std": 13.009501390782876
         },
         "steps_to_full_merge": {
-          "mean": 39.666666666666664,
-          "std": 13.822686666009133
+          "mean": 50.166666666666664,
+          "std": 16.404548009692277
         },
         "overlap_ratio": {
-          "mean": 2.2121955445427655,
-          "std": 0.24406851673831909
+          "mean": 2.2854218757245017,
+          "std": 0.30458549820794817
+        },
+        "target_overlap_rate_pct": {
+          "mean": null,
+          "std": null
         },
         "bits_per_step": {
-          "mean": 363777.1236269337,
-          "std": 122691.9717182085
+          "mean": 319434.51461198874,
+          "std": 159460.40705501934
+        },
+        "total_comm_mb": {
+          "mean": 1.9825900713602702,
+          "std": 1.239634418689456
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 118.23333333333333,
+          "std": 30.128098161858386
         },
         "llm_calls": {
           "mean": 0.0,
@@ -161,6 +252,10 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 71.0,
+          "std": 29.477051272543154
+        },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
@@ -169,69 +264,115 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 55.289904062890535,
-          "std": 25.148040986022767
+          "mean": 32.49151961008702,
+          "std": 22.702222763603388
         },
         "degradation_rate_steps95_pct": {
-          "mean": 22.839506172839496,
-          "std": 16.28178110788227
+          "mean": 21.239954075774975,
+          "std": 20.604421746644057
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 46.913580246913575,
-          "std": 29.400663775535396
+          "mean": 37.946837763519696,
+          "std": 22.327275396020767
         }
       },
       "range_12m_drop50": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
         "explored_rate": {
-          "mean": 0.9856367737196053,
-          "std": 0.01147534653846902
+          "mean": 0.9939211065464648,
+          "std": 0.0020149861543113106
         },
         "team_union_explored_rate": {
-          "mean": 0.9856367737196053,
-          "std": 0.01147534653846902
+          "mean": 0.9939211065464648,
+          "std": 0.0020149861543113106
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9847850272608327,
-          "std": 0.011467134015775576
+          "mean": 0.9930873397126327,
+          "std": 0.002027289508347415
         },
         "min_ind_explored_rate": {
-          "mean": 0.9834271155149832,
-          "std": 0.012116372795520039
+          "mean": 0.9923814342078986,
+          "std": 0.0020803882982242225
         },
         "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
         },
         "mission_compliance_rate": {
           "mean": 1.0,
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 4498.857930994197,
-          "std": 1513.4156399302115
+          "mean": 6744.8102909009895,
+          "std": 4103.5235652296915
+        },
+        "total_travel_dist": {
+          "mean": 26638.15683023853,
+          "std": 17390.639522742957
         },
         "mean_travel_dist": {
-          "mean": 3862.1777024898515,
-          "std": 1332.4326316501042
+          "mean": 5704.612381205148,
+          "std": 3417.101754831964
+        },
+        "steps": {
+          "mean": 86.76666666666667,
+          "std": 51.58567251859185
         },
         "steps_to_95_coverage": {
-          "mean": 54.166666666666664,
-          "std": 9.410986487434071
+          "mean": 49.93333333333333,
+          "std": 14.867073856595697
+        },
+        "steps_to_99_coverage": {
+          "mean": 68.2,
+          "std": 39.98396230214447
         },
         "steps_to_full_merge": {
-          "mean": 66.83333333333333,
-          "std": 19.84355478906606
+          "mean": 86.76666666666667,
+          "std": 51.58567251859185
         },
         "overlap_ratio": {
-          "mean": 2.5621761500437055,
-          "std": 0.37208331563096664
+          "mean": 2.537988158120663,
+          "std": 0.30149562504376226
+        },
+        "target_overlap_rate_pct": {
+          "mean": null,
+          "std": null
         },
         "bits_per_step": {
-          "mean": 185358.17056836313,
-          "std": 122296.49362185517
+          "mean": 149021.19149109095,
+          "std": 81581.41114757952
+        },
+        "total_comm_mb": {
+          "mean": 1.452581532796224,
+          "std": 0.9871395600153966
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 107.86666666666666,
+          "std": 33.05975085261203
         },
         "llm_calls": {
           "mean": 0.0,
@@ -245,6 +386,10 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 88.4,
+          "std": 35.874878348946694
+        },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
@@ -253,69 +398,115 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 95.43517928520797,
-          "std": 86.6723152945234
+          "mean": 95.0933527951299,
+          "std": 80.91160055552496
         },
         "degradation_rate_steps95_pct": {
-          "mean": 100.61728395061726,
-          "std": 62.19243132952242
+          "mean": 71.98622273249137,
+          "std": 45.69338415010417
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 147.53086419753086,
-          "std": 132.2603856525201
+          "mean": 138.58845096241978,
+          "std": 117.25429337317378
         }
       },
       "range_8m_blackout30": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 27,
+        "full_merge_fraction": "27/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 27,
+        "merged_99_fraction": "27/30",
+        "success_rate": 0.9,
         "explored_rate": {
-          "mean": 0.9843554086458576,
-          "std": 0.013102379410124144
+          "mean": 0.9941819370391111,
+          "std": 0.0026238601289387113
         },
         "team_union_explored_rate": {
-          "mean": 0.9843554086458576,
-          "std": 0.013102379410124144
+          "mean": 0.9941819370391111,
+          "std": 0.0026238601289387113
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9786523197954046,
-          "std": 0.014800276025505063
+          "mean": 0.9928116288232282,
+          "std": 0.002883251586734486
         },
         "min_ind_explored_rate": {
-          "mean": 0.9715543092946964,
-          "std": 0.01732303661907507
+          "mean": 0.9910221863805287,
+          "std": 0.004487244389433068
         },
         "all_merged_success_rate": {
+          "mean": 0.9,
+          "std": 0.30512857662936466
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9,
+          "std": 0.30512857662936466
         },
         "mission_compliance_rate": {
           "mean": 1.0,
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 5098.66293423526,
-          "std": 2292.5805042433667
+          "mean": 8480.239550982917,
+          "std": 6181.199435351804
+        },
+        "total_travel_dist": {
+          "mean": 35018.45243750687,
+          "std": 28264.487111178634
         },
         "mean_travel_dist": {
-          "mean": 4209.61373320534,
-          "std": 2105.9310167891413
+          "mean": 7387.5124807869815,
+          "std": 5438.924342624845
+        },
+        "steps": {
+          "mean": 122.9,
+          "std": 81.38217630838865
         },
         "steps_to_95_coverage": {
-          "mean": 56.0,
-          "std": 17.798876369029593
+          "mean": 59.6,
+          "std": 22.805927844040596
+        },
+        "steps_to_99_coverage": {
+          "mean": 76.93333333333334,
+          "std": 24.622576314590155
         },
         "steps_to_full_merge": {
-          "mean": 68.16666666666667,
-          "std": 23.2500896055621
+          "mean": 122.9,
+          "std": 81.38217630838865
         },
         "overlap_ratio": {
-          "mean": 2.533884008153716,
-          "std": 0.47418742877298836
+          "mean": 2.742832207009637,
+          "std": 0.3531372542253565
+        },
+        "target_overlap_rate_pct": {
+          "mean": null,
+          "std": null
         },
         "bits_per_step": {
-          "mean": 109887.39966722984,
-          "std": 29672.12136684244
+          "mean": 83408.97037876524,
+          "std": 39113.75216400273
+        },
+        "total_comm_mb": {
+          "mean": 1.1322152773539225,
+          "std": 0.704819519851088
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 97.93333333333334,
+          "std": 31.018274183670073
         },
         "llm_calls": {
           "mean": 0.0,
@@ -329,6 +520,10 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 85.13333333333334,
+          "std": 38.68059598490084
+        },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
@@ -337,71 +532,117 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 121.49134734888294,
-          "std": 47.02762622379185
+          "mean": 145.29057084659976,
+          "std": 136.95460531684049
         },
         "degradation_rate_steps95_pct": {
-          "mean": 107.40740740740742,
-          "std": 52.619304667988224
+          "mean": 105.28128587830079,
+          "std": 58.31018574260687
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 152.46913580246914,
-          "std": 56.76299862342256
+          "mean": 237.9468377635197,
+          "std": 220.54961460323113
         }
       }
     },
     "Heuristic-FS": {
       "ideal": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
         "explored_rate": {
-          "mean": 0.960159229092178,
-          "std": 0.005098491605768425
+          "mean": 0.9911094881345931,
+          "std": 0.0010198737885722055
         },
         "team_union_explored_rate": {
-          "mean": 0.960159229092178,
-          "std": 0.005098491605768425
+          "mean": 0.9911094881345931,
+          "std": 0.0010198737885722055
         },
         "mean_ind_explored_rate": {
-          "mean": 0.960159229092178,
-          "std": 0.005098491605768425
+          "mean": 0.9911094881345931,
+          "std": 0.0010198737885721845
         },
         "min_ind_explored_rate": {
-          "mean": 0.960159229092178,
-          "std": 0.005098491605768425
+          "mean": 0.9911094881345931,
+          "std": 0.0010198737885722055
         },
         "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
         },
         "mission_compliance_rate": {
           "mean": 1.0,
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 2378.096192042692,
-          "std": 1501.93000779896
+          "mean": 5819.148739858708,
+          "std": 3960.3617286871695
+        },
+        "total_travel_dist": {
+          "mean": 23763.41794114793,
+          "std": 17978.940748073892
         },
         "mean_travel_dist": {
-          "mean": 2055.564029740291,
-          "std": 1303.1158212979708
+          "mean": 5022.876882217703,
+          "std": 3425.9930266731967
+        },
+        "steps": {
+          "mean": 124.26666666666667,
+          "std": 67.79733151768986
         },
         "steps_to_95_coverage": {
-          "mean": 52.5,
-          "std": 21.860924042684015
+          "mean": 60.9,
+          "std": 17.864142470516086
+        },
+        "steps_to_99_coverage": {
+          "mean": 124.26666666666667,
+          "std": 67.79733151768986
         },
         "steps_to_full_merge": {
-          "mean": 52.5,
-          "std": 21.860924042684015
+          "mean": 124.26666666666667,
+          "std": 67.79733151768986
         },
         "overlap_ratio": {
-          "mean": 1.9514838442818954,
-          "std": 0.4360040388100856
+          "mean": 2.439083254409768,
+          "std": 0.37684245008026823
+        },
+        "target_overlap_rate_pct": {
+          "mean": 85.39533182522277,
+          "std": 10.887802521876736
         },
         "bits_per_step": {
-          "mean": 476555.6318642404,
-          "std": 226105.96961426534
+          "mean": 246805.2795567085,
+          "std": 150007.61487619876
+        },
+        "total_comm_mb": {
+          "mean": 3.543986415863037,
+          "std": 2.2359704561331473
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 1073.8,
+          "std": 767.3072216614366
         },
         "llm_calls": {
           "mean": 0.0,
@@ -415,11 +656,23 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
         },
         "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
           "mean": 0.0,
           "std": 0.0
         },
@@ -437,55 +690,93 @@
         }
       },
       "range_25m": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9765205707774571,
-          "std": 0.016335470619841495
+          "mean": 0.9930186334832218,
+          "std": 0.0021406965404019446
         },
         "team_union_explored_rate": {
-          "mean": 0.9765205707774571,
-          "std": 0.016335470619841495
+          "mean": 0.9930186334832218,
+          "std": 0.0021406965404019446
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9747340151226064,
-          "std": 0.015078829334446662
+          "mean": 0.9923902955404631,
+          "std": 0.0018179785484474928
         },
         "min_ind_explored_rate": {
-          "mean": 0.9714486939713223,
-          "std": 0.013181935533435838
+          "mean": 0.9920596687441423,
+          "std": 0.0018845838830557214
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9990513767773161,
+          "std": 0.0032140882147596666
+        },
         "max_travel_dist": {
-          "mean": 4391.852294058804,
-          "std": 3383.802320074597
+          "mean": 6496.569076580767,
+          "std": 3561.399849330253
+        },
+        "total_travel_dist": {
+          "mean": 26057.903786841132,
+          "std": 16194.325507851445
         },
         "mean_travel_dist": {
-          "mean": 3736.529431498889,
-          "std": 2904.3490440588616
+          "mean": 5555.478333889661,
+          "std": 3027.0675398165013
+        },
+        "steps": {
+          "mean": 136.4,
+          "std": 57.29331669515245
         },
         "steps_to_95_coverage": {
-          "mean": 68.16666666666667,
-          "std": 41.86844476054331
+          "mean": 68.6,
+          "std": 28.484236414865173
+        },
+        "steps_to_99_coverage": {
+          "mean": 116.7,
+          "std": 47.512720619741984
         },
         "steps_to_full_merge": {
-          "mean": 89.5,
-          "std": 54.46742145539845
+          "mean": 136.4,
+          "std": 57.29331669515245
         },
         "overlap_ratio": {
-          "mean": 2.3233836773768486,
-          "std": 0.49505016073211633
+          "mean": 2.568254238617257,
+          "std": 0.36328647876734793
+        },
+        "target_overlap_rate_pct": {
+          "mean": 82.30456631621215,
+          "std": 11.328893451650382
         },
         "bits_per_step": {
-          "mean": 222387.47281702838,
-          "std": 61235.78923368427
+          "mean": 165662.51306829805,
+          "std": 98164.35138449704
+        },
+        "total_comm_mb": {
+          "mean": 2.6707863807678223,
+          "std": 1.6740464559423218
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 308.1,
+          "std": 110.77263137647749
         },
         "llm_calls": {
           "mean": 0.0,
@@ -499,77 +790,127 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 90.66666666666667,
+          "std": 45.40874390454449
+        },
         "rdv_switch_events": {
-          "mean": 14.5,
-          "std": 11.166915420114902
+          "mean": 22.933333333333334,
+          "std": 18.595389367989217
         },
         "closure_rdv_events": {
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 84.67933756230329,
-          "std": 42.840877583777115
+          "mean": 11.641227385751735,
+          "std": 44.408272268012155
         },
         "degradation_rate_steps95_pct": {
-          "mean": 29.841269841269852,
-          "std": 29.80641222837787
+          "mean": 12.643678160919533,
+          "std": 34.17714610473273
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 70.47619047619048,
-          "std": 42.47897616633595
+          "mean": 9.763948497854082,
+          "std": 43.46280822721949
         }
       },
       "range_12m_drop50": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 28,
+        "full_merge_fraction": "28/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 28,
+        "merged_99_fraction": "28/30",
+        "success_rate": 0.9333333333333333,
         "explored_rate": {
-          "mean": 0.9786169608924973,
-          "std": 0.012891832669443125
+          "mean": 0.9934356007140364,
+          "std": 0.002280390737749954
         },
         "team_union_explored_rate": {
-          "mean": 0.9786169608924973,
-          "std": 0.012891832669443125
+          "mean": 0.9934356007140364,
+          "std": 0.002280390737749954
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9760891509153796,
-          "std": 0.012537802669970292
+          "mean": 0.9925781717024357,
+          "std": 0.002256062370391639
         },
         "min_ind_explored_rate": {
-          "mean": 0.9742281045580939,
-          "std": 0.013864053526430335
+          "mean": 0.991796114472297,
+          "std": 0.002697739443648351
         },
         "all_merged_success_rate": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
         },
         "mission_compliance_rate": {
-          "mean": 1.0,
-          "std": 0.0
+          "mean": 0.9997732426303856,
+          "std": 0.0012420012641840513
         },
         "max_travel_dist": {
-          "mean": 4737.322980004744,
-          "std": 3513.82677310278
+          "mean": 7667.7984249803585,
+          "std": 4298.95103623718
+        },
+        "total_travel_dist": {
+          "mean": 30717.759482076337,
+          "std": 19472.441699383013
         },
         "mean_travel_dist": {
-          "mean": 4003.4538680823553,
-          "std": 2859.941543065793
+          "mean": 6524.421380575942,
+          "std": 3639.2661056352663
+        },
+        "steps": {
+          "mean": 167.03333333333333,
+          "std": 70.39077297160638
         },
         "steps_to_95_coverage": {
-          "mean": 73.66666666666667,
-          "std": 37.56416732295109
+          "mean": 81.1,
+          "std": 33.19571015076787
+        },
+        "steps_to_99_coverage": {
+          "mean": 135.5,
+          "std": 61.15821765067142
         },
         "steps_to_full_merge": {
-          "mean": 103.0,
-          "std": 54.976358555291746
+          "mean": 167.03333333333333,
+          "std": 70.39077297160638
         },
         "overlap_ratio": {
-          "mean": 2.475387833790951,
-          "std": 0.421313316399972
+          "mean": 2.7420662752061635,
+          "std": 0.38040800376943373
+        },
+        "target_overlap_rate_pct": {
+          "mean": 82.85959779708764,
+          "std": 10.1028530166204
         },
         "bits_per_step": {
-          "mean": 157100.6867860021,
-          "std": 43831.94564587357
+          "mean": 109125.52308601303,
+          "std": 50613.68216697612
+        },
+        "total_comm_mb": {
+          "mean": 2.193414243062337,
+          "std": 1.2808824600464785
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 202.2,
+          "std": 62.97695254395959
         },
         "llm_calls": {
           "mean": 0.0,
@@ -583,77 +924,127 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 96.6,
+          "std": 39.30833025690873
+        },
         "rdv_switch_events": {
-          "mean": 25.5,
-          "std": 17.51285242329187
+          "mean": 26.5,
+          "std": 18.01484062540162
         },
         "closure_rdv_events": {
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 99.2065331863455,
-          "std": 51.29018552007799
+          "mean": 31.768386885510974,
+          "std": 54.01969399033785
         },
         "degradation_rate_steps95_pct": {
-          "mean": 40.31746031746032,
-          "std": 25.460120574639618
+          "mean": 33.16912972085385,
+          "std": 35.483775190505376
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 96.19047619047619,
-          "std": 45.18722631525741
+          "mean": 34.41523605150215,
+          "std": 54.53316520379044
         }
       },
       "range_8m_blackout30": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 28,
+        "full_merge_fraction": "28/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 28,
+        "merged_99_fraction": "28/30",
+        "success_rate": 0.9333333333333333,
         "explored_rate": {
-          "mean": 0.9761244430756998,
-          "std": 0.011607910987405563
+          "mean": 0.9931786149581973,
+          "std": 0.00312354107994499
         },
         "team_union_explored_rate": {
-          "mean": 0.9761244430756998,
-          "std": 0.011607910987405563
+          "mean": 0.9931786149581973,
+          "std": 0.00312354107994499
         },
         "mean_ind_explored_rate": {
-          "mean": 0.972873335523092,
-          "std": 0.010975539949182633
+          "mean": 0.9928372952113816,
+          "std": 0.0030355154832391574
         },
         "min_ind_explored_rate": {
-          "mean": 0.9677676309626378,
-          "std": 0.013330677236409717
+          "mean": 0.9925500272531037,
+          "std": 0.0029985862108080166
         },
         "all_merged_success_rate": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
         },
         "mission_compliance_rate": {
           "mean": 1.0,
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 4953.188337073922,
-          "std": 2157.701954596476
+          "mean": 9312.214511935126,
+          "std": 4576.408507548571
+        },
+        "total_travel_dist": {
+          "mean": 37393.28834709634,
+          "std": 21051.124760667924
         },
         "mean_travel_dist": {
-          "mean": 4283.120206528898,
-          "std": 1987.5175872607037
+          "mean": 7960.930477703947,
+          "std": 3870.661820049491
+        },
+        "steps": {
+          "mean": 205.3,
+          "std": 72.90104298955892
         },
         "steps_to_95_coverage": {
-          "mean": 77.5,
-          "std": 17.002940922087568
+          "mean": 91.16666666666667,
+          "std": 40.697439835884055
+        },
+        "steps_to_99_coverage": {
+          "mean": 160.4,
+          "std": 60.98648804561492
         },
         "steps_to_full_merge": {
-          "mean": 115.5,
-          "std": 32.54996159751959
+          "mean": 205.3,
+          "std": 72.90104298955892
         },
         "overlap_ratio": {
-          "mean": 2.6034963845209105,
-          "std": 0.28136948112530397
+          "mean": 2.8539284969582073,
+          "std": 0.34700440422546813
+        },
+        "target_overlap_rate_pct": {
+          "mean": 81.94730074313459,
+          "std": 10.113198062816815
         },
         "bits_per_step": {
-          "mean": 110908.45644673065,
-          "std": 50774.61374858177
+          "mean": 74706.9496974151,
+          "std": 34300.99846489522
+        },
+        "total_comm_mb": {
+          "mean": 1.8390475591023763,
+          "std": 1.1181818202627751
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 144.53333333333333,
+          "std": 47.14814022246033
         },
         "llm_calls": {
           "mean": 0.0,
@@ -667,49 +1058,613 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "reconnect_events": {
+          "mean": 85.9,
+          "std": 25.939385577494527
+        },
         "rdv_switch_events": {
-          "mean": 24.666666666666668,
-          "std": 14.583095236151571
+          "mean": 27.2,
+          "std": 18.821117999699716
         },
         "closure_rdv_events": {
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 108.28376722723425,
-          "std": 104.42617950489225
+          "mean": 60.027092075347646,
+          "std": 74.95164476997536
         },
         "degradation_rate_steps95_pct": {
-          "mean": 47.61904761904761,
-          "std": 63.322292709297486
+          "mean": 49.69896004378764,
+          "std": 55.905757960221884
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 120.0,
-          "std": 85.18210422300858
+          "mean": 65.20922746781117,
+          "std": 73.49276515108875
+        }
+      }
+    },
+    "Fixed-30 LLM": {
+      "ideal": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9917783203849241,
+          "std": 0.0017337370498260276
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9917783203849241,
+          "std": 0.0017337370498260276
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9917783203849241,
+          "std": 0.0017337370498260321
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9917783203849241,
+          "std": 0.0017337370498260276
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 4152.134409843103,
+          "std": 1691.2720818957755
+        },
+        "total_travel_dist": {
+          "mean": 16655.398096272533,
+          "std": 8161.560533681968
+        },
+        "mean_travel_dist": {
+          "mean": 3574.0165794512673,
+          "std": 1483.255609120329
+        },
+        "steps": {
+          "mean": 88.26666666666667,
+          "std": 27.07961866656244
+        },
+        "steps_to_95_coverage": {
+          "mean": 58.333333333333336,
+          "std": 22.517936656460506
+        },
+        "steps_to_99_coverage": {
+          "mean": 88.26666666666667,
+          "std": 27.07961866656244
+        },
+        "steps_to_full_merge": {
+          "mean": 88.26666666666667,
+          "std": 27.07961866656244
+        },
+        "overlap_ratio": {
+          "mean": 2.2148241201706367,
+          "std": 0.37466920249154834
+        },
+        "target_overlap_rate_pct": {
+          "mean": 87.71430846113864,
+          "std": 12.467799952231283
+        },
+        "bits_per_step": {
+          "mean": 330266.14730022196,
+          "std": 181945.09038469812
+        },
+        "total_comm_mb": {
+          "mean": 3.5472856521606446,
+          "std": 2.224925319371131
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 734.8,
+          "std": 320.97936339294137
+        },
+        "llm_calls": {
+          "mean": 16.3,
+          "std": 5.414858230385391
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 1.4702158343492384,
+          "std": 0.43218083636169285
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "range_25m": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9939172699555068,
+          "std": 0.002302960119390906
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9939172699555068,
+          "std": 0.002302960119390906
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.993332533918709,
+          "std": 0.002298232822828259
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9929481089605979,
+          "std": 0.002453251720434883
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9994367959949938,
+          "std": 0.002172716369975541
+        },
+        "max_travel_dist": {
+          "mean": 5480.63440295111,
+          "std": 3107.498552059992
+        },
+        "total_travel_dist": {
+          "mean": 22363.75220414892,
+          "std": 14914.532911711345
+        },
+        "mean_travel_dist": {
+          "mean": 4742.778781400282,
+          "std": 2795.61582290075
+        },
+        "steps": {
+          "mean": 110.86666666666666,
+          "std": 46.174133177707226
+        },
+        "steps_to_95_coverage": {
+          "mean": 63.266666666666666,
+          "std": 21.237464186137462
+        },
+        "steps_to_99_coverage": {
+          "mean": 87.6,
+          "std": 26.14495401965081
+        },
+        "steps_to_full_merge": {
+          "mean": 110.86666666666666,
+          "std": 46.174133177707226
+        },
+        "overlap_ratio": {
+          "mean": 2.4964274111795506,
+          "std": 0.41002038188588114
+        },
+        "target_overlap_rate_pct": {
+          "mean": 85.31812524176297,
+          "std": 16.350889596111912
+        },
+        "bits_per_step": {
+          "mean": 210724.5615247944,
+          "std": 109571.24319694088
+        },
+        "total_comm_mb": {
+          "mean": 2.8778623898824054,
+          "std": 1.8206029884017148
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 305.1333333333333,
+          "std": 128.17599251603735
+        },
+        "llm_calls": {
+          "mean": 19.533333333333335,
+          "std": 9.445792105786953
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 2.5899611107984217,
+          "std": 0.670251300989427
+        },
+        "reconnect_events": {
+          "mean": 75.9,
+          "std": 47.94706132449801
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 31.995592193707612,
+          "std": 51.454808537049274
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 8.45714285714285,
+          "std": 32.84033930761128
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 25.60422960725075,
+          "std": 49.32000104613558
+        }
+      },
+      "range_12m_drop50": {
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
+        "explored_rate": {
+          "mean": 0.994880451699405,
+          "std": 0.002797290375557801
+        },
+        "team_union_explored_rate": {
+          "mean": 0.994880451699405,
+          "std": 0.002797290375557801
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9939100220072749,
+          "std": 0.0025517030499538915
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9927372588192913,
+          "std": 0.004174241488505188
+        },
+        "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 6837.234964169631,
+          "std": 4301.43358200336
+        },
+        "total_travel_dist": {
+          "mean": 27421.61793125868,
+          "std": 19245.42715730969
+        },
+        "mean_travel_dist": {
+          "mean": 5805.533616841994,
+          "std": 3680.0180850902543
+        },
+        "steps": {
+          "mean": 137.7,
+          "std": 65.1381290955533
+        },
+        "steps_to_95_coverage": {
+          "mean": 74.43333333333334,
+          "std": 26.053900804417687
+        },
+        "steps_to_99_coverage": {
+          "mean": 105.53333333333333,
+          "std": 33.90426006528844
+        },
+        "steps_to_full_merge": {
+          "mean": 137.7,
+          "std": 65.1381290955533
+        },
+        "overlap_ratio": {
+          "mean": 2.6546128725759153,
+          "std": 0.3826212868774322
+        },
+        "target_overlap_rate_pct": {
+          "mean": 89.71043027479688,
+          "std": 14.073653826831745
+        },
+        "bits_per_step": {
+          "mean": 131958.23051486153,
+          "std": 62024.63406545155
+        },
+        "total_comm_mb": {
+          "mean": 2.190613619486491,
+          "std": 1.352087852824635
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 188.63333333333333,
+          "std": 77.24010184698965
+        },
+        "llm_calls": {
+          "mean": 23.466666666666665,
+          "std": 14.07549431564963
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 2.755632927311836,
+          "std": 0.5521565908503739
+        },
+        "reconnect_events": {
+          "mean": 82.16666666666667,
+          "std": 35.19706427151749
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 64.66795843509291,
+          "std": 81.17202582297179
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 27.6,
+          "std": 42.30738463777031
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 56.004531722054374,
+          "std": 83.46736378866512
+        }
+      },
+      "range_8m_blackout30": {
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 29,
+        "merged_95_fraction": "29/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
+        "explored_rate": {
+          "mean": 0.9955856308089498,
+          "std": 0.0025979816927088526
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9955856308089498,
+          "std": 0.0025979816927088526
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9930600323193439,
+          "std": 0.0066449416166217455
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9870078718186824,
+          "std": 0.034886635233870075
+        },
+        "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_95_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 7844.223041224054,
+          "std": 4405.1388483772325
+        },
+        "total_travel_dist": {
+          "mean": 31957.179681826292,
+          "std": 20270.08224528837
+        },
+        "mean_travel_dist": {
+          "mean": 6775.620004066247,
+          "std": 3795.5464052735865
+        },
+        "steps": {
+          "mean": 167.03333333333333,
+          "std": 69.94110001468641
+        },
+        "steps_to_95_coverage": {
+          "mean": 79.46666666666667,
+          "std": 29.524663370247538
+        },
+        "steps_to_99_coverage": {
+          "mean": 111.23333333333333,
+          "std": 35.21724042267517
+        },
+        "steps_to_full_merge": {
+          "mean": 167.03333333333333,
+          "std": 69.94110001468641
+        },
+        "overlap_ratio": {
+          "mean": 2.797836724905374,
+          "std": 0.4149052400887964
+        },
+        "target_overlap_rate_pct": {
+          "mean": 87.02215899851494,
+          "std": 14.781467241797134
+        },
+        "bits_per_step": {
+          "mean": 86424.7010807773,
+          "std": 42729.65979131924
+        },
+        "total_comm_mb": {
+          "mean": 1.6946827570597331,
+          "std": 0.9743318195131617
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 129.46666666666667,
+          "std": 43.7348857307877
+        },
+        "llm_calls": {
+          "mean": 29.733333333333334,
+          "std": 22.605970119804
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 2.6550352469450615,
+          "std": 0.42032414800529355
+        },
+        "reconnect_events": {
+          "mean": 81.36666666666666,
+          "std": 29.531378207773756
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 88.9202580395384,
+          "std": 63.64237238638347
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 36.22857142857143,
+          "std": 56.472642440266085
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 89.23716012084593,
+          "std": 67.5728295173966
         }
       }
     },
     "Passive-Sync": {
       "ideal": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9527999544896245,
-          "std": 0.0018047997392437029
+          "mean": 0.9913809946107139,
+          "std": 0.001207963035901946
         },
         "team_union_explored_rate": {
-          "mean": 0.9527999544896245,
-          "std": 0.0018047997392437029
+          "mean": 0.9913809946107139,
+          "std": 0.001207963035901946
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9527999544896245,
-          "std": 0.0018047997392437334
+          "mean": 0.9913809946107139,
+          "std": 0.0012079630359019436
         },
         "min_ind_explored_rate": {
-          "mean": 0.9527999544896245,
-          "std": 0.0018047997392437029
+          "mean": 0.9913809946107139,
+          "std": 0.001207963035901946
         },
         "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -718,46 +1673,82 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 2500.226998223199,
-          "std": 2227.403392198089
+          "mean": 4293.066227002929,
+          "std": 1866.461546039353
+        },
+        "total_travel_dist": {
+          "mean": 17342.49962572328,
+          "std": 9166.284915367209
         },
         "mean_travel_dist": {
-          "mean": 2175.807425142261,
-          "std": 2197.666970212331
+          "mean": 3699.559176178338,
+          "std": 1647.1765496941568
+        },
+        "steps": {
+          "mean": 87.96666666666667,
+          "std": 24.294860153642734
         },
         "steps_to_95_coverage": {
-          "mean": 54.333333333333336,
-          "std": 37.75535282137708
+          "mean": 58.8,
+          "std": 21.57488961892889
+        },
+        "steps_to_99_coverage": {
+          "mean": 87.96666666666667,
+          "std": 24.294860153642734
         },
         "steps_to_full_merge": {
-          "mean": 54.333333333333336,
-          "std": 37.75535282137708
+          "mean": 87.96666666666667,
+          "std": 24.294860153642734
         },
         "overlap_ratio": {
-          "mean": 1.684242441653625,
-          "std": 0.6072144761845695
+          "mean": 2.2982658022515863,
+          "std": 0.325942882070962
+        },
+        "target_overlap_rate_pct": {
+          "mean": 86.56486112569866,
+          "std": 12.79045560973305
         },
         "bits_per_step": {
-          "mean": 525541.4836940836,
-          "std": 337818.17303898325
+          "mean": 315806.61920410465,
+          "std": 164951.2261410088
+        },
+        "total_comm_mb": {
+          "mean": 3.5268593152364094,
+          "std": 2.2162991702996115
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 743.2666666666667,
+          "std": 344.6867576794041
         },
         "llm_calls": {
-          "mean": 14.666666666666666,
-          "std": 11.48332123850355
+          "mean": 20.366666666666667,
+          "std": 8.430172957416357
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.30279279885559984,
-          "std": 0.03917939983970048
+          "mean": 3.152320925970779,
+          "std": 0.410445092084543
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
         },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
         },
         "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 5.966666666666667,
+          "std": 3.4689095308660525
+        },
+        "event_b_triggers": {
           "mean": 0.0,
           "std": 0.0
         },
@@ -775,67 +1766,109 @@
         }
       },
       "range_25m": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9823274256946957,
-          "std": 0.010287099935123941
+          "mean": 0.9935098814869086,
+          "std": 0.0025012218223270585
         },
         "team_union_explored_rate": {
-          "mean": 0.9823274256946957,
-          "std": 0.010287099935123941
+          "mean": 0.9935098814869086,
+          "std": 0.0025012218223270585
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9771733662527553,
-          "std": 0.015268776946380219
+          "mean": 0.993024301251934,
+          "std": 0.0024413974240423963
         },
         "min_ind_explored_rate": {
-          "mean": 0.9739088158183068,
-          "std": 0.014426288400490813
+          "mean": 0.992673635645454,
+          "std": 0.002557562719280682
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9986543589956801,
+          "std": 0.0031944186375963504
+        },
         "max_travel_dist": {
-          "mean": 3283.598125261878,
-          "std": 2220.366641869082
+          "mean": 5388.432193137352,
+          "std": 2728.3538460066393
+        },
+        "total_travel_dist": {
+          "mean": 21918.236503185155,
+          "std": 12603.213417137862
         },
         "mean_travel_dist": {
-          "mean": 2835.858472331895,
-          "std": 1948.6454387032663
+          "mean": 4686.651449959125,
+          "std": 2369.820149631991
+        },
+        "steps": {
+          "mean": 112.26666666666667,
+          "std": 45.148745225114496
         },
         "steps_to_95_coverage": {
-          "mean": 49.0,
-          "std": 10.392304845413264
+          "mean": 59.36666666666667,
+          "std": 18.09835834302779
+        },
+        "steps_to_99_coverage": {
+          "mean": 89.86666666666666,
+          "std": 27.54649152618712
         },
         "steps_to_full_merge": {
-          "mean": 68.66666666666667,
-          "std": 31.22605749476976
+          "mean": 112.26666666666667,
+          "std": 45.148745225114496
         },
         "overlap_ratio": {
-          "mean": 2.030417516748171,
-          "std": 0.5143168023206015
+          "mean": 2.549471782818421,
+          "std": 0.35407828181808415
+        },
+        "target_overlap_rate_pct": {
+          "mean": 88.65070922723399,
+          "std": 14.580962034570007
         },
         "bits_per_step": {
-          "mean": 302035.24682704895,
-          "std": 144370.2270362211
+          "mean": 205521.44017835546,
+          "std": 103351.82302544989
+        },
+        "total_comm_mb": {
+          "mean": 2.71130002339681,
+          "std": 1.5606912042847332
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 291.8333333333333,
+          "std": 87.49151026137388
         },
         "llm_calls": {
-          "mean": 20.0,
-          "std": 11.045361017187261
+          "mean": 19.966666666666665,
+          "std": 8.71970947528261
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.42712964216204047,
-          "std": 0.05987992043016925
+          "mean": 3.3174541237500663,
+          "std": 0.8147826009403414
+        },
+        "reconnect_events": {
+          "mean": 77.63333333333334,
+          "std": 36.01674259461059
         },
         "rdv_switch_events": {
           "mean": 0.0,
@@ -845,81 +1878,131 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 7.266666666666667,
+          "std": 4.91256891385081
+        },
+        "event_b_triggers": {
+          "mean": 13.233333333333333,
+          "std": 7.9119435396565265
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 31.33200015820108,
-          "std": 51.0035170723201
+          "mean": 25.514769822200474,
+          "std": 51.52255417682814
         },
         "degradation_rate_steps95_pct": {
-          "mean": -9.815950920245403,
-          "std": 49.90481570611562
+          "mean": 0.9637188208616837,
+          "std": 27.68929641362879
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 26.38036809815951,
-          "std": 52.89299875272826
+          "mean": 27.62410003789314,
+          "std": 51.80231899989744
         }
       },
       "range_12m_drop50": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9840741502348648,
-          "std": 0.013437421355833335
+          "mean": 0.9949592039428967,
+          "std": 0.002551558146056447
         },
         "team_union_explored_rate": {
-          "mean": 0.9840741502348648,
-          "std": 0.013437421355833335
+          "mean": 0.9949592039428967,
+          "std": 0.002551558146056447
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9825442759671043,
-          "std": 0.01530966942340285
+          "mean": 0.9940201429801364,
+          "std": 0.0025624642028965958
         },
         "min_ind_explored_rate": {
-          "mean": 0.9819980364717997,
-          "std": 0.015626596191095493
+          "mean": 0.9931042453482638,
+          "std": 0.002730174804234396
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9997619047619047,
+          "std": 0.001304101327393248
+        },
         "max_travel_dist": {
-          "mean": 4214.353694278626,
-          "std": 2648.439220750476
+          "mean": 6316.308769137203,
+          "std": 3193.7014054557676
+        },
+        "total_travel_dist": {
+          "mean": 25588.705726454173,
+          "std": 15211.318194179983
         },
         "mean_travel_dist": {
-          "mean": 3680.1314931747697,
-          "std": 2365.3465409312976
+          "mean": 5437.411531707684,
+          "std": 2799.238704921784
+        },
+        "steps": {
+          "mean": 132.56666666666666,
+          "std": 45.90446100576593
         },
         "steps_to_95_coverage": {
-          "mean": 73.33333333333333,
-          "std": 32.383123176535435
+          "mean": 71.36666666666666,
+          "std": 25.227903726563994
+        },
+        "steps_to_99_coverage": {
+          "mean": 102.56666666666666,
+          "std": 32.547772139800415
         },
         "steps_to_full_merge": {
-          "mean": 91.33333333333333,
-          "std": 38.831258885937075
+          "mean": 132.56666666666666,
+          "std": 45.90446100576593
         },
         "overlap_ratio": {
-          "mean": 2.4514837924906008,
-          "std": 0.5079637542905429
+          "mean": 2.7116128887539244,
+          "std": 0.43584202489097995
+        },
+        "target_overlap_rate_pct": {
+          "mean": 84.63900205811598,
+          "std": 14.781450794863586
         },
         "bits_per_step": {
-          "mean": 183109.00911345507,
-          "std": 67297.38936215955
+          "mean": 132938.23450815756,
+          "std": 62138.07927223546
+        },
+        "total_comm_mb": {
+          "mean": 2.1951558430989584,
+          "std": 1.3041318583673085
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 184.1,
+          "std": 57.65793901133202
         },
         "llm_calls": {
-          "mean": 27.833333333333332,
-          "std": 15.393721663933862
+          "mean": 22.433333333333334,
+          "std": 11.649132965614854
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.4762314733773414,
-          "std": 0.07155332247589846
+          "mean": 3.5228387029257267,
+          "std": 0.8672552450805917
+        },
+        "reconnect_events": {
+          "mean": 82.13333333333334,
+          "std": 34.05040212769111
         },
         "rdv_switch_events": {
           "mean": 0.0,
@@ -929,81 +2012,131 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 18.0,
+          "std": 11.316755962608779
+        },
+        "event_b_triggers": {
+          "mean": 19.566666666666666,
+          "std": 8.818801753515956
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 68.5588427480217,
-          "std": 92.73721491612874
+          "mean": 47.128146530987436,
+          "std": 46.96701700047114
         },
         "degradation_rate_steps95_pct": {
-          "mean": 34.96932515337422,
-          "std": 46.36885038540021
+          "mean": 21.371882086167794,
+          "std": 33.6957288820318
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 68.09815950920243,
-          "std": 71.8851058768157
+          "mean": 50.70102311481621,
+          "std": 42.03927847594612
         }
       },
       "range_8m_blackout30": {
-        "n_episodes": 6,
-        "success_rate": 0.8333333333333334,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9904654137096863,
-          "std": 0.007135310292760879
+          "mean": 0.995481415585896,
+          "std": 0.0026309055324370925
         },
         "team_union_explored_rate": {
-          "mean": 0.9904654137096863,
-          "std": 0.007135310292760879
+          "mean": 0.995481415585896,
+          "std": 0.0026309055324370925
         },
         "mean_ind_explored_rate": {
-          "mean": 0.980463380804664,
-          "std": 0.015681385061289087
+          "mean": 0.9946047546068009,
+          "std": 0.002604524022103419
         },
         "min_ind_explored_rate": {
-          "mean": 0.9463405574245028,
-          "std": 0.085914241924875
+          "mean": 0.9937802841907487,
+          "std": 0.0028397303671475354
         },
         "all_merged_success_rate": {
-          "mean": 0.8333333333333334,
-          "std": 0.408248290463863
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
         },
         "mission_compliance_rate": {
           "mean": 1.0,
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 7245.3343921495625,
-          "std": 6750.489318651341
+          "mean": 7683.306878848095,
+          "std": 4430.097763850721
+        },
+        "total_travel_dist": {
+          "mean": 31157.2990748683,
+          "std": 20312.31193689598
         },
         "mean_travel_dist": {
-          "mean": 6038.255623107699,
-          "std": 5413.26550694063
+          "mean": 6586.542189618217,
+          "std": 3831.9412427095285
+        },
+        "steps": {
+          "mean": 162.7,
+          "std": 70.19242026080141
         },
         "steps_to_95_coverage": {
-          "mean": 93.66666666666667,
-          "std": 47.02198067570811
+          "mean": 79.5,
+          "std": 29.45452368511909
+        },
+        "steps_to_99_coverage": {
+          "mean": 115.26666666666667,
+          "std": 36.606889622256794
         },
         "steps_to_full_merge": {
-          "mean": 151.16666666666666,
-          "std": 110.49419290925051
+          "mean": 162.7,
+          "std": 70.19242026080141
         },
         "overlap_ratio": {
-          "mean": 2.716346190078896,
-          "std": 0.6602458998715613
+          "mean": 2.839723495507134,
+          "std": 0.4816477447669418
+        },
+        "target_overlap_rate_pct": {
+          "mean": 88.52329157096617,
+          "std": 9.280564292539124
         },
         "bits_per_step": {
-          "mean": 94858.06829682722,
-          "std": 33661.800854701876
+          "mean": 82360.76506818621,
+          "std": 34592.10299830297
+        },
+        "total_comm_mb": {
+          "mean": 1.60932248433431,
+          "std": 0.9084539753389567
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 129.53333333333333,
+          "std": 59.34744763028891
         },
         "llm_calls": {
-          "mean": 43.666666666666664,
-          "std": 33.986271738257294
+          "mean": 29.766666666666666,
+          "std": 20.860263054732645
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.5202475366051926,
-          "std": 0.0591458747283835
+          "mean": 3.630625444773998,
+          "std": 0.8641016909966731
+        },
+        "reconnect_events": {
+          "mean": 71.53333333333333,
+          "std": 31.843077885082064
         },
         "rdv_switch_events": {
           "mean": 0.0,
@@ -1013,41 +2146,63 @@
           "mean": 0.0,
           "std": 0.0
         },
+        "event_a_triggers": {
+          "mean": 25.766666666666666,
+          "std": 19.090859580967795
+        },
+        "event_b_triggers": {
+          "mean": 17.633333333333333,
+          "std": 7.4763227792043985
+        },
         "degradation_rate_max_dist_pct": {
-          "mean": 189.7870632265991,
-          "std": 122.82599711525978
+          "mean": 78.97014563905196,
+          "std": 72.67279680704978
         },
         "degradation_rate_steps95_pct": {
-          "mean": 72.39263803680981,
-          "std": 78.21340550887658
+          "mean": 35.204081632653065,
+          "std": 37.52195889364785
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 178.22085889570548,
-          "std": 117.04471127205755
+          "mean": 84.95642288745735,
+          "std": 70.91739924253724
         }
       }
     },
-    "w/o Forecast & Mode-Mod": {
+    "w/o MI (Event A)": {
       "ideal": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9528360413201854,
-          "std": 0.002698903250915992
+          "mean": 0.9911556739098994,
+          "std": 0.001287640935831619
         },
         "team_union_explored_rate": {
-          "mean": 0.9528360413201854,
-          "std": 0.002698903250915992
+          "mean": 0.9911556739098994,
+          "std": 0.001287640935831619
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9528360413201854,
-          "std": 0.0026989032509159914
+          "mean": 0.9911556739098996,
+          "std": 0.001287640935831618
         },
         "min_ind_explored_rate": {
-          "mean": 0.9528360413201854,
-          "std": 0.002698903250915992
+          "mean": 0.9911556739098994,
+          "std": 0.001287640935831619
         },
         "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -1056,46 +2211,82 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 2016.937943136816,
-          "std": 796.8781768741917
+          "mean": 4063.052219781503,
+          "std": 1660.852489951177
+        },
+        "total_travel_dist": {
+          "mean": 16136.671167598277,
+          "std": 8114.858808797882
         },
         "mean_travel_dist": {
-          "mean": 1668.7965659536574,
-          "std": 746.629567244955
+          "mean": 3453.6766798705303,
+          "std": 1452.088511778916
+        },
+        "steps": {
+          "mean": 83.56666666666666,
+          "std": 21.647144166718913
         },
         "steps_to_95_coverage": {
-          "mean": 45.0,
-          "std": 10.639548862616309
+          "mean": 56.63333333333333,
+          "std": 21.704096758260963
+        },
+        "steps_to_99_coverage": {
+          "mean": 83.56666666666666,
+          "std": 21.647144166718913
         },
         "steps_to_full_merge": {
-          "mean": 45.0,
-          "std": 10.639548862616309
+          "mean": 83.56666666666666,
+          "std": 21.647144166718913
         },
         "overlap_ratio": {
-          "mean": 1.5659550678495766,
-          "std": 0.33410858016453404
+          "mean": 2.2249252846677323,
+          "std": 0.43741212837927823
+        },
+        "target_overlap_rate_pct": {
+          "mean": 85.92607988898901,
+          "std": 13.555889335904244
         },
         "bits_per_step": {
-          "mean": 548103.2296388826,
-          "std": 293405.6618345162
+          "mean": 339199.7701340562,
+          "std": 185859.1613779064
+        },
+        "total_comm_mb": {
+          "mean": 3.5576412200927736,
+          "std": 2.2453116686825685
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 700.6,
+          "std": 305.51895928527676
         },
         "llm_calls": {
-          "mean": 12.166666666666666,
-          "std": 3.6560452221856705
+          "mean": 19.2,
+          "std": 7.043705921136136
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.21501681826035068,
-          "std": 0.03801964821081419
+          "mean": 3.0474735902022423,
+          "std": 0.35590675924035264
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
         },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
         },
         "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
           "mean": 0.0,
           "std": 0.0
         },
@@ -1113,193 +2304,443 @@
         }
       },
       "range_25m": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
         "explored_rate": {
-          "mean": 0.9737260608913871,
-          "std": 0.013360676103856712
+          "mean": 0.9940872101249145,
+          "std": 0.0023095730842092703
         },
         "team_union_explored_rate": {
-          "mean": 0.9737260608913871,
-          "std": 0.013360676103856712
+          "mean": 0.9940872101249145,
+          "std": 0.0023095730842092703
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9694651269922997,
-          "std": 0.0100552346173081
+          "mean": 0.9930786784778883,
+          "std": 0.0019726852544293305
         },
         "min_ind_explored_rate": {
-          "mean": 0.9650890155350315,
-          "std": 0.010814482734972288
+          "mean": 0.992408048955759,
+          "std": 0.001997194627300644
         },
         "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
         },
         "mission_compliance_rate": {
-          "mean": 1.0,
-          "std": 0.0
+          "mean": 0.9988157894736841,
+          "std": 0.0037872513424820633
         },
         "max_travel_dist": {
-          "mean": 3227.3294067986267,
-          "std": 2428.2396900096423
+          "mean": 5599.375128571756,
+          "std": 2935.2789060823075
+        },
+        "total_travel_dist": {
+          "mean": 22612.396686616597,
+          "std": 13251.549587408434
         },
         "mean_travel_dist": {
-          "mean": 2795.7100655043505,
-          "std": 2190.876096105726
+          "mean": 4837.227143347544,
+          "std": 2532.7550625049425
+        },
+        "steps": {
+          "mean": 114.2,
+          "std": 49.235115027022516
         },
         "steps_to_95_coverage": {
-          "mean": 52.833333333333336,
-          "std": 15.778677595624629
+          "mean": 60.53333333333333,
+          "std": 20.329583223051785
+        },
+        "steps_to_99_coverage": {
+          "mean": 87.46666666666667,
+          "std": 22.765268969734745
         },
         "steps_to_full_merge": {
-          "mean": 71.0,
-          "std": 39.50696141188284
+          "mean": 114.2,
+          "std": 49.235115027022516
         },
         "overlap_ratio": {
-          "mean": 2.057809996715925,
-          "std": 0.47395019320124465
+          "mean": 2.583394091245967,
+          "std": 0.41024318136371535
+        },
+        "target_overlap_rate_pct": {
+          "mean": 86.77100992340385,
+          "std": 12.779626306847966
         },
         "bits_per_step": {
-          "mean": 295916.5326183258,
-          "std": 121780.22993344773
+          "mean": 200056.26456565445,
+          "std": 105266.06763032968
+        },
+        "total_comm_mb": {
+          "mean": 2.694448947906494,
+          "std": 1.6253955152011106
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 305.56666666666666,
+          "std": 120.13259436924292
         },
         "llm_calls": {
-          "mean": 33.166666666666664,
-          "std": 24.903145718295647
+          "mean": 19.233333333333334,
+          "std": 9.167721987319512
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.5139475633847153,
-          "std": 0.09951207907683608
+          "mean": 3.2995327183269496,
+          "std": 0.7882987498630561
+        },
+        "reconnect_events": {
+          "mean": 75.0,
+          "std": 36.755482818776564
         },
         "rdv_switch_events": {
-          "mean": 15.666666666666666,
-          "std": 9.72967967955095
+          "mean": 1.6666666666666667,
+          "std": 3.8267059151337377
         },
         "closure_rdv_events": {
-          "mean": 6.166666666666667,
-          "std": 11.426577206962138
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 19.4,
+          "std": 12.858916133871121
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 60.01133886049887,
-          "std": 59.773882241168366
+          "mean": 37.812039464087206,
+          "std": 61.61219907911199
         },
         "degradation_rate_steps95_pct": {
-          "mean": 17.407407407407412,
-          "std": 33.821318174794605
+          "mean": 6.886403766921716,
+          "std": 36.89230270200128
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 57.77777777777777,
-          "std": 63.81527490574103
+          "mean": 36.65735939369766,
+          "std": 56.864215149207254
         }
       },
       "range_12m_drop50": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9888226932403074,
-          "std": 0.004907365721714652
+          "mean": 0.9950580021159724,
+          "std": 0.0020234340819052306
         },
         "team_union_explored_rate": {
-          "mean": 0.9888226932403074,
-          "std": 0.004907365721714652
+          "mean": 0.9950580021159724,
+          "std": 0.0020234340819052306
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9865530135010503,
-          "std": 0.006846807074912761
+          "mean": 0.9942185106098983,
+          "std": 0.002092106620018562
         },
         "min_ind_explored_rate": {
-          "mean": 0.9844873840876606,
-          "std": 0.009122347095217984
+          "mean": 0.9933919987395213,
+          "std": 0.002357747201062887
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9992707947101719,
+          "std": 0.0030918297964743773
+        },
         "max_travel_dist": {
-          "mean": 4944.327368855673,
-          "std": 2393.8034331861086
+          "mean": 6350.217121834923,
+          "std": 3078.2938884990226
+        },
+        "total_travel_dist": {
+          "mean": 25700.271944317978,
+          "std": 14164.586737913018
         },
         "mean_travel_dist": {
-          "mean": 4276.135481029581,
-          "std": 2003.937238069445
+          "mean": 5480.014730590859,
+          "std": 2596.2167418839995
+        },
+        "steps": {
+          "mean": 134.06666666666666,
+          "std": 44.38074554029758
         },
         "steps_to_95_coverage": {
-          "mean": 79.16666666666667,
-          "std": 29.721484933742232
+          "mean": 74.4,
+          "std": 30.349231655331337
+        },
+        "steps_to_99_coverage": {
+          "mean": 102.6,
+          "std": 29.587509014027734
         },
         "steps_to_full_merge": {
-          "mean": 113.16666666666667,
-          "std": 36.3396019057263
+          "mean": 134.06666666666666,
+          "std": 44.38074554029758
         },
         "overlap_ratio": {
-          "mean": 2.4867023255434746,
-          "std": 0.44375021962033256
+          "mean": 2.763364063811298,
+          "std": 0.3757560498495756
+        },
+        "target_overlap_rate_pct": {
+          "mean": 82.54127485042642,
+          "std": 14.483644037427151
         },
         "bits_per_step": {
-          "mean": 158032.65748090946,
-          "std": 72734.91732716432
+          "mean": 131379.2534669517,
+          "std": 62518.34663450641
+        },
+        "total_comm_mb": {
+          "mean": 2.137848885854085,
+          "std": 1.2565196569827204
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 210.8,
+          "std": 64.12025340367678
         },
         "llm_calls": {
-          "mean": 46.166666666666664,
-          "std": 22.833454987510468
+          "mean": 23.2,
+          "std": 11.173861123792129
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.5185148930559863,
-          "std": 0.07442962283151702
+          "mean": 3.59512563926734,
+          "std": 0.76577218542777
+        },
+        "reconnect_events": {
+          "mean": 89.46666666666667,
+          "std": 35.67741808090295
         },
         "rdv_switch_events": {
-          "mean": 24.166666666666668,
-          "std": 10.206207261596575
+          "mean": 2.5,
+          "std": 5.224280184702565
         },
         "closure_rdv_events": {
-          "mean": 6.5,
-          "std": 10.21273714534943
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 30.7,
+          "std": 15.946354031456586
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 145.14028236119515,
-          "std": 60.830868361837474
+          "mean": 56.29179194198041,
+          "std": 47.879957426054496
         },
         "degradation_rate_steps95_pct": {
-          "mean": 75.92592592592594,
-          "std": 64.58298314245029
+          "mean": 31.371394938198954,
+          "std": 52.07878773057987
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 151.4814814814815,
-          "std": 73.01411713633233
+          "mean": 60.43079377742322,
+          "std": 44.16702507632932
         }
       },
       "range_8m_blackout30": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 28,
+        "full_merge_fraction": "28/30",
+        "merged_95_count": 29,
+        "merged_95_fraction": "29/30",
+        "merged_99_count": 28,
+        "merged_99_fraction": "28/30",
+        "success_rate": 0.9333333333333333,
         "explored_rate": {
-          "mean": 0.9855563295393158,
-          "std": 0.011405829415837983
+          "mean": 0.9957699762653438,
+          "std": 0.002075043362757704
         },
         "team_union_explored_rate": {
-          "mean": 0.9855563295393158,
-          "std": 0.011405829415837983
+          "mean": 0.9957699762653438,
+          "std": 0.002075043362757704
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9808678377021227,
-          "std": 0.012594041259504756
+          "mean": 0.9936782114789942,
+          "std": 0.004001796640885411
         },
         "min_ind_explored_rate": {
-          "mean": 0.9707544567601852,
-          "std": 0.017388035307799452
+          "mean": 0.9895131774427878,
+          "std": 0.020171223075489617
         },
         "all_merged_success_rate": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
+        },
+        "merged_95_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "merged_99_success": {
+          "mean": 0.9333333333333333,
+          "std": 0.2537081317024625
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9997222222222223,
+          "std": 0.0015214515486254559
+        },
+        "max_travel_dist": {
+          "mean": 8105.99871777833,
+          "std": 4418.92436323049
+        },
+        "total_travel_dist": {
+          "mean": 32367.655017562734,
+          "std": 19757.858304907
+        },
+        "mean_travel_dist": {
+          "mean": 6884.182743728363,
+          "std": 3684.9528531055735
+        },
+        "steps": {
+          "mean": 171.53333333333333,
+          "std": 66.29283694250124
+        },
+        "steps_to_95_coverage": {
+          "mean": 83.73333333333333,
+          "std": 35.75388412305798
+        },
+        "steps_to_99_coverage": {
+          "mean": 123.46666666666667,
+          "std": 43.955097255183546
+        },
+        "steps_to_full_merge": {
+          "mean": 171.53333333333333,
+          "std": 66.29283694250124
+        },
+        "overlap_ratio": {
+          "mean": 2.8677683351119345,
+          "std": 0.37440443336211493
+        },
+        "target_overlap_rate_pct": {
+          "mean": 80.0848724432157,
+          "std": 14.334987745315138
+        },
+        "bits_per_step": {
+          "mean": 79849.83885137357,
+          "std": 40460.29652251949
+        },
+        "total_comm_mb": {
+          "mean": 1.628607177734375,
+          "std": 0.9659355859501986
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 122.26666666666667,
+          "std": 53.643094701885005
+        },
+        "llm_calls": {
+          "mean": 31.266666666666666,
+          "std": 18.949903708850673
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 3.677672074720928,
+          "std": 0.6795000524835597
+        },
+        "reconnect_events": {
+          "mean": 72.6,
+          "std": 26.988631067480092
+        },
+        "rdv_switch_events": {
+          "mean": 5.6,
+          "std": 11.752035773753677
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_b_triggers": {
+          "mean": 26.9,
+          "std": 14.589438787627543
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 99.50515718978976,
+          "std": 60.82745100945146
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 47.85167745732784,
+          "std": 46.133896122524746
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 105.26525727961709,
+          "std": 55.1096552585706
+        }
+      }
+    },
+    "w/o Reflection (m)": {
+      "ideal": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9914111286829489,
+          "std": 0.0013034719939845772
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9914111286829489,
+          "std": 0.0013034719939845772
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9914111286829489,
+          "std": 0.001303471993984578
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9914111286829489,
+          "std": 0.0013034719939845772
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -1308,84 +2749,536 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 6049.415115567245,
-          "std": 4289.356396466161
+          "mean": 4353.583067065038,
+          "std": 1838.62736228283
+        },
+        "total_travel_dist": {
+          "mean": 17217.49026274398,
+          "std": 8853.869879398933
         },
         "mean_travel_dist": {
-          "mean": 5201.496937583404,
-          "std": 3812.4257724514614
+          "mean": 3696.496164068602,
+          "std": 1610.9700139618014
+        },
+        "steps": {
+          "mean": 90.33333333333333,
+          "std": 26.08386121899812
         },
         "steps_to_95_coverage": {
-          "mean": 86.83333333333333,
-          "std": 35.656229002330946
+          "mean": 58.733333333333334,
+          "std": 21.255317117068056
+        },
+        "steps_to_99_coverage": {
+          "mean": 90.33333333333333,
+          "std": 26.08386121899812
         },
         "steps_to_full_merge": {
-          "mean": 132.33333333333334,
-          "std": 74.88569066695364
+          "mean": 90.33333333333333,
+          "std": 26.08386121899812
         },
         "overlap_ratio": {
-          "mean": 2.7128336055809683,
-          "std": 0.5018845402191099
+          "mean": 2.283157944695267,
+          "std": 0.4342104981355922
+        },
+        "target_overlap_rate_pct": {
+          "mean": 85.92142259947764,
+          "std": 14.036212150497713
         },
         "bits_per_step": {
-          "mean": 104479.22143474309,
-          "std": 27660.563228176085
+          "mean": 323992.67243954656,
+          "std": 193163.01395334196
+        },
+        "total_comm_mb": {
+          "mean": 3.5544408798217773,
+          "std": 2.2385270880613986
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 751.2,
+          "std": 329.79391684233184
         },
         "llm_calls": {
-          "mean": 50.333333333333336,
-          "std": 30.48715576544763
+          "mean": 20.4,
+          "std": 7.832734141915647
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.46756951518096485,
-          "std": 0.06493725615106063
+          "mean": 3.1881140421780083,
+          "std": 0.44011891427647876
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
         },
         "rdv_switch_events": {
-          "mean": 23.166666666666668,
-          "std": 15.816657885491065
+          "mean": 0.0,
+          "std": 0.0
         },
         "closure_rdv_events": {
-          "mean": 10.5,
-          "std": 11.43241006962224
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 5.8,
+          "std": 3.397768030076052
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 199.93065161732108,
-          "std": 134.5053715244025
+          "mean": 0.0,
+          "std": 0.0
         },
         "degradation_rate_steps95_pct": {
-          "mean": 92.96296296296295,
-          "std": 98.19048586442656
+          "mean": 0.0,
+          "std": 0.0
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 194.07407407407408,
-          "std": 148.2435382822451
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "range_25m": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9942770179497803,
+          "std": 0.002371304313792472
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9942770179497803,
+          "std": 0.002371304313792472
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9937801116804851,
+          "std": 0.0022763630074622877
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9933648496523976,
+          "std": 0.0024194022242293857
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9993942865353989,
+          "std": 0.0018496602129610094
+        },
+        "max_travel_dist": {
+          "mean": 5648.723166695524,
+          "std": 2490.4799837750325
+        },
+        "total_travel_dist": {
+          "mean": 22639.368890414862,
+          "std": 11834.445078261004
+        },
+        "mean_travel_dist": {
+          "mean": 4854.634210715753,
+          "std": 2182.5429546151636
+        },
+        "steps": {
+          "mean": 115.1,
+          "std": 37.866689938474316
+        },
+        "steps_to_95_coverage": {
+          "mean": 60.266666666666666,
+          "std": 18.41838162296556
+        },
+        "steps_to_99_coverage": {
+          "mean": 94.36666666666666,
+          "std": 27.482261781805335
+        },
+        "steps_to_full_merge": {
+          "mean": 115.1,
+          "std": 37.866689938474316
+        },
+        "overlap_ratio": {
+          "mean": 2.5799728499530103,
+          "std": 0.42841499215485274
+        },
+        "target_overlap_rate_pct": {
+          "mean": 88.15793856484683,
+          "std": 15.48063593895425
+        },
+        "bits_per_step": {
+          "mean": 202231.1181063466,
+          "std": 107148.78485289088
+        },
+        "total_comm_mb": {
+          "mean": 2.8154526074727375,
+          "std": 1.7377689845203967
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 327.8,
+          "std": 132.68614770616955
+        },
+        "llm_calls": {
+          "mean": 21.1,
+          "std": 9.007085333608012
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 3.348086637910067,
+          "std": 0.7152501955802139
+        },
+        "reconnect_events": {
+          "mean": 82.2,
+          "std": 49.062521688991474
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 7.866666666666666,
+          "std": 4.15835953507973
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 29.748831702058286,
+          "std": 48.220905347825784
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 2.610669693530076,
+          "std": 22.794617079754925
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 27.4169741697417,
+          "std": 44.013648280619414
+        }
+      },
+      "range_12m_drop50": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9947435176528211,
+          "std": 0.0028958992034271934
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9947435176528211,
+          "std": 0.0028958992034271934
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9940032591755393,
+          "std": 0.002753829756412155
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.992999024425383,
+          "std": 0.0028437461370519764
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 7014.710941517251,
+          "std": 4093.731020833521
+        },
+        "total_travel_dist": {
+          "mean": 28334.505643289707,
+          "std": 18784.841290838645
+        },
+        "mean_travel_dist": {
+          "mean": 5967.374180607642,
+          "std": 3518.7522758707532
+        },
+        "steps": {
+          "mean": 142.0,
+          "std": 59.10831670288265
+        },
+        "steps_to_95_coverage": {
+          "mean": 71.5,
+          "std": 24.838443507234285
+        },
+        "steps_to_99_coverage": {
+          "mean": 104.9,
+          "std": 40.128543457244994
+        },
+        "steps_to_full_merge": {
+          "mean": 142.0,
+          "std": 59.10831670288265
+        },
+        "overlap_ratio": {
+          "mean": 2.69024578957849,
+          "std": 0.469953925887726
+        },
+        "target_overlap_rate_pct": {
+          "mean": 88.30638223411049,
+          "std": 15.80770045074634
+        },
+        "bits_per_step": {
+          "mean": 124575.88208342838,
+          "std": 51146.093646767
+        },
+        "total_comm_mb": {
+          "mean": 2.187256368001302,
+          "std": 1.297680389826065
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 191.13333333333333,
+          "std": 79.72138264339569
+        },
+        "llm_calls": {
+          "mean": 28.133333333333333,
+          "std": 17.248154990453695
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 3.581090386363679,
+          "std": 0.8602139561819175
+        },
+        "reconnect_events": {
+          "mean": 88.2,
+          "std": 50.74642844575371
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 25.233333333333334,
+          "std": 17.30992008454497
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 61.12500516146595,
+          "std": 67.40033339380248
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 21.736662883087398,
+          "std": 38.95015465609426
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 57.19557195571957,
+          "std": 58.67239381960457
+        }
+      },
+      "range_8m_blackout30": {
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
+        "success_rate": 1.0,
+        "explored_rate": {
+          "mean": 0.9951131770428785,
+          "std": 0.0025659072081726363
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9951131770428785,
+          "std": 0.0025659072081726363
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9939036540647165,
+          "std": 0.002226742631691226
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.992614075154195,
+          "std": 0.0020560340047534363
+        },
+        "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 6956.600689817348,
+          "std": 3816.0606123317198
+        },
+        "total_travel_dist": {
+          "mean": 27971.64240250698,
+          "std": 17413.868105479884
+        },
+        "mean_travel_dist": {
+          "mean": 5910.125026571023,
+          "std": 3222.457704636016
+        },
+        "steps": {
+          "mean": 146.1,
+          "std": 56.4479314547242
+        },
+        "steps_to_95_coverage": {
+          "mean": 80.26666666666667,
+          "std": 32.54273936007034
+        },
+        "steps_to_99_coverage": {
+          "mean": 108.56666666666666,
+          "std": 33.294592429664476
+        },
+        "steps_to_full_merge": {
+          "mean": 146.1,
+          "std": 56.4479314547242
+        },
+        "overlap_ratio": {
+          "mean": 2.8015762694277107,
+          "std": 0.4379865698520839
+        },
+        "target_overlap_rate_pct": {
+          "mean": 82.0419496772692,
+          "std": 18.11265865205249
+        },
+        "bits_per_step": {
+          "mean": 93358.92680259176,
+          "std": 37781.80308186907
+        },
+        "total_comm_mb": {
+          "mean": 1.6878225962320963,
+          "std": 0.9835380545532453
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 124.4,
+          "std": 42.647391479432834
+        },
+        "llm_calls": {
+          "mean": 28.933333333333334,
+          "std": 17.784017104350077
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 3.3844628116567597,
+          "std": 0.8261597247499523
+        },
+        "reconnect_events": {
+          "mean": 70.4,
+          "std": 21.311483063006843
+        },
+        "rdv_switch_events": {
+          "mean": 0.06666666666666667,
+          "std": 0.36514837167011066
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 26.366666666666667,
+          "std": 16.35275645504943
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 59.79023674646755,
+          "std": 67.86798704174407
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 36.66288308740068,
+          "std": 42.43331984711555
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 61.73431734317344,
+          "std": 56.59755546322116
         }
       }
     },
     "Ours": {
       "ideal": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9564205995770493,
-          "std": 0.005539345620353359
+          "mean": 0.991167170516133,
+          "std": 0.0011315756974761414
         },
         "team_union_explored_rate": {
-          "mean": 0.9564205995770493,
-          "std": 0.005539345620353359
+          "mean": 0.991167170516133,
+          "std": 0.0011315756974761414
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9564205995770493,
-          "std": 0.005539345620353382
+          "mean": 0.991167170516133,
+          "std": 0.0011315756974761395
         },
         "min_ind_explored_rate": {
-          "mean": 0.9564205995770493,
-          "std": 0.005539345620353359
+          "mean": 0.991167170516133,
+          "std": 0.0011315756974761414
         },
         "all_merged_success_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
           "mean": 1.0,
           "std": 0.0
         },
@@ -1394,46 +3287,82 @@
           "std": 0.0
         },
         "max_travel_dist": {
-          "mean": 2137.1195501245875,
-          "std": 785.0275689050396
+          "mean": 4191.62833638147,
+          "std": 1862.890424444903
+        },
+        "total_travel_dist": {
+          "mean": 16461.382948977778,
+          "std": 8859.69309045444
         },
         "mean_travel_dist": {
-          "mean": 1779.5805788569821,
-          "std": 642.89150084344
+          "mean": 3521.6006969924915,
+          "std": 1613.2838157033232
+        },
+        "steps": {
+          "mean": 84.73333333333333,
+          "std": 25.409655147456128
         },
         "steps_to_95_coverage": {
-          "mean": 48.0,
-          "std": 8.099382692526634
+          "mean": 58.06666666666667,
+          "std": 22.648640567156118
+        },
+        "steps_to_99_coverage": {
+          "mean": 84.73333333333333,
+          "std": 25.409655147456128
         },
         "steps_to_full_merge": {
-          "mean": 48.0,
-          "std": 8.099382692526634
+          "mean": 84.73333333333333,
+          "std": 25.409655147456128
         },
         "overlap_ratio": {
-          "mean": 1.6941581649795345,
-          "std": 0.3448346548738867
+          "mean": 2.2319199294463603,
+          "std": 0.3566118039379632
+        },
+        "target_overlap_rate_pct": {
+          "mean": 86.33401658990893,
+          "std": 12.558317130618041
         },
         "bits_per_step": {
-          "mean": 544720.3326233724,
-          "std": 342382.77197083895
+          "mean": 338646.0733775974,
+          "std": 193526.5419870359
+        },
+        "total_comm_mb": {
+          "mean": 3.531937758127848,
+          "std": 2.212629880980386
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 710.5333333333333,
+          "std": 331.07679423082635
         },
         "llm_calls": {
-          "mean": 12.166666666666666,
-          "std": 2.6394443859772205
+          "mean": 19.433333333333334,
+          "std": 8.294922972905582
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.3199745645887918,
-          "std": 0.061788265518922116
+          "mean": 3.0061816416779368,
+          "std": 0.538219458353319
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
         },
         "rdv_switch_events": {
           "mean": 0.0,
           "std": 0.0
         },
         "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 5.9,
+          "std": 3.4476378720149428
+        },
+        "event_b_triggers": {
           "mean": 0.0,
           "std": 0.0
         },
@@ -1451,258 +3380,408 @@
         }
       },
       "range_25m": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9849294395479401,
-          "std": 0.010953013708462871
+          "mean": 0.993289597103296,
+          "std": 0.0022791454979766974
         },
         "team_union_explored_rate": {
-          "mean": 0.9849294395479401,
-          "std": 0.010953013708462871
+          "mean": 0.993289597103296,
+          "std": 0.0022791454979766974
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9840743165568968,
-          "std": 0.010717221213713116
+          "mean": 0.9925274975546539,
+          "std": 0.0020172123733223878
         },
         "min_ind_explored_rate": {
-          "mean": 0.982594334991612,
-          "std": 0.010586131206057345
+          "mean": 0.9921066041817814,
+          "std": 0.0021264127108857624
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9997455470737914,
+          "std": 0.0013936960750767608
+        },
         "max_travel_dist": {
-          "mean": 3487.301866927141,
-          "std": 2049.181380700295
+          "mean": 5182.310685109677,
+          "std": 2401.651928037061
+        },
+        "total_travel_dist": {
+          "mean": 20804.506020496014,
+          "std": 11389.303821850364
         },
         "mean_travel_dist": {
-          "mean": 2957.3430108349353,
-          "std": 1758.411694713373
+          "mean": 4441.765860269749,
+          "std": 2099.903205398612
+        },
+        "steps": {
+          "mean": 105.96666666666667,
+          "std": 35.049210068656066
         },
         "steps_to_95_coverage": {
-          "mean": 48.833333333333336,
-          "std": 6.6156380392723015
+          "mean": 60.13333333333333,
+          "std": 19.725239097949217
+        },
+        "steps_to_99_coverage": {
+          "mean": 90.43333333333334,
+          "std": 29.09518663039423
         },
         "steps_to_full_merge": {
-          "mean": 70.33333333333333,
-          "std": 25.516008047237065
+          "mean": 105.96666666666667,
+          "std": 35.049210068656066
         },
         "overlap_ratio": {
-          "mean": 2.098876784438438,
-          "std": 0.3194688327656278
+          "mean": 2.489559733540715,
+          "std": 0.3694530431240514
+        },
+        "target_overlap_rate_pct": {
+          "mean": 84.58214162422132,
+          "std": 15.046055145054872
         },
         "bits_per_step": {
-          "mean": 283843.6545666563,
-          "std": 117676.21607025877
+          "mean": 212853.67512389598,
+          "std": 108284.53615084587
+        },
+        "total_comm_mb": {
+          "mean": 2.792450936635335,
+          "std": 1.740347268570775
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 296.53333333333336,
+          "std": 102.69060774744801
         },
         "llm_calls": {
-          "mean": 27.833333333333332,
-          "std": 13.496913227351898
+          "mean": 18.6,
+          "std": 8.139304384409577
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.6578982783267516,
-          "std": 0.2017141315029518
+          "mean": 3.313758722963336,
+          "std": 0.8432177298545392
+        },
+        "reconnect_events": {
+          "mean": 75.36666666666666,
+          "std": 40.95875413424931
         },
         "rdv_switch_events": {
-          "mean": 10.666666666666666,
-          "std": 6.501281924871945
+          "mean": 1.9666666666666666,
+          "std": 4.619921878226897
         },
         "closure_rdv_events": {
-          "mean": 2.8333333333333335,
-          "std": 2.9944392908634274
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 6.433333333333334,
+          "std": 3.380301285626652
+        },
+        "event_b_triggers": {
+          "mean": 20.3,
+          "std": 16.46343911782125
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 63.17766906038747,
-          "std": 50.074774993768315
+          "mean": 23.634785081719315,
+          "std": 39.496179692842524
         },
         "degradation_rate_steps95_pct": {
-          "mean": 1.736111111111116,
-          "std": 17.82342749006118
+          "mean": 3.559127439724448,
+          "std": 31.076765050702466
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 46.52777777777777,
-          "std": 44.4732584421331
+          "mean": 25.05900865460268,
+          "std": 35.033544649815106
         }
       },
       "range_12m_drop50": {
-        "n_episodes": 6,
+        "n_episodes": 30,
+        "full_merge_count": 30,
+        "full_merge_fraction": "30/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 30,
+        "merged_99_fraction": "30/30",
         "success_rate": 1.0,
         "explored_rate": {
-          "mean": 0.9855454955487453,
-          "std": 0.006882499909148427
+          "mean": 0.9948718242792796,
+          "std": 0.0024725646778271564
         },
         "team_union_explored_rate": {
-          "mean": 0.9855454955487453,
-          "std": 0.006882499909148427
+          "mean": 0.9948718242792796,
+          "std": 0.0024725646778271564
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9836964287332415,
-          "std": 0.006770113561518408
+          "mean": 0.9937916631219826,
+          "std": 0.002410555798423866
         },
         "min_ind_explored_rate": {
-          "mean": 0.9793221030505138,
-          "std": 0.00927346051096656
+          "mean": 0.9931506439574668,
+          "std": 0.0024048305478720244
         },
         "all_merged_success_rate": {
           "mean": 1.0,
           "std": 0.0
         },
-        "mission_compliance_rate": {
+        "merged_95_success": {
           "mean": 1.0,
           "std": 0.0
         },
+        "merged_99_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9996969696969698,
+          "std": 0.001659765325773221
+        },
         "max_travel_dist": {
-          "mean": 4790.6276883112705,
-          "std": 3345.99222908943
+          "mean": 6676.202208900819,
+          "std": 3349.2696460537604
+        },
+        "total_travel_dist": {
+          "mean": 26884.738439692082,
+          "std": 15517.507381407428
         },
         "mean_travel_dist": {
-          "mean": 3979.3909473202584,
-          "std": 2793.813672205723
+          "mean": 5719.858198151629,
+          "std": 2864.722027150384
+        },
+        "steps": {
+          "mean": 139.63333333333333,
+          "std": 48.81808831904868
         },
         "steps_to_95_coverage": {
-          "mean": 70.66666666666667,
-          "std": 21.228911104120876
+          "mean": 71.0,
+          "std": 25.909657366078505
+        },
+        "steps_to_99_coverage": {
+          "mean": 105.13333333333334,
+          "std": 33.46200452941271
         },
         "steps_to_full_merge": {
-          "mean": 99.0,
-          "std": 45.74713105758655
+          "mean": 139.63333333333333,
+          "std": 48.81808831904868
         },
         "overlap_ratio": {
-          "mean": 2.4409501744184072,
-          "std": 0.3850509628684367
+          "mean": 2.7022895485350205,
+          "std": 0.39976425147323125
+        },
+        "target_overlap_rate_pct": {
+          "mean": 81.6856947909129,
+          "std": 14.958281134064764
         },
         "bits_per_step": {
-          "mean": 168280.43914762262,
-          "std": 73799.92688722402
+          "mean": 122032.29976125555,
+          "std": 53635.33090159615
+        },
+        "total_comm_mb": {
+          "mean": 2.062602170308431,
+          "std": 1.1538956297463185
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 180.5,
+          "std": 50.91761432231347
         },
         "llm_calls": {
-          "mean": 43.333333333333336,
-          "std": 24.40218569445505
+          "mean": 22.7,
+          "std": 11.67121422043612
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.6601447788035538,
-          "std": 0.14894935268923615
+          "mean": 3.549844751432956,
+          "std": 0.7427856810157154
+        },
+        "reconnect_events": {
+          "mean": 80.26666666666667,
+          "std": 31.464192382752344
         },
         "rdv_switch_events": {
-          "mean": 17.833333333333332,
-          "std": 12.089940722214756
+          "mean": 2.2333333333333334,
+          "std": 5.123867971416295
         },
         "closure_rdv_events": {
-          "mean": 4.833333333333333,
-          "std": 3.8686776379877745
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 16.833333333333332,
+          "std": 10.205080997273836
+        },
+        "event_b_triggers": {
+          "mean": 28.366666666666667,
+          "std": 12.38598577740831
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 124.16283113558116,
-          "std": 139.88748796671354
+          "mean": 59.27467020285058,
+          "std": 52.319417253331544
         },
         "degradation_rate_steps95_pct": {
-          "mean": 47.22222222222223,
-          "std": 53.23777887913605
+          "mean": 22.27324913892077,
+          "std": 41.31883797229216
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 106.25,
-          "std": 106.27382645263646
+          "mean": 64.7915027537372,
+          "std": 50.13300228040137
         }
       },
       "range_8m_blackout30": {
-        "n_episodes": 6,
-        "success_rate": 1.0,
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 29,
+        "merged_95_fraction": "29/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "success_rate": 0.9666666666666667,
         "explored_rate": {
-          "mean": 0.989731107751012,
-          "std": 0.0063427551110200415
+          "mean": 0.9952757557523387,
+          "std": 0.0024116190111539934
         },
         "team_union_explored_rate": {
-          "mean": 0.989731107751012,
-          "std": 0.0063427551110200415
+          "mean": 0.9952757557523387,
+          "std": 0.0024116190111539934
         },
         "mean_ind_explored_rate": {
-          "mean": 0.9850336839900872,
-          "std": 0.0081188224130555
+          "mean": 0.9936238586422287,
+          "std": 0.004252690387601808
         },
         "min_ind_explored_rate": {
-          "mean": 0.976040773754185,
-          "std": 0.016951809869970295
+          "mean": 0.9898373156010684,
+          "std": 0.020519189765574063
         },
         "all_merged_success_rate": {
-          "mean": 1.0,
-          "std": 0.0
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_95_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
         },
         "mission_compliance_rate": {
-          "mean": 1.0,
-          "std": 0.0
+          "mean": 0.9999074074074075,
+          "std": 0.0005071505162084853
         },
         "max_travel_dist": {
-          "mean": 6390.311413950031,
-          "std": 5093.018728804346
+          "mean": 7785.135569532574,
+          "std": 4464.402043754953
+        },
+        "total_travel_dist": {
+          "mean": 31286.549467793164,
+          "std": 20704.22856053582
         },
         "mean_travel_dist": {
-          "mean": 5540.344074763193,
-          "std": 4489.061446236173
+          "mean": 6638.43857872061,
+          "std": 3879.750617182931
+        },
+        "steps": {
+          "mean": 163.73333333333332,
+          "std": 67.70215365256412
         },
         "steps_to_95_coverage": {
-          "mean": 79.33333333333333,
-          "std": 33.70855479943729
+          "mean": 80.6,
+          "std": 29.251112563574342
+        },
+        "steps_to_99_coverage": {
+          "mean": 108.96666666666667,
+          "std": 32.2880177767856
         },
         "steps_to_full_merge": {
-          "mean": 141.0,
-          "std": 86.19512747249696
+          "mean": 163.73333333333332,
+          "std": 67.70215365256412
         },
         "overlap_ratio": {
-          "mean": 2.677611236153703,
-          "std": 0.4853321799094485
+          "mean": 2.818276124543094,
+          "std": 0.42343108200327906
+        },
+        "target_overlap_rate_pct": {
+          "mean": 80.79282631304045,
+          "std": 14.734252836625982
         },
         "bits_per_step": {
-          "mean": 95285.35531884478,
-          "std": 32707.36854299705
+          "mean": 82980.90932891499,
+          "std": 37608.12547194552
+        },
+        "total_comm_mb": {
+          "mean": 1.6377328236897786,
+          "std": 0.9622686116091566
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 116.93333333333334,
+          "std": 50.51454780783339
         },
         "llm_calls": {
-          "mean": 53.5,
-          "std": 34.02792970487626
+          "mean": 30.5,
+          "std": 22.070029607967268
         },
         "blocking_wait_ratio": {
           "mean": 0.0,
           "std": 0.0
         },
         "async_llm_compute_ratio": {
-          "mean": 0.6281975399814973,
-          "std": 0.07782672425380868
+          "mean": 3.6290905737159753,
+          "std": 0.6960057529302904
+        },
+        "reconnect_events": {
+          "mean": 65.83333333333333,
+          "std": 27.628175689936946
         },
         "rdv_switch_events": {
-          "mean": 20.166666666666668,
-          "std": 10.18659249536697
+          "mean": 5.466666666666667,
+          "std": 12.364390843043592
         },
         "closure_rdv_events": {
-          "mean": 13.833333333333334,
-          "std": 15.197587527850157
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 21.566666666666666,
+          "std": 14.483482466859138
+        },
+        "event_b_triggers": {
+          "mean": 23.366666666666667,
+          "std": 15.130429110156502
         },
         "degradation_rate_max_dist_pct": {
-          "mean": 199.01515867830116,
-          "std": 202.58254032531283
+          "mean": 85.73057878154556,
+          "std": 59.725697713788875
         },
         "degradation_rate_steps95_pct": {
-          "mean": 65.27777777777777,
-          "std": 69.31240900598318
+          "mean": 38.80597014925372,
+          "std": 41.09984449029945
         },
         "degradation_rate_full_merge_pct": {
-          "mean": 193.75,
-          "std": 183.4564218060811
+          "mean": 93.23367427222658,
+          "std": 65.78614811444801
         }
       }
     }
   },
-  "total_episodes": 120
+  "total_episodes": 840
 }

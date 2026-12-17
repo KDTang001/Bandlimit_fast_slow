@@ -1,37 +1,56 @@
-[eval_comm_stress] Live LLM endpoint healthy at https://api.deepseek.com/v1 (model=deepseek-chat)
-[eval_comm_stress] Running 5 configs x 4 regimes x 6 seeds = 120 real episodes
+[eval_comm_stress] Live LLM endpoint healthy at http://127.0.0.1:8000/v1 (model=Qwen/Qwen2.5-7B-Instruct)
+[eval_comm_stress] Running 7 configs x 4 regimes x 30 seeds = 840 real episodes
   Seed 0: procthor/test/test_00010 (800x800, 7r, dir=A, n_agent=5, max_steps=360)
   Seed 1: procthor/val/val_00037 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
   Seed 2: procthor/val/val_00002 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
   Seed 3: procthor/test/test_00031 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
   Seed 4: procthor/test/test_00012 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
   Seed 5: procthor/val/val_00104 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+  Seed 6: procthor/val/val_00009 (800x800, 10r, dir=A, n_agent=5, max_steps=360)
+  Seed 7: procthor/test/test_00037 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 8: procthor/test/test_00032 (800x800, 7r, dir=B, n_agent=5, max_steps=360)
+  Seed 9: procthor/val/val_00115 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 10: procthor/val/val_00012 (800x800, 10r, dir=C, n_agent=5, max_steps=360)
+  Seed 11: procthor/test/test_00063 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+  Seed 12: procthor/test/test_00041 (800x800, 10r, dir=A, n_agent=5, max_steps=360)
+  Seed 13: procthor/val/val_00167 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 14: procthor/val/val_00015 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
+  Seed 15: procthor/test/test_00066 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 16: procthor/test/test_00045 (800x800, 10r, dir=C, n_agent=5, max_steps=360)
+  Seed 17: procthor/val/val_00187 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+  Seed 18: procthor/val/val_00032 (800x800, 10r, dir=A, n_agent=5, max_steps=360)
+  Seed 19: procthor/test/test_00125 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 20: procthor/test/test_00065 (800x800, 7r, dir=B, n_agent=5, max_steps=360)
+  Seed 21: procthor/val/val_00212 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 22: procthor/val/val_00034 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
+  Seed 23: procthor/test/test_00153 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
+  Seed 24: procthor/test/test_00068 (800x800, 10r, dir=A, n_agent=5, max_steps=360)
+  Seed 25: procthor/val/val_00277 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
+  Seed 26: procthor/val/val_00042 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
+  Seed 27: procthor/test/test_00253 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
+  Seed 28: procthor/test/test_00070 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
+  Seed 29: procthor/val/val_00278 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
 
-[Config: IR2] Launching 24 episodes across 4 workers...
-[Config: IR2] Done in 1514.6s | min_ind=0.968 union=0.978 max_dist=4339.3 s_merge=62.3 overlap=2.274 closure=0 fallbacks=0
+[Config: IR2] Launching 120 episodes across 24 workers...
+[Config: IR2] Done in 1986.4s | min_ind=0.992 union=0.993 max_dist=5815.7 s_merge=74.0 overlap=2.372 closure=0 fallbacks=0
 
-[Config: Heuristic-FS] Launching 24 episodes across 4 workers...
-[Config: Heuristic-FS] Done in 751.4s | min_ind=0.970 union=0.974 max_dist=4480.4 s_merge=97.0 overlap=2.327 closure=0 fallbacks=0
+[Config: Heuristic-FS] Launching 120 episodes across 24 workers...
+[Config: Heuristic-FS] Done in 1175.3s | min_ind=0.992 union=0.993 max_dist=7323.9 s_merge=158.2 overlap=2.651 closure=0 fallbacks=0
 
-[Config: Passive-Sync] Launching 24 episodes across 3 workers...
-[Config: Passive-Sync] Done in 848.1s | min_ind=0.964 union=0.977 max_dist=4310.9 s_merge=91.4 overlap=2.221 closure=0 fallbacks=0
+[Config: Fixed-30 LLM] Launching 120 episodes across 8 workers...
+[Config: Fixed-30 LLM] Done in 2958.8s | min_ind=0.991 union=0.994 max_dist=6078.6 s_merge=126.0 overlap=2.541 closure=0 fallbacks=0
 
-[Config: w/o Forecast & Mode-Mod] Launching 24 episodes across 3 workers...
-[eval_comm_stress] Live LLM endpoint healthy at https://api.deepseek.com/v1 (model=deepseek-chat)
-[eval_comm_stress] Running 5 configs x 4 regimes x 6 seeds = 120 real episodes
-  Seed 0: procthor/test/test_00010 (800x800, 7r, dir=A, n_agent=5, max_steps=360)
-  Seed 1: procthor/val/val_00037 (500x500, 6r, dir=A, n_agent=4, max_steps=260)
-  Seed 2: procthor/val/val_00002 (800x800, 10r, dir=B, n_agent=5, max_steps=360)
-  Seed 3: procthor/test/test_00031 (500x500, 6r, dir=B, n_agent=4, max_steps=260)
-  Seed 4: procthor/test/test_00012 (800x800, 7r, dir=C, n_agent=5, max_steps=360)
-  Seed 5: procthor/val/val_00104 (500x500, 6r, dir=C, n_agent=4, max_steps=260)
-[eval_comm_stress] Resuming with 120 existing episodes.
+[Config: Passive-Sync] Launching 120 episodes across 8 workers...
+[Config: Passive-Sync] Done in 2542.3s | min_ind=0.992 union=0.994 max_dist=5945.4 s_merge=125.1 overlap=2.595 closure=0 fallbacks=1
 
-[Config: IR2] Launching 3 episodes across 3 workers...
-[Config: IR2] Done in 319.8s | min_ind=0.989 union=0.991 max_dist=6504.6 s_merge=77.0 overlap=2.607 closure=0 fallbacks=0
+[Config: w/o MI (Event A)] Launching 120 episodes across 8 workers...
+[Config: w/o MI (Event A)] Done in 2466.8s | min_ind=0.991 union=0.994 max_dist=6186.0 s_merge=129.1 overlap=2.620 closure=0 fallbacks=1
 
-[Config: Ours] Launching 3 episodes across 3 workers...
-[Config: Ours] Done in 196.9s | min_ind=0.985 union=0.990 max_dist=7296.3 s_merge=130.7 overlap=2.707 closure=39 fallbacks=0
+[Config: w/o Reflection (m)] Launching 120 episodes across 8 workers...
+[Config: w/o Reflection (m)] Done in 2379.0s | min_ind=0.993 union=0.994 max_dist=5993.4 s_merge=123.4 overlap=2.589 closure=0 fallbacks=0
+
+[Config: Ours] Launching 120 episodes across 8 workers...
+[Config: Ours] Done in 2359.9s | min_ind=0.993 union=0.994 max_dist=5927.0 s_merge=123.7 overlap=2.561 closure=0 fallbacks=2
 [eval_comm_stress] Saved Fig 4 showcase -> results_v2/fig4_trajectory_showcase.json & results_v2/fig4_trajectory_maps.npz
 
-[eval_comm_stress] COMPLETE in 516.8s -> results_v2/eval_summary.csv & results_v2/eval_summary.json
+[eval_comm_stress] COMPLETE in 15868.5s -> results_v2/eval_summary.csv & results_v2/eval_summary.json

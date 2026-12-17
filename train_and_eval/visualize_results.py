@@ -28,8 +28,10 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_ORDER: Tuple[str, ...] = (
     "IR2",
     "Heuristic-FS",
+    "Fixed-30 LLM",
     "Passive-Sync",
-    "w/o Forecast & Mode-Mod",
+    "w/o MI (Event A)",
+    "w/o Reflection (m)",
     "Ours",
 )
 
@@ -50,8 +52,10 @@ REGIME_LABELS: Dict[str, str] = {
 CONFIG_STYLES: Dict[str, Dict[str, Any]] = {
     "IR2": {"color": "#6c757d", "marker": "s", "ls": "--", "lw": 2.0, "short": "IR2"},
     "Heuristic-FS": {"color": "#17a2b8", "marker": "^", "ls": "-.", "lw": 2.0, "short": "Heuristic-FS"},
+    "Fixed-30 LLM": {"color": "#d62728", "marker": "P", "ls": ":", "lw": 2.0, "short": "Fixed-30 LLM"},
     "Passive-Sync": {"color": "#9b59b6", "marker": "v", "ls": ":", "lw": 2.1, "short": "Passive-Sync"},
-    "w/o Forecast & Mode-Mod": {"color": "#e67e22", "marker": "D", "ls": "--", "lw": 2.1, "short": "w/o Forecast&Mode"},
+    "w/o MI (Event A)": {"color": "#e67e22", "marker": "D", "ls": "--", "lw": 2.1, "short": "w/o MI (Event A)"},
+    "w/o Reflection (m)": {"color": "#2ca02c", "marker": "X", "ls": "--", "lw": 2.1, "short": "w/o Refl (m)"},
     "Ours": {"color": "#1f4e79", "marker": "o", "ls": "-", "lw": 2.8, "short": "Ours"},
 }
 
@@ -248,11 +252,12 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
     x = np.arange(len(regimes), dtype=np.float64)
     x_labels = [REGIME_LABELS.get(r, r) for r in regimes]
 
-    fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.6), constrained_layout=True)
+    done_pct = int(round(float(summary.get("done_thresh", 0.99)) * 100.0))
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.8), constrained_layout=True)
     panel_specs = [
-        (axes[0, 0], "all_merged_success_rate", 100.0, "(a) All-Merged Success Rate (% @ min_ind>=95%)", "Success Rate (%)", (25, 130)),
+        (axes[0, 0], "all_merged_success_rate", 100.0, f"(a) All-Merged Success Rate (% @ min_ind>={done_pct}%)", "Success Rate (%)", (0, 125)),
         (axes[0, 1], "min_ind_explored_rate", 100.0, "(b) Min Individual Explored Rate (%)", "Min Individual Coverage (%)", (65, 108)),
-        (axes[1, 0], "steps_to_full_merge", 1.0, "(c) Steps to Full Merge (min_ind >= 95%)", "Steps to Full Merge", None),
+        (axes[1, 0], "steps_to_full_merge", 1.0, f"(c) Steps to Full Merge (min_ind >= {done_pct}%)", "Steps to Full Merge", None),
         (axes[1, 1], "max_travel_dist", 1.0, "(d) Max Robot Travel Distance (px)", "Max Travel Distance (px)", None),
     ]
 
@@ -264,10 +269,10 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
             valid_x = []
             for xi, reg in enumerate(regimes):
                 cell = cells.get(cfg, {}).get(reg)
-                if cell and metric_key in cell:
-                    valid_x.append(xi + (idx - (len(configs) - 1) / 2.0) * 0.03)
+                if cell and metric_key in cell and cell[metric_key].get("mean") is not None:
+                    valid_x.append(xi + (idx - (len(configs) - 1) / 2.0) * 0.025)
                     means.append(float(cell[metric_key]["mean"]) * scale)
-                    stds.append(float(cell[metric_key]["std"]) * scale)
+                    stds.append(float(cell[metric_key]["std"] or 0.0) * scale)
             if not valid_x:
                 continue
             ax.errorbar(
@@ -278,9 +283,9 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
                 marker=st["marker"],
                 linestyle=st["ls"],
                 linewidth=st["lw"],
-                markersize=6.2,
-                capsize=3.2,
-                elinewidth=1.1,
+                markersize=6.0,
+                capsize=3.0,
+                elinewidth=1.05,
                 alpha=0.95,
                 label=st["short"],
                 zorder=5 if cfg == "Ours" else 3,
@@ -288,7 +293,7 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
         if ylim is not None:
             ax.set_ylim(*ylim)
             if scale == 100.0 and "min_ind" in metric_key:
-                ax.axhline(95.0, color="#444444", lw=1.0, ls=":")
+                ax.axhline(float(done_pct), color="#444444", lw=1.0, ls=":")
         ax.set_title(title)
         ax.set_xticks(x)
         ax.set_xticklabels(x_labels)
@@ -299,12 +304,12 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
         handles,
         labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.055),
-        ncol=len(configs),
+        bbox_to_anchor=(0.5, 1.075),
+        ncol=min(4, len(configs)),
         frameon=True,
         framealpha=0.95,
     )
-    fig.suptitle("ProcTHOR-10K Stress Evaluation Across Physical RF Link Regimes (Mean ± Std)", y=1.105)
+    fig.suptitle("ProcTHOR-10K Stress Evaluation Across Physical RF Link Regimes (Mean ± Std)", y=1.135)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"[visualize] Saved {out_path}", flush=True)
@@ -331,21 +336,41 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
         print("[visualize] Skipping Fig 3: no populated cells")
         return False
 
-    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.8), constrained_layout=True)
+    fig, axes = plt.subplots(2, 3, figsize=(17.0, 9.2), constrained_layout=True)
 
-    def _grouped_bars(ax, metric_key: str, title: str, ylabel: str, log_y: bool = False, scale: float = 1.0, ylim: Optional[Tuple[float, float]] = None) -> None:
+    def _grouped_bars(
+        ax,
+        metric_key: str,
+        title: str,
+        ylabel: str,
+        log_y: bool = False,
+        scale: float = 1.0,
+        ylim: Optional[Tuple[float, float]] = None,
+    ) -> None:
         x = np.arange(len(regimes), dtype=np.float64)
-        n_cfg = len(configs)
-        width = 0.78 / max(1, n_cfg)
-        for idx, cfg in enumerate(configs):
+        plot_cfgs = [
+            c for c in configs
+            if any(
+                cells.get(c, {}).get(r, {}).get(metric_key, {}).get("mean") is not None
+                for r in regimes
+            )
+        ]
+        n_cfg = len(plot_cfgs)
+        if n_cfg == 0:
+            ax.set_title(title)
+            return
+        width = 0.80 / max(1, n_cfg)
+        for idx, cfg in enumerate(plot_cfgs):
             st = CONFIG_STYLES.get(cfg, {"color": f"C{idx}", "short": cfg})
             means = []
             stds = []
             for reg in regimes:
                 cell = cells.get(cfg, {}).get(reg, {})
-                val = cell.get(metric_key, {"mean": 0.0, "std": 0.0})
-                m = float(val["mean"]) * scale
-                s = float(val["std"]) * scale
+                val = cell.get(metric_key, {"mean": None, "std": None})
+                raw_m = val.get("mean")
+                raw_s = val.get("std")
+                m = 0.0 if raw_m is None else float(raw_m) * scale
+                s = 0.0 if raw_s is None else float(raw_s) * scale
                 if log_y:
                     m = max(m, 1.0)
                     s = min(s, m * 0.85)
@@ -358,13 +383,13 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
                 means,
                 width=width * 0.92,
                 yerr=stds,
-                capsize=2.2,
+                capsize=2.0,
                 color=st["color"],
                 edgecolor="black" if cfg == "Ours" else "#333333",
                 linewidth=edge_lw,
                 alpha=0.92,
                 label=st["short"],
-                error_kw={"elinewidth": 0.9},
+                error_kw={"elinewidth": 0.8},
             )
         if log_y:
             ax.set_yscale("log")
@@ -375,12 +400,14 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
         ax.set_xticklabels([REGIME_LABELS.get(r, r) for r in regimes])
         ax.set_ylabel(ylabel)
 
-    _grouped_bars(axes[0, 0], "overlap_ratio", "(a) Multi-Robot Redundant Overlap Ratio (Lower Better)", "Overlap Ratio")
-    _grouped_bars(axes[0, 1], "bits_per_step", "(b) Communication Bandwidth Overhead (Log Scale)", "Mean Bits / Step", log_y=True)
-    _grouped_bars(axes[1, 0], "mission_compliance_rate", "(c) Heterogeneous Clearance Compliance (%)", "Mission Compliance (%)", scale=100.0, ylim=(65.0, 115.0))
+    _grouped_bars(axes[0, 0], "target_overlap_rate_pct", "(a) Macro Target Overlap Rate (%) (Lower Better)", "Target Overlap (%)", ylim=(0.0, 115.0))
+    _grouped_bars(axes[0, 1], "total_comm_mb", "(b) Total Communication Volume (MB) (Lower Better)", "Total Comm (MB)")
+    _grouped_bars(axes[0, 2], "high_bw_sync_pair_steps", "(c) High-BW Sync Pair-Steps (Lower Better)", "High-BW Pair-Steps")
+    _grouped_bars(axes[1, 0], "total_travel_dist", "(d) Team Total Travel Distance (px) (Lower Better)", "Total Travel Dist (px)")
+    _grouped_bars(axes[1, 1], "overlap_ratio", "(e) Spatial Map Redundant Overlap Ratio", "Overlap Ratio")
 
-    # (d) LLM Overhead: LLM Calls + Async Compute vs Blocking Wait Ratio
-    ax = axes[1, 1]
+    # (f) LLM Overhead: LLM Calls + Async Compute vs Blocking Wait Ratio
+    ax = axes[1, 2]
     llm_cfgs = [c for c in configs if c not in ("IR2", "Heuristic-FS")]
     if not llm_cfgs:
         llm_cfgs = configs
@@ -389,9 +416,9 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
     async_pct_m, block_pct_m = [], []
     for cfg in llm_cfgs:
         reg_cells = [cells[cfg][r] for r in regimes if r in cells.get(cfg, {})]
-        cm = [float(c["llm_calls"]["mean"]) for c in reg_cells]
-        am = [float(c["async_llm_compute_ratio"]["mean"]) * 100.0 for c in reg_cells]
-        bm = [float(c["blocking_wait_ratio"]["mean"]) * 100.0 for c in reg_cells]
+        cm = [float(c["llm_calls"]["mean"]) for c in reg_cells if c.get("llm_calls", {}).get("mean") is not None]
+        am = [float(c["async_llm_compute_ratio"]["mean"]) * 100.0 for c in reg_cells if c.get("async_llm_compute_ratio", {}).get("mean") is not None]
+        bm = [float(c["blocking_wait_ratio"]["mean"]) * 100.0 for c in reg_cells if c.get("blocking_wait_ratio", {}).get("mean") is not None]
         calls_m.append(float(np.mean(cm)) if cm else 0.0)
         calls_s.append(float(np.std(cm)) if len(cm) > 1 else 0.0)
         async_pct_m.append(float(np.mean(am)) if am else 0.0)
@@ -411,10 +438,10 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
     )
     ax.set_ylabel("Mean LLM Calls / Episode")
     ax.set_xticks(x_c)
-    ax.set_xticklabels([CONFIG_STYLES.get(c, {}).get("short", c) for c in llm_cfgs])
+    ax.set_xticklabels([CONFIG_STYLES.get(c, {}).get("short", c) for c in llm_cfgs], rotation=18, ha="right")
     max_calls_top = max((m + s for m, s in zip(calls_m, calls_s)), default=1.0)
-    ax.set_ylim(0, max(10.0, max_calls_top * 1.45))
-    ax.set_title("(d) Async Slow-Planner Overhead & Non-Blocking Wait")
+    ax.set_ylim(0, max(10.0, max_calls_top * 1.48))
+    ax.set_title("(f) Async Slow-Planner Calls & Non-Blocking Wait")
 
     ax2 = ax.twinx()
     ax2.spines["top"].set_visible(False)
@@ -437,23 +464,23 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
         label="Blocking Wait (%)",
     )
     ax2.set_ylabel("Compute / Wait Ratio (%)", color="#2ca02c")
-    ax2.set_ylim(0, max(5.0, max(async_pct_m + [1.0]) * 1.45))
+    ax2.set_ylim(0, max(5.0, max(async_pct_m + [1.0]) * 1.48))
 
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper center", ncol=2, frameon=True, framealpha=0.92, fontsize=8.0)
+    ax.legend(h1 + h2, l1 + l2, loc="upper center", ncol=2, frameon=True, framealpha=0.92, fontsize=7.6)
 
-    handles, labels = axes[0, 0].get_legend_handles_labels()
+    handles, labels = axes[0, 1].get_legend_handles_labels()
     fig.legend(
         handles,
         labels,
         loc="upper center",
-        bbox_to_anchor=(0.5, 1.055),
-        ncol=len(configs),
+        bbox_to_anchor=(0.5, 1.072),
+        ncol=min(4, len(configs)),
         frameon=True,
         framealpha=0.95,
     )
-    fig.suptitle("Ablation Analysis: Overlap, 32-Bit Bandwidth, Compliance & Async LLM Overhead", y=1.105)
+    fig.suptitle("Ablation Analysis: Target Overlap, Total Comm (MB), Sync Pairs, Team Distance & Async LLM", y=1.132)
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"[visualize] Saved {out_path}", flush=True)

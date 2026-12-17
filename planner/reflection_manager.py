@@ -140,6 +140,7 @@ class ReflectionManager:
         max_memory_chars: int = 30,
         enabled_event_a: bool = True,
         enabled_event_b: bool = True,
+        enable_memory: bool = True,
         config: Optional[Any] = None,
     ) -> None:
         if config is not None:
@@ -169,6 +170,7 @@ class ReflectionManager:
         self.max_memory_chars = int(max_memory_chars)
         self.enabled_event_a = bool(enabled_event_a)
         self.enabled_event_b = bool(enabled_event_b)
+        self.enable_memory = bool(enable_memory)
         self.event_a_triggers: int = 0
         self.event_b_triggers: int = 0
 
@@ -205,6 +207,8 @@ class ReflectionManager:
         robot_id: Optional[int] = None,
         step: Optional[int] = None,
     ) -> str:
+        if not self.enable_memory:
+            return ""
         mem = self._fit_memory(text)
         st = self._get_state(robot_id)
         # Adjacent-duplicate guard
@@ -228,8 +232,9 @@ class ReflectionManager:
     def get_divergence_log(self, robot_id: Optional[int] = None) -> List[str]:
         return list(self._get_state(robot_id).divergence_log)
 
-    @staticmethod
-    def _push_divergence_entry(st: _RobotReflectionState, text: str) -> None:
+    def _push_divergence_entry(self, st: _RobotReflectionState, text: str) -> None:
+        if not self.enable_memory:
+            return
         clean = " ".join(str(text).replace("\n", " ").split())[:64].rstrip()
         if clean and (not st.divergence_log or st.divergence_log[-1] != clean):
             st.divergence_log.append(clean)
@@ -409,6 +414,7 @@ class ReflectionManager:
                     raw_msg = f"Stall MI={mi_proxy:.2f}; replan"
 
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
+            mem_out: Optional[str] = mem if mem else None
             st.last_plan_or_event_a_step = step
             st.last_event_a_step = step
             self.event_a_triggers += 1
@@ -417,7 +423,7 @@ class ReflectionManager:
                 reason=reason,
                 mi_proxy=mi_proxy,
                 progress=progress,
-                memory_entry=mem,
+                memory_entry=mem_out,
                 force_replan=True,
                 step=step,
                 target_cid=target_community_id,

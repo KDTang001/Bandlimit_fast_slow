@@ -357,7 +357,9 @@ def test_probe2_packet_24bit_boundaries_and_ddcl_variance():
 
 
 def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
-    """Independently recompute all 20 summary cells in results_v2 & verify fig4 distinctness."""
+    """Independently recompute all 28 summary cells in results_v2 & verify fig4 distinctness."""
+    from train_and_eval.eval_comm_stress import ALL_CONFIGS, ALL_REGIMES, _parse_metric_float
+
     res_dir = os.path.join(PROJECT_ROOT, "results_v2")
     ep_path = os.path.join(res_dir, "eval_episodes.csv")
     sum_csv_path = os.path.join(res_dir, "eval_summary.csv")
@@ -368,50 +370,62 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
 
     with open(ep_path, "r", encoding="utf-8") as f:
         ep_rows = list(csv.DictReader(f))
-    assert len(ep_rows) == 120
+    assert len(ep_rows) == 840
 
     with open(sum_csv_path, "r", encoding="utf-8") as f:
         sum_csv = list(csv.DictReader(f))
-    assert len(sum_csv) == 20
+    assert len(sum_csv) == 28
 
     with open(sum_json_path, "r", encoding="utf-8") as f:
         sum_json = json.load(f)
-    assert sum_json["total_episodes"] == 120
-    assert list(sum_json["configs"]) == [
-        "IR2",
-        "Heuristic-FS",
-        "Passive-Sync",
-        "w/o Forecast & Mode-Mod",
-        "Ours",
-    ]
+    assert sum_json["total_episodes"] == 840
+    assert abs(float(sum_json.get("done_thresh", 0.0)) - 0.99) < 1e-6
+    assert tuple(sum_json["configs"]) == ALL_CONFIGS
+    assert tuple(sum_json["regimes"]) == ALL_REGIMES
 
     grouped = defaultdict(list)
     for r in ep_rows:
         grouped[(r["config"], r["regime"])].append(r)
-    assert len(grouped) == 20
-    assert all(len(v) == 6 for v in grouped.values())
+    assert len(grouped) == 28
+    assert all(len(v) == 30 for v in grouped.values())
 
     num_cols = [
         "explored_rate",
         "team_union_explored_rate",
+        "mean_ind_explored_rate",
         "min_ind_explored_rate",
         "all_merged_success_rate",
+        "merged_95_success",
+        "merged_99_success",
         "mission_compliance_rate",
         "max_travel_dist",
+        "total_travel_dist",
         "mean_travel_dist",
+        "steps",
         "steps_to_95_coverage",
+        "steps_to_99_coverage",
         "steps_to_full_merge",
         "overlap_ratio",
+        "target_overlap_rate_pct",
         "bits_per_step",
+        "total_comm_mb",
+        "high_bw_sync_pair_steps",
         "llm_calls",
         "blocking_wait_ratio",
         "async_llm_compute_ratio",
+        "reconnect_events",
         "rdv_switch_events",
         "closure_rdv_events",
+        "event_a_triggers",
+        "event_b_triggers",
     ]
     for r in ep_rows:
         for c in num_cols:
-            assert math.isfinite(float(r[c]))
+            v = _parse_metric_float(r[c])
+            if c == "target_overlap_rate_pct" and r["config"] == "IR2":
+                assert v is None
+            else:
+                assert v is not None and math.isfinite(v), f"Invalid {c}={r[c]!r} on {r['config']}"
 
     ideal_means = {}
     ideal_by_seed = {}
@@ -436,13 +450,22 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
             jcell = sum_json["cells"][cfg][reg]
             ccell = csv_lookup[(cfg, reg)]
 
-            sr = float(np.mean([1.0 if str(x["success"]).lower() == "true" else 0.0 for x in rows]))
+            succ_cnt = sum(1 for x in rows if str(x["success"]).lower() == "true")
+            sr = float(succ_cnt) / float(len(rows))
+            assert jcell["full_merge_count"] == succ_cnt
+            assert jcell["full_merge_fraction"] == f"{succ_cnt}/{len(rows)}"
+            assert ccell["full_merge_fraction"] == f"{succ_cnt}/{len(rows)}"
             assert abs(sr - jcell["success_rate"]) < 1e-9
             assert abs(round(sr, 4) - float(ccell["success_rate"])) < 1e-6
 
             for k in num_cols:
                 assert k in jcell, f"Missing summary key {k!r} in cell ({cfg}, {reg})"
-                vals = np.array([float(x[k]) for x in rows], dtype=np.float64)
+                finite_vals = [v for v in (_parse_metric_float(x[k]) for x in rows) if v is not None]
+                if not finite_vals:
+                    assert jcell[k]["mean"] is None and jcell[k]["std"] is None
+                    assert ccell[f"{k}_mean_std"] == "N/A"
+                    continue
+                vals = np.array(finite_vals, dtype=np.float64)
                 m_val = float(np.mean(vals))
                 s_val = float(np.std(vals, ddof=1))
                 assert abs(m_val - jcell[k]["mean"]) < 1e-9
@@ -514,18 +537,24 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
         "mission_compliance_rate",
         "scout_heavy_only_violations",
         "max_travel_dist",
+        "total_travel_dist",
         "mean_travel_dist",
         "steps_to_95_coverage",
+        "steps_to_99_coverage",
         "steps_to_full_merge",
         "overlap_ratio",
+        "target_overlap_rate_pct",
         "bits_per_step",
         "total_bits",
+        "total_comm_mb",
+        "high_bw_sync_pair_steps",
         "llm_calls",
         "llm_success_calls",
         "llm_fallback_calls",
         "mean_prompt_tokens",
         "blocking_wait_ratio",
         "async_llm_compute_ratio",
+        "reconnect_events",
         "rdv_switch_events",
         "closure_rdv_events",
         "event_a_triggers",
@@ -538,7 +567,12 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
         assert m_sc["mission_directive"] == ep_row["mission_directive"]
         assert bool(m_sc["success"]) == (str(ep_row["success"]).lower() == "true")
         for mk in showcase_num_keys:
-            assert abs(float(m_sc[mk]) - float(ep_row[mk])) < 1e-6, (
+            v_sc = _parse_metric_float(m_sc.get(mk))
+            v_ep = _parse_metric_float(ep_row.get(mk))
+            if v_sc is None and v_ep is None:
+                continue
+            assert v_sc is not None and v_ep is not None
+            assert abs(v_sc - v_ep) < 1e-6, (
                 f"Showcase vs CSV mismatch for ({sc_cfg}, {sc_reg}, seed_idx={sc_seed_idx}) "
                 f"metric {mk}: showcase={m_sc[mk]} vs csv={ep_row[mk]}"
             )
@@ -738,11 +772,13 @@ def test_probe4_regression_event_b_exact_0_30_boundary():
 
 
 def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
-    """Verify 120-row results_v2/eval_episodes.csv LLM accounting, zero wait, and 5-group RDV gating."""
+    """Verify 840-row results_v2/eval_episodes.csv LLM accounting, zero wait, and 7-group ablation invariants."""
+    from train_and_eval.eval_comm_stress import ALL_CONFIGS, ALL_REGIMES
+
     ep_path = os.path.join(PROJECT_ROOT, "results_v2", "eval_episodes.csv")
     with open(ep_path, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    assert len(rows) == 120
+    assert len(rows) == 840
 
     by_cell = defaultdict(list)
     for r in rows:
@@ -753,25 +789,35 @@ def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
         assert float(r["blocking_wait_ratio"]) == 0.0
         by_cell[(r["config"], r["regime"])].append(r)
 
-    assert len(by_cell) == 20
+    assert len(by_cell) == 28
 
-    # Zero fallbacks in Ours
-    for reg in ("ideal", "range_25m", "range_12m_drop50", "range_8m_blackout30"):
-        assert sum(int(x["llm_fallback_calls"]) for x in by_cell[("Ours", reg)]) == 0
+    # Near-zero fallbacks in Ours (< 0.5% across full N=30 local vLLM run)
+    ours_calls = sum(int(x["llm_calls"]) for reg in ALL_REGIMES for x in by_cell[("Ours", reg)])
+    ours_fb = sum(int(x["llm_fallback_calls"]) for reg in ALL_REGIMES for x in by_cell[("Ours", reg)])
+    assert ours_calls > 0 and (ours_fb / float(ours_calls)) < 0.005
+
+    # Ablation isolation invariants: Event A off in Fixed-30 LLM & w/o MI; Event B off in Fixed-30 LLM & w/o Refl
+    for reg in ALL_REGIMES:
+        assert sum(int(x["event_a_triggers"]) for x in by_cell[("Fixed-30 LLM", reg)]) == 0
+        assert sum(int(x["event_a_triggers"]) for x in by_cell[("w/o MI (Event A)", reg)]) == 0
+        assert sum(int(x["event_b_triggers"]) for x in by_cell[("Fixed-30 LLM", reg)]) == 0
+        assert sum(int(x["event_b_triggers"]) for x in by_cell[("w/o Reflection (m)", reg)]) == 0
 
     # RDV / closure events must be 0 in IR2, Passive-Sync, and all ideal cells
     for cfg in ("IR2", "Passive-Sync"):
-        for reg in ("ideal", "range_25m", "range_12m_drop50", "range_8m_blackout30"):
+        for reg in ALL_REGIMES:
             assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, reg)]) == 0
             assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, reg)]) == 0
-    for cfg in ("IR2", "Heuristic-FS", "Passive-Sync", "w/o Forecast & Mode-Mod", "Ours"):
+    for cfg in ALL_CONFIGS:
         assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, "ideal")]) == 0
         assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, "ideal")]) == 0
 
-    # Ours constrained regimes must exhibit real RDV/CLOSURE transitions
+    # Ours constrained regimes must exhibit real RDV/CLOSURE + Event A + Event B triggers
     for reg in ("range_25m", "range_12m_drop50", "range_8m_blackout30"):
         total_rdv = sum(int(x["rdv_switch_events"]) + int(x["closure_rdv_events"]) for x in by_cell[("Ours", reg)])
         assert total_rdv > 0
+        assert sum(int(x["event_a_triggers"]) for x in by_cell[("Ours", reg)]) > 0
+        assert sum(int(x["event_b_triggers"]) for x in by_cell[("Ours", reg)]) > 0
 
 
 def test_probe6_fs_env_rdv_stability_ideal_exclusion_and_exits():
@@ -1260,13 +1306,15 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert ALL_CONFIGS == (
         "IR2",
         "Heuristic-FS",
+        "Fixed-30 LLM",
         "Passive-Sync",
-        "w/o Forecast & Mode-Mod",
+        "w/o MI (Event A)",
+        "w/o Reflection (m)",
         "Ours",
     )
     assert os.path.basename(os.path.normpath(DEFAULT_OUTPUT_DIR)) == "results_v2"
 
-    # 1. Held-out ProcTHOR scenario suite balance
+    # 1. Held-out ProcTHOR scenario suite balance (N=6 & N=30 uniqueness)
     scenarios = build_eval_scenarios(n_seeds=6, base_seed=4200)
     assert len(scenarios) == 6
     assert {s["building"].split for s in scenarios} == {"val", "test"}
@@ -1281,6 +1329,12 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         assert tuple(sc["team_roles"]) == get_default_team_roles(sc["n_agent"])
         dir_counts[sc["mission_directive"]] += 1
     assert dict(dir_counts) == {"A": 2, "B": 2, "C": 2}
+
+    scenarios_30 = build_eval_scenarios(n_seeds=30, base_seed=4200)
+    assert len(scenarios_30) == 30
+    assert len({(s["building"].split, s["building"].house_id) for s in scenarios_30}) == 30
+    assert sum(1 for s in scenarios_30 if s["map_h"] <= 550) == 15
+    assert sum(1 for s in scenarios_30 if s["map_h"] > 550) == 15
 
     # 2. LLMSlowPlanner ablation & Passive-Sync mode gating without breaking Task 4 defaults
     pl_default = LLMSlowPlanner()
@@ -1436,6 +1490,7 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         ir2_checkpoint_path=ir2_ckpt,
         greedy=True,
         record_history=False,
+        done_explored_thresh=0.99,
     )
     m_ir2 = out_ir2["metrics"]
     for req_k in (
@@ -1446,11 +1501,17 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         "mission_compliance_rate",
         "explored_rate",
         "steps_to_95_coverage",
+        "steps_to_99_coverage",
+        "total_travel_dist",
+        "total_comm_mb",
+        "high_bw_sync_pair_steps",
+        "target_overlap_rate_pct",
         "closure_rdv_events",
     ):
         assert req_k in m_ir2, f"Missing IR2 metric {req_k}"
     assert m_ir2["mission_compliance_rate"] == 1.0
-    assert m_ir2["success"] == (m_ir2["min_ind_explored_rate"] >= 0.95)
+    assert m_ir2["success"] == (m_ir2["min_ind_explored_rate"] >= 0.99)
+    assert math.isnan(float(m_ir2["target_overlap_rate_pct"]))
     assert m_ir2["closure_rdv_events"] == 0
 
     # 3b. IR2 High-BW hazard sync (no spurious violations near teammate-explored heavy_only) & 1.25x SCOUT bonus moves

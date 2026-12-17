@@ -1188,6 +1188,10 @@ class CommChannel:
         """Total cumulative communication bits logged across all steps."""
         return int(sum(entry["total_bits"] for entry in self.step_bits_log))
 
+    def get_total_high_bw_pair_steps(self) -> int:
+        """Total unordered HIGH_BW robot-pair steps logged across the episode."""
+        return int(sum(int(entry.get("num_high_bw_links", 0)) // 2 for entry in self.step_bits_log))
+
     def get_mean_bits_per_step(self) -> float:
         """Mean total communication bits per logged step."""
         if not self.step_bits_log:

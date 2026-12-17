@@ -609,6 +609,7 @@ class FastSlowEnv:
         self.step_count: int = 0
         self.done: bool = False
         self.steps_to_95_coverage: Optional[int] = None
+        self.steps_to_99_coverage: Optional[int] = None
         self.steps_to_full_merge: Optional[int] = None
 
         # Per-robot decentralized beliefs & strictly scanned semantic layers
@@ -757,6 +758,8 @@ class FastSlowEnv:
             for i in range(self.n_agent)
         ]
         self.overlap_ratio: float = self.compute_overlap_ratio()
+        self.target_overlap_steps: int = 0
+        self.target_eval_steps: int = 0
         self.llm_calls: int = 0
         self.blocking_wait_sec: float = 0.0
         self.async_llm_latency_sec: float = 0.0
@@ -2721,6 +2724,7 @@ class FastSlowEnv:
                         self.last_event_b_force_step[i] = int(self.step_count)
                         memories = self._get_reflection_memories(i)
                         pos_xy = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
+                        self._poll_async_plan(i, cg_post, pos_xy)
                         self._submit_async_plan_request(
                             robot_id=i,
                             cg=cg_post,
@@ -2952,6 +2956,38 @@ class FastSlowEnv:
                 best_pos = cand
         return best_pos
 
+    def _record_step_target_overlap(self) -> None:
+        """Record whether >=2 actively exploring robots target the same spatial region."""
+        explore_pts: List[Tuple[float, float]] = []
+        for i in range(self.n_agent):
+            plan = self.current_plans[i]
+            if plan is None or str(getattr(plan, "mode", "EXPLORE")).upper() != "EXPLORE":
+                continue
+            pt: Optional[Tuple[float, float]] = None
+            seq = getattr(plan, "target_sequence", None) or []
+            if seq:
+                tm_nodes = self.topo_managers[i].communities
+                cnode = tm_nodes.get(int(seq[0]))
+                if cnode is not None:
+                    pt = (float(cnode.centroid[0]), float(cnode.centroid[1]))
+            if pt is None:
+                mpath = getattr(plan, "macro_path", None) or []
+                if mpath:
+                    pt = (float(mpath[-1][0]), float(mpath[-1][1]))
+            if pt is not None:
+                explore_pts.append(pt)
+        if len(explore_pts) < 2:
+            return
+        self.target_eval_steps += 1
+        overlap_radius = max(80.0, 0.16 * float(max(self.map_h, self.map_w)))
+        for idx_a in range(len(explore_pts)):
+            ax, ay = explore_pts[idx_a]
+            for idx_b in range(idx_a + 1, len(explore_pts)):
+                bx, by = explore_pts[idx_b]
+                if math.hypot(ax - bx, ay - by) <= overlap_radius:
+                    self.target_overlap_steps += 1
+                    return
+
     def step(
         self,
         action_indices: Sequence[int],
@@ -2960,6 +2996,7 @@ class FastSlowEnv:
         if len(action_indices) != self.n_agent:
             raise ValueError(f"Expected {self.n_agent} actions, got {len(action_indices)}")
 
+        self._record_step_target_overlap()
         prev_positions = [p.copy() for p in self.robot_positions]
         step_dists: List[float] = []
         newly_revealed_team_per_robot: List[int] = []
@@ -3109,6 +3146,8 @@ class FastSlowEnv:
 
         if self.steps_to_95_coverage is None and self.explored_rate >= 0.95:
             self.steps_to_95_coverage = int(self.step_count)
+        if self.steps_to_99_coverage is None and self.explored_rate >= 0.99:
+            self.steps_to_99_coverage = int(self.step_count)
         if self.steps_to_full_merge is None and min_ind_rate >= self.done_explored_thresh:
             self.steps_to_full_merge = int(self.step_count)
 
@@ -3190,6 +3229,14 @@ class FastSlowEnv:
         """Return full episode metrics dictionary."""
         min_ind_rate = float(min(self.all_explored_rate)) if self.all_explored_rate else 0.0
         all_merged_ok = bool(min_ind_rate >= self.done_explored_thresh)
+        total_bits = int(self.comm_channel.get_total_bits())
+        total_comm_mb = float(total_bits) / (8.0 * 1024.0 * 1024.0)
+        high_bw_pair_steps = int(self.comm_channel.get_total_high_bw_pair_steps())
+        target_overlap_pct = (
+            100.0 * float(self.target_overlap_steps) / float(self.target_eval_steps)
+            if self.target_eval_steps > 0
+            else 0.0
+        )
         return {
             "steps": int(self.step_count),
             "n_agent": int(self.n_agent),
@@ -3199,12 +3246,21 @@ class FastSlowEnv:
             "mean_ind_explored_rate": float(np.mean(self.all_explored_rate)),
             "min_ind_explored_rate": float(min_ind_rate),
             "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
+            "merged_95_success": bool(min_ind_rate >= 0.95),
+            "merged_99_success": bool(min_ind_rate >= 0.99),
             "max_travel_dist": float(max(self.travel_dists)) if self.travel_dists else 0.0,
+            "total_travel_dist": float(sum(self.travel_dists)) if self.travel_dists else 0.0,
             "mean_travel_dist": float(np.mean(self.travel_dists)) if self.travel_dists else 0.0,
             "overlap_ratio": float(self.overlap_ratio),
+            "target_overlap_rate_pct": float(target_overlap_pct),
             "steps_to_95_coverage": (
                 int(self.steps_to_95_coverage)
                 if self.steps_to_95_coverage is not None
+                else int(self.max_steps)
+            ),
+            "steps_to_99_coverage": (
+                int(self.steps_to_99_coverage)
+                if self.steps_to_99_coverage is not None
                 else int(self.max_steps)
             ),
             "steps_to_full_merge": (
@@ -3216,7 +3272,9 @@ class FastSlowEnv:
             "scout_heavy_only_violations": int(self.scout_heavy_only_violations),
             "team_roles": list(self.team_roles),
             "bits_per_step": float(self.comm_channel.get_mean_bits_per_step()),
-            "total_bits": int(self.comm_channel.get_total_bits()),
+            "total_bits": total_bits,
+            "total_comm_mb": float(total_comm_mb),
+            "high_bw_sync_pair_steps": high_bw_pair_steps,
             "llm_calls": int(self.llm_calls),
             "blocking_wait_sec": float(self.blocking_wait_sec),
             "async_llm_latency_sec": float(self.async_llm_latency_sec),

@@ -937,6 +937,7 @@ class LLMSlowPlanner:
         self._lock = threading.Lock()
         self._next_request_id = 0
         self._inflight: Dict[int, Dict[str, Any]] = {}
+        self._retired_futures: List[Any] = []
         self._runtime_states: Dict[int, RobotPlanRuntimeState] = {}
         self.llm_success_calls: int = 0
         self.llm_fallback_calls: int = 0
@@ -946,19 +947,22 @@ class LLMSlowPlanner:
         """Reset per-episode in-flight queues, runtime state, and call telemetry."""
         with self._lock:
             self._inflight.clear()
+            self._retired_futures.clear()
             self._runtime_states.clear()
         self.llm_success_calls = 0
         self.llm_fallback_calls = 0
         self.prompt_tokens_list.clear()
 
     def drain_inflight_outcomes(self) -> None:
-        """Resolve trailing unpolled in-flight futures after an episode ends."""
+        """Resolve trailing unpolled in-flight and retired futures after an episode ends."""
         with self._lock:
-            entries = list(self._inflight.items())
+            futs_to_resolve = [entry["future"] for entry in self._inflight.values()]
+            futs_to_resolve.extend(self._retired_futures)
             self._inflight.clear()
-        for _rid, entry in entries:
+            self._retired_futures.clear()
+        for fut in futs_to_resolve:
             try:
-                res = entry["future"].result(timeout=float(self.timeout_sec) + 2.0)
+                res = fut.result(timeout=float(self.timeout_sec) + 2.0)
                 if res.get("used_fallback", False):
                     self.llm_fallback_calls += 1
                 else:
@@ -1868,6 +1872,9 @@ class LLMSlowPlanner:
                     teammate_beliefs=list(teammate_beliefs or []),
                 )
             )
+            prev_entry = self._inflight.get(robot_id)
+            if prev_entry is not None:
+                self._retired_futures.append(prev_entry["future"])
             self._inflight[robot_id] = {
                 "request_id": req_id,
                 "future": fut,
