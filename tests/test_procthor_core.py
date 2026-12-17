@@ -2503,8 +2503,33 @@ def test_task3_host_closure_32bit_recall_termination_and_scout_safety():
     env.graph_generators[1].node_utility = np.zeros(2, dtype=np.float32)
     env.graph_generators[1].guidepost = np.zeros((2, 1), dtype=np.float32)
     env._last_prepared_obs[1]["edge_inputs"][0, 0] = 1
+    # Stood-down peer 1 with a stale EXPLORE plan must NOT contribute to target_overlap evaluation
+    env.current_plans[1] = SlowPlan(
+        mode="EXPLORE",
+        target_sequence=[],
+        rendezvous_hub=None,
+        predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False,
+        reason_summary="stale_peer1",
+        macro_path=[(260.0, 180.0)],
+        created_step=10,
+    )
+    env.current_plans[2] = SlowPlan(
+        mode="EXPLORE",
+        target_sequence=[],
+        rendezvous_hub=None,
+        predicted_teammate_cleared=[],
+        switch_to_rdv_after_first_comm=False,
+        reason_summary="active_peer2",
+        macro_path=[(260.0, 180.0)],
+        created_step=10,
+    )
+    eval_before_sd = env.target_eval_steps
+    overlap_before_sd = env.target_overlap_steps
     calls_before_p1 = len(spy.submit_calls)
     env.step([0, 0, 0])  # step_count = 31
+    assert env.target_eval_steps == eval_before_sd
+    assert env.target_overlap_steps == overlap_before_sd
     assert np.array_equal(env.robot_positions[1], p1_pos)
     assert env._compute_local_anomaly_flag(1) == ANOMALY_RECALL_ACK
 
@@ -2543,6 +2568,95 @@ def test_task3_host_closure_32bit_recall_termination_and_scout_safety():
     assert info_end["decentralized_done"] is True
     assert info_end["steps_to_host_closure"] == 16
     assert info_end["recall_propagation_steps"] >= 1
+
+
+def test_task3_host_recall_sweep_preserves_lipschitz_portal():
+    import math
+    from env.fs_env import FastSlowEnv
+    from maps.procthor_adapter import ROOM_TYPE_IDS, ProcTHORBuilding
+
+    # U-room geometry with central dividing wall forcing detour around y >= 206 (rho > 1.8)
+    h, w = 280, 280
+    gt = np.full((h, w), 255, dtype=np.uint8)
+    gt[0:8, :] = 1
+    gt[-8:, :] = 1
+    gt[:, 0:8] = 1
+    gt[:, -8:] = 1
+    gt[8:206, 108:120] = 1
+    room = np.full((h, w), ROOM_TYPE_IDS["CORRIDOR"], dtype=np.uint8)
+    room[gt == 1] = ROOM_TYPE_IDS["WALL"]
+    b_u = ProcTHORBuilding(
+        house_id="t3_u_wall_portal",
+        split="train",
+        occupancy=gt.copy(),
+        room_type_grid=room,
+        rf_shield_grid=np.zeros((h, w), dtype=np.float32),
+        hazard_grid=np.zeros((h, w), dtype=np.uint8),
+        start_position=(75, 220),
+        num_rooms=1,
+        map_h=h,
+        map_w=w,
+    )
+    env = FastSlowEnv(
+        n_agent=2,
+        building=b_u,
+        team_roles=("HEAVY", "HEAVY"),
+        regime="range_8m_blackout30",
+        max_steps=40,
+        seed=29,
+        enable_lipschitz_portal=True,
+        enable_reward_shaping=False,
+        topo_update_interval=1,
+    )
+    env.robot_beliefs[0] = gt.copy()
+    env.self_only_beliefs[0] = gt.copy()
+    env.host_confirmed[0] = True
+    env.stand_down[0] = False
+    # Seed bottom-doorway cluster + right-wing nodes across the dividing wall so the
+    # Euclidean-closest community centroid from (75, 60) sits across the wall at (145, 60),
+    # forcing detour around y >= 206 and triggering Lipschitz portal insertion (rho > 1.8).
+    env.graph_generators[0].update_decentralized_graph(
+        own_pos=np.array([75, 220], dtype=np.int64),
+        robot_belief=env.robot_beliefs[0],
+        frontiers=np.zeros((0, 2), dtype=np.int32),
+        known_teammate_positions=[],
+        synced_route_nodes=[(145, 60)],
+        step=0,
+    )
+    env.robot_positions[0] = np.array([75, 60], dtype=np.int64)
+    env.robot_positions[1] = np.array([145, 60], dtype=np.int64)
+    env.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "mode": "EXPLORE",
+        "wx": 145.0,
+        "wy": 60.0,
+        "matched_cid": None,
+        "target_coord": (145.0, 60.0),
+        "unsynced_gain_lvl": 2,
+        "last_comm_step": 3,
+    }
+
+    # Step 5 (blackout window -> no rx_any) AND step 30 (clear window -> Peer 1 EXPLORE rx)
+    for st in (5, 30):
+        env.step_count = st
+        obs = env.prepare_step_observations()
+        portal_evs = [
+            e
+            for e in env.events_log
+            if e.get("event") == "lipschitz_portal" and e.get("robot_id") == 0 and e.get("step") == st
+        ]
+        assert len(portal_evs) == 1
+        portal_pt = (float(portal_evs[0]["portal"][0]), float(portal_evs[0]["portal"][1]))
+        assert env.current_plans[0] is not None
+        assert env.current_plans[0].mode == "CLOSURE_RDV"
+        assert env.current_plans[0].macro_path
+        first_wp = env.current_plans[0].macro_path[0]
+        assert math.hypot(float(first_wp[0]) - portal_pt[0], float(first_wp[1]) - portal_pt[1]) < 1e-3
+        # Rebuilt observation must carry positive b_feat guidance anchored at the preserved portal
+        n_loc = int(obs[0]["n_nodes"])
+        coords = env.graph_generators[0].node_coords[:n_loc].astype(np.float64)
+        p_idx = int(np.argmin(np.linalg.norm(coords - np.asarray(portal_pt, dtype=np.float64), axis=1)))
+        assert float(obs[0]["node_features_raw"][p_idx, 4]) > 0.25
 
 
 def test_task3_rendezvous_ignores_zero_delta_already_synced_peer():

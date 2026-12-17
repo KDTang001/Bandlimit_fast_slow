@@ -1183,7 +1183,7 @@ class FastSlowEnv:
                 plan.fast_behavior = "THOROUGH_CLOSURE"
 
         self.fast_behaviors[robot_id] = "THOROUGH_CLOSURE"
-        self.i_rdv[robot_id] = 1.0 if target_mode == "CLOSURE_RDV" else 0.0
+        self.i_rdv[robot_id] = 1.0 if (target_mode == "CLOSURE_RDV" and self.enable_slow_rdv) else 0.0
         self.awaiting_first_comm_switch[robot_id] = False
         self.anchor_b_from_first[robot_id] = True
 
@@ -2302,7 +2302,7 @@ class FastSlowEnv:
             return bool(getattr(res, "force_replan", getattr(res, "triggered", bool(res))))
         return False
 
-    def _maybe_insert_lipschitz_portal(self, robot_id: int, pos_xy: Tuple[float, float]) -> None:
+    def _maybe_insert_lipschitz_portal(self, robot_id: int, pos_xy: Tuple[float, float]) -> bool:
         """Insert a belief-only Lipschitz bottleneck portal along macro_path if rho > 1.8."""
         plan = self.current_plans[robot_id]
         if (
@@ -2311,7 +2311,7 @@ class FastSlowEnv:
             or plan is None
             or not plan.macro_path
         ):
-            return
+            return False
         gg = self.graph_generators[robot_id]
         triggered, rho, portal_pt, new_pg = self.reward_shaper.check_and_insert_lipschitz_portal(
             robot_pos=pos_xy,
@@ -2333,8 +2333,10 @@ class FastSlowEnv:
                     "portal": portal_pt,
                 }
             )
+            return True
+        return False
 
-    def _update_communities_and_slow_plans(self) -> None:
+    def _update_communities_and_slow_plans(self, apply_host_portal: bool = True) -> None:
         """Update per-robot TopoCommunityManager & poll/invoke slow planners."""
         slow_sig = inspect.signature(self.slow_planner.update) if hasattr(self.slow_planner, "update") else None
         slow_params = set(slow_sig.parameters.keys()) if slow_sig is not None else set()
@@ -2365,7 +2367,7 @@ class FastSlowEnv:
                     self._update_topo_for_robot(i)
                 unacked_peers = self._get_unacked_recall_peers(i)
                 self._manage_host_recall_sweep(i, tm.community_graph, pos_xy, unacked_peers)
-                if not self.stand_down[i]:
+                if apply_host_portal and (not self.stand_down[i]):
                     self._maybe_insert_lipschitz_portal(i, pos_xy)
                 continue
 
@@ -2774,7 +2776,9 @@ class FastSlowEnv:
         device: Union[str, torch.device] = "cpu",
     ) -> List[Dict[str, Any]]:
         """Execute slow-loop updates, graph encoding, CommChannel sync, & RDV transitions."""
-        self._update_communities_and_slow_plans()
+        # Defer host Lipschitz portal insertion until after Stage 3 sweep refresh so
+        # Stage 3 packet updates cannot overwrite an earlier portal in the same step.
+        self._update_communities_and_slow_plans(apply_host_portal=False)
 
         base_obs = [self._assemble_single_obs(i) for i in range(self.n_agent)]
 
@@ -3022,6 +3026,7 @@ class FastSlowEnv:
                 topo_updated_stage3 = True
 
             sweep_updated = False
+            portal_inserted = False
             exited_rdv = False
             hub_rotated = False
             switched = False
@@ -3034,9 +3039,11 @@ class FastSlowEnv:
                 else:
                     self.stand_down[i] = False
                     pos_xy_i = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
-                    sweep_updated = self._manage_host_recall_sweep(
-                        i, self.topo_managers[i].community_graph, pos_xy_i, unacked_after
-                    )
+                    if comm_rx_any or topo_updated_stage3:
+                        sweep_updated = self._manage_host_recall_sweep(
+                            i, self.topo_managers[i].community_graph, pos_xy_i, unacked_after
+                        )
+                    portal_inserted = self._maybe_insert_lipschitz_portal(i, pos_xy_i)
             else:
                 # Reconnection & Event B reflection check
                 if reconnected_with:
@@ -3225,8 +3232,16 @@ class FastSlowEnv:
                     just_highbw_synced=just_highbw_synced,
                 )
 
-            # Update graph & observation tensors if belief merged, semantic layers merged, RDV exited/switched, hub rotated, or sweep updated
-            if delta_sum > 0 or any_semantic_merged or switched or exited_rdv or hub_rotated or sweep_updated:
+            # Update graph & observation tensors if belief merged, semantic layers merged, RDV exited/switched, hub rotated, sweep updated, or portal inserted
+            if (
+                delta_sum > 0
+                or any_semantic_merged
+                or switched
+                or exited_rdv
+                or hub_rotated
+                or sweep_updated
+                or portal_inserted
+            ):
                 if (delta_sum > 0 or self.synced_route_nodes[i]) and not graph_updated_stage3:
                     self.graph_generators[i].update_decentralized_graph(
                         own_pos=self.robot_positions[i],
@@ -3326,6 +3341,8 @@ class FastSlowEnv:
         """Record whether >=2 actively exploring robots target the same spatial region."""
         explore_pts: List[Tuple[float, float]] = []
         for i in range(self.n_agent):
+            if self.stand_down[i]:
+                continue
             plan = self.current_plans[i]
             if plan is None or str(getattr(plan, "mode", "EXPLORE")).upper() != "EXPLORE":
                 continue
@@ -3547,7 +3564,9 @@ class FastSlowEnv:
         # Compute step rewards (before updating graphs so local_graph reflects prev_pos!)
         rewards: List[float] = []
         for i in range(self.n_agent):
-            if self.enable_reward_shaping and self.reward_shaper is not None:
+            if stand_down_before[i]:
+                rewards.append(float(term_r))
+            elif self.enable_reward_shaping and self.reward_shaper is not None:
                 plan = self.current_plans[i]
                 mode = str(plan.mode).upper() if plan is not None else "EXPLORE"
                 tm_nodes = self.topo_managers[i].communities
