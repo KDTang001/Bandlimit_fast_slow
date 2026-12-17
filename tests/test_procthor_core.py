@@ -655,6 +655,116 @@ def test_recall_32bit_codes_surprise_bypass_and_relay_forwarding():
         assert res_r.received_packets[0][2]["anomaly_flag"] == ANOMALY_RECALL_ACK
 
 
+def test_extract_valid_frontiers_preserves_doorways_filters_slivers_and_zero_gt():
+    """Task 2: zero-GT valid frontier extraction filters slivers, keeps 20px doorways, populates valid_frontier_count."""
+    import dataclasses
+    import inspect
+    import networkx as nx
+
+    from env.topo_community import CommunityNode, TopoCommunityManager, extract_valid_frontiers
+
+    # 1. Closed 400x400 room with a 3-block corner wall ray sliver -> empty valid frontiers
+    closed_belief = np.full((400, 400), 127, dtype=np.uint8)
+    closed_belief[96:304, 96:304] = 1      # 8px outer walls (blocks 24..75)
+    closed_belief[104:296, 104:296] = 255  # explored interior (blocks 26..73)
+    closed_belief[104:108, 104:116] = 127  # 3-block corner ray sliver (12x4 px)
+
+    v_closed, n_closed, sizes_closed = extract_valid_frontiers(closed_belief)
+    assert isinstance(v_closed, np.ndarray) and v_closed.shape == (0, 2)
+    assert n_closed == 0
+    assert sizes_closed == []
+
+    # Also verify a 1-block wall pinhole into exterior 127 void is filtered out
+    pinhole_belief = closed_belief.copy()
+    pinhole_belief[200:204, 296:304] = 127
+    v_pin, n_pin, sizes_pin = extract_valid_frontiers(pinhole_belief)
+    assert v_pin.shape == (0, 2) and n_pin == 0 and sizes_pin == []
+
+    # 2. Two-room 400x400 belief with 20px (5-block) doorway into unexplored 160x160 room
+    door_belief = np.full((400, 400), 127, dtype=np.uint8)
+    door_belief[100:300, 36:204] = 1
+    door_belief[108:292, 44:196] = 255    # explored left room
+    door_belief[112:288, 196:372] = 1     # unexplored right room walls
+    door_belief[120:280, 204:364] = 127   # 160x160 unexplored right room interior
+    door_belief[190:210, 196:204] = 127   # 20px doorway opening (even unaligned mod 4)
+
+    v_door, n_door, sizes_door = extract_valid_frontiers(door_belief)
+    assert v_door.ndim == 2 and v_door.shape[1] == 2
+    assert len(v_door) >= 4
+    assert n_door >= 1
+    assert sum(sizes_door) == len(v_door)
+    assert all(s > 0 for s in sizes_door)
+
+    # Diagonal 20px doorway into unexplored wing is also preserved
+    diag_belief = np.full((400, 400), 127, dtype=np.uint8)
+    yy, xx = np.ogrid[:400, :400]
+    in_bounds = (yy >= 40) & (yy < 360) & (xx >= 40) & (xx < 360)
+    border = in_bounds & ((yy < 48) | (yy >= 352) | (xx < 48) | (xx >= 352))
+    diag_wall = in_bounds & (np.abs((yy + xx) - 400) <= 5)
+    diag_door = np.abs(yy - xx) < 15  # ~21px perpendicular opening along y=x
+    diag_belief[in_bounds & (yy + xx < 400)] = 255
+    diag_belief[border | (diag_wall & ~diag_door)] = 1
+    v_diag, n_diag, sizes_diag = extract_valid_frontiers(diag_belief)
+    assert len(v_diag) >= 4 and n_diag >= 1 and sum(sizes_diag) == len(v_diag)
+
+    # 3. Zero-GT constraint & CommunityNode backward compatibility + population
+    for fn in (extract_valid_frontiers, TopoCommunityManager.__init__, TopoCommunityManager.update):
+        params = inspect.signature(fn).parameters
+        assert "ground_truth" not in params
+        assert "explored_rate" not in params
+        assert "total_gt_free" not in params
+
+    c_fields = [f.name for f in dataclasses.fields(CommunityNode)]
+    assert c_fields[-1] == "valid_frontier_count"
+    pos9 = CommunityNode(0, np.array([10.0, 10.0]), [(10, 10)], 1.0, 0, 0.0, 0.0, True, 0)
+    assert pos9.valid_frontier_count == 0
+    pos16 = CommunityNode(0, np.array([10.0, 10.0]), [(10, 10)], 1.0, 0, 0.0, 0.0, True, 0, "UNKNOWN", 0, 0.0, False, False, 0, 0.0)
+    assert pos16.valid_frontier_count == 0
+
+    def _build_grid_graph(bel):
+        g = nx.Graph()
+        pts = []
+        for y in range(120, 285, 35):
+            for x in range(60, 195, 35):
+                if bel[y, x] == 255:
+                    pts.append((x, y))
+                    g.add_node((x, y))
+        for i, u in enumerate(pts):
+            for v in pts[i + 1 :]:
+                d = float(np.hypot(u[0] - v[0], u[1] - v[1]))
+                if d <= 55.0:
+                    g.add_edge(u, v, dist=d, weight=1.0 / d)
+        return g, np.asarray(pts, dtype=np.float64)
+
+    g_closed, coords_closed = _build_grid_graph(closed_belief)
+    tm_closed = TopoCommunityManager(robot_id=0, map_shape=(400, 400), min_communities=4, max_communities=10)
+    cg_closed = tm_closed.update(
+        global_graph=g_closed,
+        node_coords=coords_closed,
+        node_utility=None,
+        robot_belief=closed_belief,
+        own_pos=(180, 180),
+        step=5,
+    )
+    assert sum(c.frontier_count for c in cg_closed.nodes.values()) > 0
+    assert sum(c.valid_frontier_count for c in cg_closed.nodes.values()) == 0
+
+    g_door, coords_door = _build_grid_graph(door_belief)
+    tm_door = TopoCommunityManager(robot_id=0, map_shape=(400, 400), min_communities=4, max_communities=10)
+    cg_door = tm_door.update(
+        global_graph=g_door,
+        node_coords=coords_door,
+        node_utility=None,
+        robot_belief=door_belief,
+        own_pos=(165, 200),
+        step=6,
+    )
+    assert sum(c.frontier_count for c in cg_door.nodes.values()) >= sum(
+        c.valid_frontier_count for c in cg_door.nodes.values()
+    )
+    assert sum(c.valid_frontier_count for c in cg_door.nodes.values()) >= 4
+
+
 # ---------------------------------------------------------------------------
 # Task 3: Decentralized Semantic Communities & 11-Dim Gated Local Graph
 # ---------------------------------------------------------------------------

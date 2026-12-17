@@ -8,8 +8,10 @@ import igraph as ig
 import leidenalg
 import networkx as nx
 import numpy as np
+from scipy import ndimage
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import KDTree
+from skimage.measure import block_reduce
 
 from config.fs_config import (
     GLOBAL_GRAPH_KNN_RAD,
@@ -25,7 +27,6 @@ from maps.procthor_adapter import (
     ROOM_ID_TO_NAME,
     ROOM_TYPE_IDS,
 )
-from scipy import ndimage
 
 
 CoordTuple = Tuple[int, int]
@@ -74,28 +75,139 @@ def _check_collision(start: Tuple[float, float], end: Tuple[float, float], belie
     return True
 
 
+_STRUCT4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+_STRUCT8 = np.ones((3, 3), dtype=bool)
+
+
+def _has_nbr8(mask: np.ndarray) -> np.ndarray:
+    """Return boolean mask of cells having at least one 8-connected True neighbor."""
+    h, w = mask.shape[:2]
+    pad = np.pad(mask, ((1, 1), (1, 1)), mode="constant", constant_values=False)
+    return (
+        pad[0:h, 0:w]
+        | pad[0:h, 1 : w + 1]
+        | pad[0:h, 2 : w + 2]
+        | pad[1 : h + 1, 0:w]
+        | pad[1 : h + 1, 2 : w + 2]
+        | pad[2 : h + 2, 0:w]
+        | pad[2 : h + 2, 1 : w + 1]
+        | pad[2 : h + 2, 2 : w + 2]
+    )
+
+
+def _downsample_min(grid: np.ndarray, resolution: int) -> np.ndarray:
+    """Downsample 2D belief map via exact min pooling over resolution x resolution blocks."""
+    if resolution == 1:
+        return grid
+    h, w = grid.shape[:2]
+    if h % resolution == 0 and w % resolution == 0:
+        rows = np.minimum(grid[0:h:resolution], grid[1:h:resolution])
+        for r in range(2, resolution):
+            np.minimum(rows, grid[r:h:resolution], out=rows)
+        out = np.minimum(rows[:, 0:w:resolution], rows[:, 1:w:resolution])
+        for c in range(2, resolution):
+            np.minimum(out, rows[:, c:w:resolution], out=out)
+        return out
+    return block_reduce(
+        grid, block_size=(resolution, resolution), func=np.min, cval=127
+    )
+
+
 def _extract_frontiers(belief: np.ndarray) -> np.ndarray:
     """Extract frontier (x, y) pixels where free (255) borders unknown (127)."""
     if belief is None or belief.size == 0:
         return np.zeros((0, 2), dtype=np.int32)
-    h, w = belief.shape[:2]
-    unk = (belief == 127).astype(np.uint8)
-    pad = np.pad(unk, ((1, 1), (1, 1)), mode="constant", constant_values=0)
-    nbr_unk = (
-        pad[0:h, 0:w]
-        + pad[0:h, 1 : w + 1]
-        + pad[0:h, 2 : w + 2]
-        + pad[1 : h + 1, 0:w]
-        + pad[1 : h + 1, 2 : w + 2]
-        + pad[2 : h + 2, 0:w]
-        + pad[2 : h + 2, 1 : w + 1]
-        + pad[2 : h + 2, 2 : w + 2]
-    )
-    mask = (belief == 255) & (nbr_unk > 0)
+    mask = (belief == 255) & _has_nbr8(belief == 127)
     ys, xs = np.nonzero(mask)
     if len(xs) == 0:
         return np.zeros((0, 2), dtype=np.int32)
     return np.column_stack([xs, ys]).astype(np.int32)
+
+
+def extract_valid_frontiers(
+    robot_belief: np.ndarray,
+    resolution: int = 4,
+    min_cluster_cells: int = 8,
+    min_unk_pocket_blocks: int = 12,
+    min_wall_clearance_blocks: int = 2,
+) -> Tuple[np.ndarray, int, List[int]]:
+    """Calibrated zero-GT valid frontier extraction filtering corner slivers while keeping doorway pockets.
+
+    Clusters downsampled unknown frontier cells (down == 127 adjacent to 255) and keeps
+    either large frontier arcs (>= min_cluster_cells, calibrated=8 on ProcTHOR train) or
+    smaller doorway/wing arcs whose 4-connected unknown pocket (>= min_unk_pocket_blocks,
+    calibrated=12) maintains >= min_wall_clearance_blocks (calibrated=2) Chebyshev distance
+    from known walls (down == 1). Never accesses ground truth.
+    """
+    if robot_belief is None or int(resolution) <= 0:
+        return np.zeros((0, 2), dtype=np.int32), 0, []
+    belief = np.asarray(robot_belief)
+    res = int(resolution)
+    if belief.ndim != 2 or belief.shape[0] < res or belief.shape[1] < res:
+        return np.zeros((0, 2), dtype=np.int32), 0, []
+
+    down = _downsample_min(belief, res)
+    is_free = down == 255
+    is_unk = down == 127
+    if not (np.any(is_free) and np.any(is_unk)):
+        return np.zeros((0, 2), dtype=np.int32), 0, []
+
+    frontier_mask = is_unk & _has_nbr8(is_free)
+    f_ys, f_xs = np.nonzero(frontier_mask)
+    if len(f_xs) == 0:
+        return np.zeros((0, 2), dtype=np.int32), 0, []
+
+    labels, num_raw = ndimage.label(frontier_mask, structure=_STRUCT8)
+    f_lbls = labels[f_ys, f_xs]
+    raw_sizes = np.bincount(f_lbls, minlength=num_raw + 1)
+
+    keep_flags = np.zeros(num_raw + 1, dtype=bool)
+    small_cids: List[int] = []
+    for cid in range(1, num_raw + 1):
+        sz = int(raw_sizes[cid])
+        if sz >= min_cluster_cells:
+            keep_flags[cid] = True
+        elif sz > 0:
+            small_cids.append(cid)
+
+    if small_cids:
+        is_wall = down == 1
+        mwc = int(min_wall_clearance_blocks)
+        if mwc <= 1 or not np.any(is_wall):
+            eligible_unk = is_unk
+        elif mwc == 2:
+            # Chebyshev distance >= 2 from known walls equals no 8-connected wall neighbor.
+            eligible_unk = is_unk & ~_has_nbr8(is_wall)
+        else:
+            wall_cheb = ndimage.distance_transform_cdt(~is_wall, metric="chessboard")
+            eligible_unk = is_unk & (wall_cheb >= mwc)
+
+        if np.any(eligible_unk):
+            # 4-connected labeling inside eligible_unk equals exact union of reachable pockets.
+            pocket_labels, _ = ndimage.label(eligible_unk, structure=_STRUCT4)
+            pocket_sizes = np.bincount(pocket_labels.ravel())
+            slices = ndimage.find_objects(labels)
+            for cid in small_cids:
+                sl = slices[cid - 1]
+                if sl is None:
+                    continue
+                c_mask = labels[sl] == cid
+                p_ids = np.unique(pocket_labels[sl][c_mask])
+                p_ids = p_ids[p_ids > 0]
+                if len(p_ids) > 0 and int(pocket_sizes[p_ids].sum()) >= min_unk_pocket_blocks:
+                    keep_flags[cid] = True
+
+    valid_cids = [cid for cid in range(1, num_raw + 1) if keep_flags[cid]]
+    if not valid_cids:
+        return np.zeros((0, 2), dtype=np.int32), 0, []
+
+    cluster_sizes = [int(raw_sizes[cid]) for cid in valid_cids]
+    keep_pts = keep_flags[f_lbls]
+    half = res // 2
+    valid_xy = np.column_stack(
+        [f_xs[keep_pts] * res + half, f_ys[keep_pts] * res + half]
+    ).astype(np.int32)
+    return valid_xy, len(valid_cids), cluster_sizes
 
 
 @dataclass
@@ -118,6 +230,7 @@ class CommunityNode:
     has_debris: bool = False
     corridor_open_frontiers: int = 0
     known_free_m2: float = 0.0
+    valid_frontier_count: int = 0
 
     @property
     def has_heavy_only_hazard(self) -> bool:
@@ -628,6 +741,7 @@ class TopoCommunityManager:
         local_room_grid: Optional[np.ndarray] = None,
         local_shield_grid: Optional[np.ndarray] = None,
         local_hazard_grid: Optional[np.ndarray] = None,
+        valid_frontiers: Optional[np.ndarray] = None,
     ) -> CommunityGraph:
         """Update robot i's topological community graph G_{g,i}."""
         g_raw = self._build_raw_nx_graph(global_graph, node_coords)
@@ -748,6 +862,7 @@ class TopoCommunityManager:
             local_room_grid=local_room_grid,
             local_shield_grid=local_shield_grid,
             local_hazard_grid=local_hazard_grid,
+            valid_frontiers=valid_frontiers,
         )
 
         cg = CommunityGraph(nodes=nodes_dict, adj=adj, node_to_cid=node_to_cid)
@@ -766,6 +881,7 @@ class TopoCommunityManager:
         local_room_grid: Optional[np.ndarray],
         local_shield_grid: Optional[np.ndarray],
         local_hazard_grid: Optional[np.ndarray],
+        valid_frontiers: Optional[np.ndarray] = None,
     ) -> None:
         """Populate decentralized semantic metadata strictly masked by robot_belief != 127."""
         for cid, cnode in nodes_dict.items():
@@ -793,7 +909,8 @@ class TopoCommunityManager:
 
         max_room_assign_rad = max(50.0, float(GLOBAL_GRAPH_UNIQUE_RAD) * 1.5)
         max_fr_assign_rad = max(max_room_assign_rad, float(self.utility_calc_range))
-        r_pad = int(math.ceil(max_fr_assign_rad)) + 1
+        max_vfr_assign_rad = max(max_fr_assign_rad, 88.0)
+        r_pad = int(math.ceil(max_vfr_assign_rad)) + 1
 
         y0 = max(0, int(ys_s.min()) - r_pad)
         y1 = min(h, int(ys_s.max()) + r_pad + 1)
@@ -914,6 +1031,27 @@ class TopoCommunityManager:
                         corr_counts[k_fr] += 1
                 for k, cid in enumerate(cid_list):
                     nodes_dict[cid].corridor_open_frontiers = int(corr_counts[k])
+
+        vfr_pts = (
+            extract_valid_frontiers(robot_belief)[0]
+            if valid_frontiers is None
+            else np.rint(np.asarray(valid_frontiers, dtype=float))
+            .astype(np.int32)
+            .reshape(-1, 2)
+        )
+        vfr_counts = np.zeros(num_k, dtype=np.int64)
+        for fx_raw, fy_raw in vfr_pts:
+            fx, fy = int(fx_raw), int(fy_raw)
+            if not (x0 <= fx < x1 and y0 <= fy < y1):
+                continue
+            sy_loc, sx_loc = fy - y0, fx - x0
+            if float(dists[sy_loc, sx_loc]) > max_vfr_assign_rad:
+                continue
+            k_vfr = int(sub_pixel_k[sy_loc, sx_loc])
+            if k_vfr >= 0:
+                vfr_counts[k_vfr] += 1
+        for k, cid in enumerate(cid_list):
+            nodes_dict[cid].valid_frontier_count = int(vfr_counts[k])
 
     def _is_region_cleared_in_belief(
         self,
