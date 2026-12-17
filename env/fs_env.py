@@ -1030,14 +1030,31 @@ class FastSlowEnv:
             return 0.0
         self._terminal_bonus_applied = True
         host_rate = self._compute_host_explored_rate()
-        if host_rate >= self.done_explored_thresh:
-            if self.enable_reward_shaping and self.reward_shaper is not None:
-                cfg = getattr(self.reward_shaper, "config", None)
-                return float(
-                    getattr(cfg, "team_completion_bonus", getattr(cfg, "completion_bonus", 40.0))
+        bonus = 40.0
+        if self.enable_reward_shaping and self.reward_shaper is not None:
+            cfg = getattr(self.reward_shaper, "config", None)
+            bonus = float(
+                getattr(cfg, "team_completion_bonus", getattr(cfg, "completion_bonus", 40.0))
+            )
+        if self.reward_shaper is not None and hasattr(self.reward_shaper, "compute_terminal_closure_bonus"):
+            return float(
+                self.reward_shaper.compute_terminal_closure_bonus(
+                    decentralized_done=decentralized_done,
+                    host_explored_rate=host_rate,
+                    done_explored_thresh=self.done_explored_thresh,
+                    team_completion_bonus=bonus,
                 )
-            return 40.0
-        return -10.0
+            )
+        from train_and_eval.reward_shaper import RewardShaper
+
+        return float(
+            RewardShaper.compute_terminal_closure_bonus(
+                decentralized_done=decentralized_done,
+                host_explored_rate=host_rate,
+                done_explored_thresh=self.done_explored_thresh,
+                team_completion_bonus=bonus,
+            )
+        )
 
     def _update_host_closure_state(self) -> None:
         """Update zero-GT host closure streak and host_confirmed flags (heavy-only)."""
@@ -3477,6 +3494,11 @@ class FastSlowEnv:
         zone_prio_gains: List[float] = []
         exit_deg_bonuses: List[float] = []
 
+        prev_valid_fr_per_robot: List[int] = []
+        for i in range(self.n_agent):
+            self._sync_valid_frontiers(i)
+            prev_valid_fr_per_robot.append(int(len(self.valid_frontiers[i])))
+
         stand_down_before = list(self.stand_down)
         for i in range(self.n_agent):
             gg = self.graph_generators[i]
@@ -3687,6 +3709,8 @@ class FastSlowEnv:
                     entered_heavy_hazard=entered_heavy_per_robot[i],
                     zone_priority_gain=zone_prio_gains[i],
                     exit_degree_bonus=exit_deg_bonuses[i],
+                    prev_valid_fr=prev_valid_fr_per_robot[i],
+                    next_valid_fr=int(len(self.valid_frontiers[i])),
                 )
                 rewards.append(float(r_i) + term_r)
             else:

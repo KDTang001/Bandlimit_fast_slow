@@ -1040,3 +1040,240 @@ def test_train_fast_rl_resume_best_score_and_retry_order(tmp_path):
     spawn_idx = src.find("rollout_workers[wid] = _spawn_worker(wid)")
     assert 0 <= raise_idx < spawn_idx, "retries >= 4 check must precede _spawn_worker(wid)"
 
+
+def test_reward_shaper_and_trainer_host_99_closure_gating(tmp_path, monkeypatch):
+    from graph import Graph
+    import train_and_eval.train_fast_rl as tfr
+
+    # 1) Privileged terminal closure bonus gating on host_explored_rate >= done_explored_thresh
+    assert RewardShaper.compute_terminal_closure_bonus(True, 0.995, 0.99) == pytest.approx(40.0)
+    assert RewardShaper.compute_terminal_closure_bonus(True, 0.99, 0.99) == pytest.approx(40.0)
+    assert RewardShaper.compute_terminal_closure_bonus(True, 0.94, 0.99) == pytest.approx(-10.0)
+    assert RewardShaper.compute_terminal_closure_bonus(False, 0.995, 0.99) == pytest.approx(0.0)
+    assert RewardShaper.compute_terminal_closure_bonus(False, 0.50, 0.99) == pytest.approx(0.0)
+
+    # Verify FastSlowEnv._compute_rl_terminal_reward honors 0.99 threshold (0.96 -> -10.0)
+    gt_small = np.full((120, 120), 255, dtype=np.int32)
+    gt_small[0:4, :] = 1
+    gt_small[-4:, :] = 1
+    gt_small[:, 0:4] = 1
+    gt_small[:, -4:] = 1
+    env_gate = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt_small,
+        start_position=(60, 60),
+        regime="range_25m",
+        done_explored_thresh=0.99,
+        enable_reward_shaping=True,
+        fast_rl_mode=True,
+        enable_lipschitz_portal=False,
+    )
+    env_gate.host_confirmed[0] = True
+    env_gate.recall_received[1] = True
+    env_gate.all_explored_rate = [0.992, 0.50]
+    assert env_gate._compute_rl_terminal_reward(True) == pytest.approx(40.0)
+    env_gate._terminal_bonus_applied = False
+    env_gate.all_explored_rate = [0.96, 0.96]
+    assert env_gate._compute_rl_terminal_reward(True) == pytest.approx(-10.0)
+
+    # 2) THOROUGH_CLOSURE residual-frontier (valid_fr) reduction shaping
+    g = Graph()
+    for u in ((20, 20), (60, 20), (20, 60)):
+        g.add_node(u)
+    g.add_edge((20, 20), (60, 20), 40.0)
+    g.add_edge((60, 20), (20, 20), 40.0)
+    g.add_edge((20, 20), (20, 60), 40.0)
+    g.add_edge((20, 60), (20, 20), 40.0)
+    coords = np.array([[20, 20], [60, 20], [20, 60]], dtype=np.float64)
+
+    shaper = RewardShaper()
+    r_flat, info_flat = shaper.compute_step_reward(
+        (20, 20),
+        (60, 20),
+        40.0,
+        20,
+        1,
+        g,
+        coords,
+        mode="EXPLORE",
+        fast_behavior="THOROUGH_CLOSURE",
+        prev_valid_fr=12,
+        next_valid_fr=12,
+    )
+    r_drop, info_drop = shaper.compute_step_reward(
+        (20, 20),
+        (60, 20),
+        40.0,
+        20,
+        1,
+        g,
+        coords,
+        mode="EXPLORE",
+        fast_behavior="THOROUGH_CLOSURE",
+        prev_valid_fr=12,
+        next_valid_fr=2,
+    )
+    r_clear, info_clear = shaper.compute_step_reward(
+        (20, 20),
+        (60, 20),
+        40.0,
+        20,
+        1,
+        g,
+        coords,
+        mode="EXPLORE",
+        fast_behavior="THOROUGH_CLOSURE",
+        prev_valid_fr=12,
+        next_valid_fr=0,
+    )
+    assert info_drop["r_behavior"] > info_flat["r_behavior"]
+    assert r_drop > r_flat
+    assert info_clear["r_behavior"] > info_flat["r_behavior"]
+    assert r_clear > r_flat
+
+    # 3) train_fast_rl defaults & CSV schema
+    sig_params = inspect.signature(tfr.train_fast_rl).parameters
+    assert sig_params["done_explored_thresh"].default == pytest.approx(0.99)
+    assert tfr.build_arg_parser().parse_args([]).done_thresh == pytest.approx(0.99)
+    for col in ("host_explored_rate", "premature_closure", "steps_to_host_closure", "host_99_success"):
+        assert col in tfr.CSV_FIELDS, f"Missing {col} in train_fast_rl.CSV_FIELDS"
+
+    # 4) _CurriculumSlowPlanner forwards valid_fr & stale_lag into MockSlowPlanner
+    cg_sliver = {
+        "nodes": {
+            0: {
+                "cid": 0,
+                "centroid": (50.0, 50.0),
+                "frontier_count": 5,
+                "valid_frontier_count": 0,
+                "dominant_room_type": "CORRIDOR",
+                "exit_degree": 2,
+                "has_heavy_only": False,
+            },
+            1: {
+                "cid": 1,
+                "centroid": (180.0, 50.0),
+                "frontier_count": 0,
+                "valid_frontier_count": 0,
+                "dominant_room_type": "BEDROOM",
+                "exit_degree": 1,
+                "has_heavy_only": False,
+            },
+        },
+        "edges": {0: {1: 130.0}, 1: {0: 130.0}},
+    }
+    cp = tfr._CurriculumSlowPlanner(rng_seed=17, distant_prob=0.5, mission_directive="B")
+    plan_cls = cp.plan(
+        robot_id=0,
+        community_graph=cg_sliver,
+        own_pos=(50.0, 50.0),
+        step=40,
+        teammate_beliefs={
+            1: {"robot_id": 1, "matched_cid": 1, "mode": "EXPLORE", "unsynced_gain_lvl": 0, "age_steps": 1}
+        },
+        robot_clearance="heavy",
+        allow_rendezvous=True,
+        is_ideal_comm=False,
+        local_frontier_cnt=5,
+        valid_fr=0,
+        stale_lag=35,
+    )
+    assert plan_cls.mode == "CLOSURE_RDV"
+    assert plan_cls.fast_behavior == "THOROUGH_CLOSURE"
+
+    # Residual pocket (0 < valid_fr <= 16) forces THOROUGH_CLOSURE even under distant curriculum
+    cg_pocket = {
+        "nodes": {
+            0: {
+                "cid": 0,
+                "centroid": (50.0, 50.0),
+                "frontier_count": 2,
+                "valid_frontier_count": 2,
+                "dominant_room_type": "CORRIDOR",
+                "exit_degree": 3,
+                "has_heavy_only": False,
+            },
+            1: {
+                "cid": 1,
+                "centroid": (260.0, 50.0),
+                "frontier_count": 6,
+                "valid_frontier_count": 6,
+                "dominant_room_type": "LIVING_HALL",
+                "exit_degree": 2,
+                "has_heavy_only": False,
+            },
+        },
+        "edges": {0: {1: 210.0}, 1: {0: 210.0}},
+    }
+    cp_pocket = tfr._CurriculumSlowPlanner(rng_seed=23, distant_prob=1.0, mission_directive="A")
+    plan_pocket = cp_pocket.plan(
+        robot_id=0,
+        community_graph=cg_pocket,
+        own_pos=(50.0, 50.0),
+        step=20,
+        teammate_beliefs=None,
+        robot_clearance="heavy",
+        allow_rendezvous=True,
+        is_ideal_comm=False,
+        local_frontier_cnt=8,
+        valid_fr=8,
+        stale_lag=0,
+    )
+    assert plan_pocket.fast_behavior == "THOROUGH_CLOSURE"
+
+    # 5) 2-episode smoke rollout through train_fast_rl verifying host_explored_rate, zero LLM calls, and best_score
+    orig_select_spec = tfr._select_curriculum_spec
+
+    def _short_smoke_spec(*args, **kwargs):
+        spec = orig_select_spec(*args, **kwargs)
+        spec["max_steps"] = 10
+        return spec
+
+    monkeypatch.setattr(tfr, "_select_curriculum_spec", _short_smoke_spec)
+    ckpt_path = tmp_path / "smoke_ckpt.pth"
+    log_path = tmp_path / "smoke_rl_log.csv"
+    summary = tfr.train_fast_rl(
+        episodes=2,
+        workers=2,
+        batch_size=8,
+        min_buffer_size=8,
+        updates_per_episode=1,
+        save_interval=2,
+        seed=77,
+        checkpoint_path=str(ckpt_path),
+        log_csv_path=str(log_path),
+        dataset="procthor",
+        procthor_split="train",
+        procthor_min_rooms=4,
+        procthor_limit=12,
+    )
+    assert summary["episodes"] == 2
+    assert log_path.exists()
+    df = pd.read_csv(log_path)
+    assert len(df) == 2
+    assert (df["llm_calls"] == 0).all()
+    for col in (
+        "host_explored_rate",
+        "premature_closure",
+        "steps_to_host_closure",
+        "host_99_success",
+        "explored_rate",
+        "reward",
+        "max_travel_dist",
+    ):
+        assert col in df.columns
+        assert np.isfinite(df[col]).all(), f"Non-finite values in {col}"
+
+    best_ckpt_path = tmp_path / "smoke_ckpt_best.pth"
+    assert best_ckpt_path.exists()
+    best_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+    expected_score = (
+        float(df["host_99_success"].mean()) * 120.0
+        + float(df["explored_rate"].mean()) * 80.0
+        + float(df["reward"].mean()) * 0.1
+        - float(df["max_travel_dist"].mean()) * 0.001
+        - float(df["premature_closure"].mean()) * 50.0
+    )
+    assert float(best_ckpt["best_score"]) == pytest.approx(expected_score, abs=1e-5)
+
+

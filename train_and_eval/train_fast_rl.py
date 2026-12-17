@@ -63,7 +63,9 @@ from planner.mock_slow_planner import (  # noqa: E402
     _accessible_and_blocked,
     _astar_community_path,
     _dijkstra_all,
+    _effective_node_frontiers,
     _extract_communities_and_adj,
+    _has_unsynced_peer,
     _nearest_community,
     _parse_teammate_beliefs,
     _select_bridge_hub,
@@ -171,6 +173,8 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
         allow_rendezvous: bool = True,
         is_ideal_comm: bool = False,
         local_frontier_cnt: Optional[int] = None,
+        valid_fr: Optional[int] = None,
+        stale_lag: Optional[int] = None,
         **kwargs: Any,
     ) -> SlowPlan:
         del kwargs
@@ -186,6 +190,8 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
             allow_rendezvous=allow_rendezvous,
             is_ideal_comm=is_ideal_comm,
             local_frontier_cnt=local_frontier_cnt,
+            valid_fr=valid_fr,
+            stale_lag=stale_lag,
         )
         communities, adj = _extract_communities_and_adj(community_graph)
         if not communities:
@@ -206,9 +212,15 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
         teammate_list, _, _ = _parse_teammate_beliefs(
             teammate_beliefs, robot_id=robot_id, communities=communities, step=step
         )
+        eff_valid_fr: Optional[int] = (
+            int(valid_fr)
+            if valid_fr is not None
+            else (int(local_frontier_cnt) if local_frontier_cnt is not None else None)
+        )
+        has_unsynced_peer = _has_unsynced_peer(teammate_list, step=step, stale_lag=stale_lag)
 
-        # 1) Closure RDV fallback if local_frontier_cnt == 0 (even before next topo refresh)
-        if rdv_allowed and local_frontier_cnt is not None and int(local_frontier_cnt) == 0 and teammate_list:
+        # 1) Closure RDV fallback if valid_fr == 0 (even before next topo refresh)
+        if rdv_allowed and eff_valid_fr == 0 and teammate_list and (stale_lag is None or has_unsynced_peer):
             best_tm = max(
                 teammate_list,
                 key=lambda tb: (
@@ -283,12 +295,18 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
                 return self._cache_plan(robot_id, rdv_plan, step, prio_cids)
 
         # 3) Clearance-safe distant-target corridor traversal (never routes light robots into heavy_only)
-        if float(self.rng.random()) < self.distant_prob and len(accessible_cids) >= 3:
+        if (
+            (eff_valid_fr is None or eff_valid_fr > 0)
+            and float(self.rng.random()) < self.distant_prob
+            and len(accessible_cids) >= 3
+        ):
             geo_dists, _ = _dijkstra_all(curr_cid, communities, adj, blocked_cids=blocked_cids)
+            has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
             far_frontiers = [
                 cid
                 for cid in accessible_cids
-                if communities[cid]["frontier_count"] > 0 and geo_dists.get(cid, 0.0) >= 180.0
+                if _effective_node_frontiers(communities, cid, valid_fr=valid_fr, has_vfr=has_vfr) > 0
+                and geo_dists.get(cid, 0.0) >= 180.0
             ]
             if far_frontiers:
                 if self.directive is not None and self.directive.priority_room_types:
@@ -305,6 +323,15 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
                 cid_path = _astar_community_path(curr_cid, chosen_cid, communities, adj, blocked_cids=blocked_cids)
                 macro_path = [communities[c]["centroid"] for c in cid_path if c in communities]
                 if macro_path:
+                    is_residual_pocket = (
+                        plan.fast_behavior == "THOROUGH_CLOSURE"
+                        or (valid_fr is not None and 0 < int(valid_fr) <= 16)
+                    )
+                    fast_beh = (
+                        "THOROUGH_CLOSURE"
+                        if is_residual_pocket
+                        else self._sample_curriculum_behavior("EXPLORE", [chosen_cid], communities)
+                    )
                     distant_plan = SlowPlan(
                         mode="EXPLORE",
                         target_sequence=[chosen_cid],
@@ -314,7 +341,7 @@ class _CurriculumSlowPlanner(MockSlowPlanner):
                         reason_summary=f"curriculum_distant: cid={chosen_cid}",
                         macro_path=macro_path,
                         created_step=int(step),
-                        fast_behavior=self._sample_curriculum_behavior("EXPLORE", [chosen_cid], communities),
+                        fast_behavior=fast_beh,
                         guidance_confidence=float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0)),
                     )
                     return self._cache_plan(robot_id, distant_plan, step, prio_cids)
@@ -331,8 +358,13 @@ CSV_FIELDS = [
     "comm_regime",
     "steps",
     "explored_rate",
+    "host_explored_rate",
     "mean_ind_explored_rate",
     "min_ind_explored_rate",
+    "decentralized_done",
+    "host_99_success",
+    "premature_closure",
+    "steps_to_host_closure",
     "reward",
     "max_travel_dist",
     "mean_travel_dist",
@@ -466,7 +498,7 @@ class FastRLRolloutWorker:
         worker_id: int,
         base_seed: int = 2026,
         distant_prob: float = 0.35,
-        done_explored_thresh: float = 0.95,
+        done_explored_thresh: float = 0.99,
         dataset: str = "procthor",
         procthor_split: str = "train",
         procthor_min_rooms: int = 4,
@@ -531,6 +563,7 @@ class FastRLRolloutWorker:
             "slow_planner": slow_planner,
             "reward_shaper": self.reward_shaper,
             "enable_reward_shaping": True,
+            "fast_rl_mode": True,
             "enable_tom_packet": True,
             "enable_slow_rdv": True,
             "enable_reconnect_refl": True,
@@ -963,7 +996,7 @@ def train_fast_rl(
     old_col_lr_ratio: float = 1.0,
     warmup_explore_eps: float = 0.22,
     save_interval: int = 80,
-    done_explored_thresh: float = 0.95,
+    done_explored_thresh: float = 0.99,
     guide_reg_weight: float = 0.0,
     dataset: str = "procthor",
     procthor_split: str = "train",
@@ -1344,6 +1377,10 @@ def train_fast_rl(
                 elapsed_s = wall_offset_s + (time.perf_counter() - t0_wall)
                 global_ep = start_ep_offset + completed
                 min_ind_val = float(m.get("min_ind_explored_rate", m["mean_ind_explored_rate"]))
+                dec_done_bool = bool(m.get("decentralized_done", False))
+                host_exp_val = float(m.get("host_explored_rate", m.get("explored_rate", 0.0)))
+                host_99_ok = bool(dec_done_bool and host_exp_val >= float(done_explored_thresh))
+                premature_ok = bool(dec_done_bool and host_exp_val < float(done_explored_thresh))
                 row = {
                     "episode": global_ep,
                     "stage": m["stage"],
@@ -1353,8 +1390,13 @@ def train_fast_rl(
                     "comm_regime": m["comm_regime"],
                     "steps": m["steps"],
                     "explored_rate": round(float(m["explored_rate"]), 5),
+                    "host_explored_rate": round(host_exp_val, 5),
                     "mean_ind_explored_rate": round(float(m["mean_ind_explored_rate"]), 5),
                     "min_ind_explored_rate": round(min_ind_val, 5),
+                    "decentralized_done": int(dec_done_bool),
+                    "host_99_success": int(host_99_ok),
+                    "premature_closure": int(premature_ok),
+                    "steps_to_host_closure": int(m.get("steps_to_host_closure", m["steps"])),
                     "reward": round(float(m["reward"]), 4),
                     "max_travel_dist": round(float(m["max_travel_dist"]), 2),
                     "mean_travel_dist": round(float(m["mean_travel_dist"]), 2),
@@ -1377,6 +1419,9 @@ def train_fast_rl(
                 log_every = 50 if episodes >= 1000 else 25
                 if completed % log_every == 0 or completed == critic_warmup_eps or completed == episodes:
                     mean_exp = float(np.mean([r["explored_rate"] for r in recent_metrics]))
+                    mean_host_exp = float(np.mean([r["host_explored_rate"] for r in recent_metrics]))
+                    mean_host_99 = float(np.mean([r["host_99_success"] for r in recent_metrics]))
+                    mean_premature = float(np.mean([r["premature_closure"] for r in recent_metrics]))
                     mean_min_ind = float(np.mean([r["min_ind_explored_rate"] for r in recent_metrics]))
                     mean_rew = float(np.mean([r["reward"] for r in recent_metrics]))
                     mean_dist = float(np.mean([r["max_travel_dist"] for r in recent_metrics]))
@@ -1384,7 +1429,9 @@ def train_fast_rl(
                     phase = "warmup" if not do_policy_update else m["stage"]
                     print(
                         f"[Ep {global_ep}/{start_ep_offset + episodes} | {phase} | {elapsed_s:.1f}s] "
-                        f"buf={buf_len} exp={mean_exp:.3f} min_ind={mean_min_ind:.3f} rew={mean_rew:.2f} "
+                        f"buf={buf_len} exp={mean_exp:.3f} host_exp={mean_host_exp:.3f} "
+                        f"host99={mean_host_99:.3f} prem={mean_premature:.3f} "
+                        f"min_ind={mean_min_ind:.3f} rew={mean_rew:.2f} "
                         f"max_dist={mean_dist:.1f} s95={mean_s95:.1f} "
                         f"p_loss={p_loss_val:.4f} q_loss={q_loss_val:.4f} "
                         f"ent={ent_val:.3f} alpha={math.exp(float(log_alpha.item())):.4f}",
@@ -1394,9 +1441,18 @@ def train_fast_rl(
                 if completed % save_interval == 0 or completed == episodes:
                     mean_min_ind = float(np.mean([r["min_ind_explored_rate"] for r in recent_metrics]))
                     mean_exp = float(np.mean([r["explored_rate"] for r in recent_metrics]))
+                    mean_host_exp = float(np.mean([r["host_explored_rate"] for r in recent_metrics]))
+                    mean_host_99 = float(np.mean([r["host_99_success"] for r in recent_metrics]))
+                    mean_premature = float(np.mean([r["premature_closure"] for r in recent_metrics]))
                     mean_rew = float(np.mean([r["reward"] for r in recent_metrics]))
                     mean_dist = float(np.mean([r["max_travel_dist"] for r in recent_metrics]))
-                    score = mean_min_ind * 120.0 + mean_exp * 80.0 + mean_rew * 0.1 - mean_dist * 0.001
+                    score = (
+                        mean_host_99 * 120.0
+                        + mean_exp * 80.0
+                        + mean_rew * 0.1
+                        - mean_dist * 0.001
+                        - mean_premature * 50.0
+                    )
                     ckpt_payload = {
                         "policy_model": policy_net.state_dict(),
                         "q_net1_model": q_net1.state_dict(),
@@ -1412,6 +1468,9 @@ def train_fast_rl(
                         "old_cols": list(old_cols),
                         "warm_start_src_dim": warm_start_src_dim,
                         "mean_explored_rate_25": mean_exp,
+                        "mean_host_explored_rate_25": mean_host_exp,
+                        "mean_host_99_25": mean_host_99,
+                        "mean_premature_25": mean_premature,
                         "mean_min_ind_explored_rate_25": mean_min_ind,
                         "mean_reward_25": mean_rew,
                         "best_score": score,
@@ -1440,6 +1499,18 @@ def train_fast_rl(
         "wall_time_s": round(total_wall_s, 2),
         "init_explored_rate": float(np.mean([r["explored_rate"] for r in init_window])) if init_window else 0.0,
         "final_explored_rate": float(np.mean([r["explored_rate"] for r in final_window])) if final_window else 0.0,
+        "init_host_explored_rate": (
+            float(np.mean([r["host_explored_rate"] for r in init_window])) if init_window else 0.0
+        ),
+        "final_host_explored_rate": (
+            float(np.mean([r["host_explored_rate"] for r in final_window])) if final_window else 0.0
+        ),
+        "final_host_99_success": (
+            float(np.mean([r["host_99_success"] for r in final_window])) if final_window else 0.0
+        ),
+        "final_premature_closure": (
+            float(np.mean([r["premature_closure"] for r in final_window])) if final_window else 0.0
+        ),
         "init_min_ind_explored_rate": (
             float(np.mean([r["min_ind_explored_rate"] for r in init_window])) if init_window else 0.0
         ),
@@ -1493,7 +1564,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--old-col-lr-ratio", type=float, default=1.0)
     parser.add_argument("--warmup-explore-eps", type=float, default=0.22)
     parser.add_argument("--save-interval", type=int, default=80)
-    parser.add_argument("--done-thresh", type=float, default=0.95)
+    parser.add_argument("--done-thresh", type=float, default=0.99)
     parser.add_argument("--guide-reg-weight", type=float, default=0.0)
     return parser
 

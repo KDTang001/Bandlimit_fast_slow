@@ -357,6 +357,20 @@ class RewardShaper:
         r_dev = -float((math.exp(ratio) - 1.0) / (math.e - 1.0))
         return r_dev, d_t
 
+    @staticmethod
+    def compute_terminal_closure_bonus(
+        decentralized_done: bool,
+        host_explored_rate: float,
+        done_explored_thresh: float = 0.99,
+        team_completion_bonus: float = 40.0,
+    ) -> float:
+        """Compute privileged terminal bonus/penalty gated on decentralized closure and host coverage."""
+        if not bool(decentralized_done):
+            return 0.0
+        if float(host_explored_rate) >= float(done_explored_thresh):
+            return float(team_completion_bonus)
+        return -10.0
+
     def compute_step_reward(
         self,
         robot_pos_prev: Sequence[float],
@@ -379,6 +393,10 @@ class RewardShaper:
         entered_heavy_hazard: bool = False,
         zone_priority_gain: float = 0.0,
         exit_degree_bonus: float = 0.0,
+        prev_valid_fr: Optional[int] = None,
+        next_valid_fr: Optional[int] = None,
+        host_explored_rate: Optional[float] = None,
+        done_explored_thresh: float = 0.99,
     ) -> Tuple[float, Dict[str, float]]:
         """Compute full shaped step reward r_t and diagnostic breakdown."""
         w_star, g_head = self.compute_expert_waypoint(
@@ -434,6 +452,7 @@ class RewardShaper:
         beh = str(fast_behavior or "BALANCED_SWEEP").strip().upper()
         z_gain = float(np.clip(float(zone_priority_gain), -1.0, 1.0))
         e_bonus = float(np.clip(float(exit_degree_bonus), 0.0, 1.0))
+        closure_vf = 0.0
         if beh == "BACKBONE_FAST":
             stride_bonus = (
                 0.15 * max(0.0, 1.0 - d_t / 60.0)
@@ -443,14 +462,31 @@ class RewardShaper:
             r_behavior = 0.35 * z_gain + 0.25 * e_bonus + stride_bonus
         elif beh == "THOROUGH_CLOSURE":
             closure_fr = 0.30 * min(float(max(0, newly_observed_frontiers)), 15.0) / 15.0
+            if prev_valid_fr is not None and next_valid_fr is not None:
+                vf_drop = max(0, int(prev_valid_fr) - int(next_valid_fr))
+                if vf_drop > 0:
+                    closure_vf = 0.35 * min(1.0, float(vf_drop) / 8.0)
+                    if int(prev_valid_fr) <= 24:
+                        closure_vf += 0.25 * (float(vf_drop) / float(max(1, int(prev_valid_fr))))
             closure_sync = 0.25 if (delta_m_synced_cells > 0 and mode == "CLOSURE_RDV") else 0.0
-            r_behavior = closure_fr + 0.20 * z_gain + closure_sync
+            r_behavior = closure_fr + closure_vf + 0.20 * z_gain + closure_sync
         else:
             r_behavior = 0.15 * z_gain + 0.10 * e_bonus
 
         r_hazard = -0.60 if entered_heavy_hazard else 0.0
 
-        r_team = float(self.config.team_completion_bonus) if done else 0.0
+        if done:
+            if host_explored_rate is not None:
+                r_team = self.compute_terminal_closure_bonus(
+                    decentralized_done=True,
+                    host_explored_rate=float(host_explored_rate),
+                    done_explored_thresh=float(done_explored_thresh),
+                    team_completion_bonus=float(self.config.team_completion_bonus),
+                )
+            else:
+                r_team = float(self.config.team_completion_bonus)
+        else:
+            r_team = 0.0
         dist_pen = float(self.config.lambda_dist) * float(step_dist)
 
         total_r = (
@@ -469,6 +505,7 @@ class RewardShaper:
             "d_t": float(d_t),
             "r_rdv": float(r_rdv),
             "r_behavior": float(r_behavior),
+            "r_closure_vf": float(closure_vf),
             "r_hazard": float(r_hazard),
             "dist_pen": float(dist_pen),
             "r_team": float(r_team),
