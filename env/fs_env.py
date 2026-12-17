@@ -931,6 +931,50 @@ class FastSlowEnv:
             self._last_vf_belief[robot_id] = self.robot_beliefs[robot_id].copy()
         return self.valid_frontiers[robot_id]
 
+    def _compute_stale_lag(
+        self,
+        robot_id: int,
+        unsynced_peers: Optional[Sequence[int]] = None,
+    ) -> int:
+        """Return max high-BW sync lag (steps) across unsynced peers."""
+        peers = self._get_unsynced_peers(robot_id) if unsynced_peers is None else unsynced_peers
+        if not peers:
+            return 0
+        max_lag = 0
+        for peer in peers:
+            p_idx = int(peer)
+            last_hbw = (
+                int(self.last_highbw_sync_matrix[robot_id, p_idx])
+                if 0 <= p_idx < self.n_agent
+                else -1
+            )
+            lag = max(0, int(self.step_count) - last_hbw) if last_hbw >= 0 else int(self.step_count)
+            if lag > max_lag:
+                max_lag = lag
+        return int(max_lag)
+
+    def _node_effective_frontiers(
+        self,
+        robot_id: int,
+        cn: Any,
+        cg_nodes: Optional[Dict[int, Any]] = None,
+    ) -> int:
+        """Return community frontier count honoring calibrated valid_frontier_count when populated."""
+        raw_fr = int(getattr(cn, "frontier_count", 0))
+        if raw_fr <= 0:
+            return 0
+        self._sync_valid_frontiers(robot_id)
+        if len(self.valid_frontiers[robot_id]) == 0:
+            return 0
+        nodes = (
+            cg_nodes
+            if cg_nodes is not None
+            else getattr(self.topo_managers[robot_id].community_graph, "nodes", {})
+        )
+        if nodes and any(int(getattr(n, "valid_frontier_count", 0)) > 0 for n in nodes.values()):
+            return min(raw_fr, int(getattr(cn, "valid_frontier_count", 0)))
+        return raw_fr
+
     def _update_topo_for_robot(self, robot_id: int) -> None:
         """Update robot_id's TopoCommunityManager with raw and calibrated valid frontiers."""
         self._sync_valid_frontiers(robot_id)
@@ -1376,7 +1420,12 @@ class FastSlowEnv:
             and (self.step_count - int(tb.get("last_comm_step", -999))) <= 20
         }
         is_light = self.role_specs[robot_id].clearance == "light"
-        fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
+        fr_cids = [
+            cid for cid, cn in cg.nodes.items()
+            if self._node_effective_frontiers(robot_id, cn, cg.nodes) > 0
+        ]
+        if not fr_cids and len(self.valid_frontiers[robot_id]) > 0:
+            fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
         if is_light:
             safe_fr = [cid for cid in fr_cids if not bool(getattr(cg.nodes[cid], "has_heavy_only", False))]
             if safe_fr:
@@ -1387,7 +1436,7 @@ class FastSlowEnv:
                 fr_cids,
                 key=lambda c: (0.15 if c in lower_id_cids else (0.35 if c in teammate_cids else 1.0))
                 * (1.35 if c in prio_cids else 1.0)
-                * (float(cg.nodes[c].frontier_count) + 1.0)
+                * (float(self._node_effective_frontiers(robot_id, cg.nodes[c], cg.nodes) or cg.nodes[c].frontier_count) + 1.0)
                 / (math.hypot(cg.nodes[c].centroid[0] - pos_xy[0], cg.nodes[c].centroid[1] - pos_xy[1]) + 80.0),
             )
         else:
@@ -1481,7 +1530,8 @@ class FastSlowEnv:
         # Ensure macro_path exists if downgraded to EXPLORE from an RDV plan
         if adopted.mode == "EXPLORE" and raw_mode != "EXPLORE":
             has_valid_frontier = any(
-                (cid in cg.nodes and cg.nodes[cid].frontier_count > 0) for cid in adopted.target_sequence
+                (cid in cg.nodes and self._node_effective_frontiers(robot_id, cg.nodes[cid], cg.nodes) > 0)
+                for cid in adopted.target_sequence
             )
             if not has_valid_frontier and getattr(cg, "nodes", None):
                 adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(
@@ -1754,7 +1804,10 @@ class FastSlowEnv:
         if plan.target_sequence:
             t0 = plan.target_sequence[0]
             cg = self.topo_managers[robot_id].community_graph
-            target_cleared = (t0 in cg.nodes and cg.nodes[t0].frontier_count == 0)
+            target_cleared = (
+                t0 in cg.nodes
+                and self._node_effective_frontiers(robot_id, cg.nodes[t0], cg.nodes) == 0
+            )
             if target_cleared:
                 self._trigger_switch_to_rdv(robot_id, reason="target_cleared_with_surplus")
                 return True
@@ -1813,7 +1866,9 @@ class FastSlowEnv:
         curr_mode = str(cur_p.mode) if (cur_p is not None and self.enable_slow_rdv) else "EXPLORE"
         delta_m_min = max(1, int(round(float(self.map_area) * float(self.fs_config.comm.delta_m_min_ratio))))
         known_free_cells = int(np.count_nonzero(self.robot_beliefs[robot_id] == 255))
+        self._sync_valid_frontiers(robot_id)
         unsynced_peers = self._get_unsynced_peers(robot_id)
+        stale_lag = self._compute_stale_lag(robot_id, unsynced_peers)
 
         rssi_summary = "none"
         if self.last_comm_result is not None:
@@ -1864,9 +1919,11 @@ class FastSlowEnv:
             "known_free_cells": known_free_cells,
             "known_free_m2": round(float(known_free_cells) / (float(PX_PER_M) ** 2), 1),
             "local_frontier_cnt": int(len(self.frontiers[robot_id])),
+            "valid_fr": int(len(self.valid_frontiers[robot_id])),
             "steps_since_last_high_bw_sync": int(max(0, self.step_count - self.last_highbw_sync_step[robot_id])),
             "unsynced_peers": unsynced_peers,
             "stale_peers_count": int(len(unsynced_peers)),
+            "stale_lag": int(stale_lag),
             "rssi_summary": rssi_summary,
             "fast_behavior": self.fast_behaviors[robot_id],
             "teammate_speed_bias": speed_biases,
@@ -1910,6 +1967,47 @@ class FastSlowEnv:
             )
         return self_state, mates_list
 
+    def _build_slow_planner_inputs(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+        unsynced_peers: Optional[Sequence[int]] = None,
+        closure_needed: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Build standardized kwargs for synchronous SlowPlanner.update/plan calls."""
+        self._sync_valid_frontiers(robot_id)
+        peers = self._get_unsynced_peers(robot_id) if unsynced_peers is None else list(unsynced_peers)
+        valid_fr = int(len(self.valid_frontiers[robot_id]))
+        if closure_needed is None:
+            closure_needed = bool(
+                valid_fr == 0
+                and len(peers) > 0
+                and not self._is_ideal_comm()
+                and self.enable_slow_rdv
+            )
+        cur_plan = self.current_plans[robot_id]
+        return {
+            "robot_id": int(robot_id),
+            "community_graph": cg,
+            "own_pos": (float(pos_xy[0]), float(pos_xy[1])),
+            "step": int(self.step_count),
+            "teammate_beliefs": self.teammate_intent_beliefs[robot_id],
+            "known_teammate_positions": self.teammate_known_positions[robot_id],
+            "robot_clearance": self.role_specs[robot_id].clearance,
+            "allow_rendezvous": self.enable_slow_rdv,
+            "is_ideal_comm": self._is_ideal_comm(),
+            "local_frontier_cnt": int(len(self.frontiers[robot_id])),
+            "valid_fr": valid_fr,
+            "local_unsynced_area_ratio": float(self.unsynced_cells[robot_id]) / max(1.0, self.map_area),
+            "local_unsynced_gain_lvl": int(self._quantize_unsynced_gain_lvl(robot_id)),
+            "steps_since_sync": int(max(0, self.step_count - self.last_highbw_sync_step[robot_id])),
+            "stale_lag": self._compute_stale_lag(robot_id, peers),
+            "force_replan": bool(
+                closure_needed and (cur_plan is None or cur_plan.mode == "EXPLORE")
+            ),
+        }
+
     def _build_bootstrap_plan(
         self,
         robot_id: int,
@@ -1934,12 +2032,17 @@ class FastSlowEnv:
             nodes.keys(),
             key=lambda c: math.hypot(float(nodes[c].centroid[0]) - pos_xy[0], float(nodes[c].centroid[1]) - pos_xy[1]),
         )
-        fr_cids = [int(cid) for cid, cn in nodes.items() if cn.frontier_count > 0]
+        fr_cids = [
+            int(cid) for cid, cn in nodes.items()
+            if self._node_effective_frontiers(robot_id, cn, nodes) > 0
+        ]
+        if not fr_cids and len(self.valid_frontiers[robot_id]) > 0:
+            fr_cids = [int(cid) for cid, cn in nodes.items() if cn.frontier_count > 0]
         if not fr_cids:
             fr_cids = [int(curr_cid)]
         ranked = sorted(
             fr_cids,
-            key=lambda c: (float(nodes[c].frontier_count) + 1.0)
+            key=lambda c: (float(self._node_effective_frontiers(robot_id, nodes[c], nodes) or nodes[c].frontier_count) + 1.0)
             / (math.hypot(float(nodes[c].centroid[0]) - pos_xy[0], float(nodes[c].centroid[1]) - pos_xy[1]) + 80.0),
             reverse=True,
         )
@@ -2163,9 +2266,9 @@ class FastSlowEnv:
                     tcid = int(plan.target_sequence[0])
                     target_cid = tcid
                     cn = nodes[tcid]
-                    # Only treat frontier_count==0 as cleared_trigger during EXPLORE (never RENDEZVOUS)
+                    # Only treat effective valid frontiers==0 as cleared_trigger during EXPLORE (never RENDEZVOUS)
                     if plan_mode == "EXPLORE":
-                        target_frontiers = int(cn.frontier_count)
+                        target_frontiers = self._node_effective_frontiers(rid, cn, nodes)
                     geo_dist = float(
                         math.hypot(float(cn.centroid[0]) - pos_xy[0], float(cn.centroid[1]) - pos_xy[1])
                     )
@@ -2378,12 +2481,12 @@ class FastSlowEnv:
                 and plan.mode == "EXPLORE"
                 and plan.target_sequence
                 and plan.target_sequence[0] in tm.communities
-                and tm.communities[plan.target_sequence[0]].frontier_count == 0
+                and self._node_effective_frontiers(i, tm.communities[plan.target_sequence[0]], tm.communities) == 0
             ):
                 is_async_planner = hasattr(self.slow_planner, "submit_plan_request")
                 remaining_stops = [
                     cid for cid in plan.target_sequence[1:]
-                    if cid in tm.communities and tm.communities[cid].frontier_count > 0
+                    if cid in tm.communities and self._node_effective_frontiers(i, tm.communities[cid], tm.communities) > 0
                 ]
                 should_replan = True
                 if is_async_planner and remaining_stops:
@@ -2403,7 +2506,7 @@ class FastSlowEnv:
                     unclaimed_dists = [
                         math.hypot(float(cn.centroid[0]) - pos_cur[0], float(cn.centroid[1]) - pos_cur[1])
                         for cid, cn in tm.communities.items()
-                        if cn.frontier_count > 0 and int(cid) not in claimed_lower
+                        if self._node_effective_frontiers(i, cn, tm.communities) > 0 and int(cid) not in claimed_lower
                     ]
                     d_min_unclaimed = min(unclaimed_dists) if unclaimed_dists else d_next
                     if (not next_claimed) and d_next <= max(200.0, 1.5 * d_min_unclaimed):
@@ -2537,7 +2640,7 @@ class FastSlowEnv:
                                 self.current_plans[i].mode == "EXPLORE"
                                 and all(
                                     (int(c) not in getattr(cg, "nodes", {}))
-                                    or int(cg.nodes[int(c)].frontier_count) == 0
+                                    or self._node_effective_frontiers(i, cg.nodes[int(c)], cg.nodes) == 0
                                     for c in self.current_plans[i].target_sequence
                                 )
                             )
@@ -2567,30 +2670,15 @@ class FastSlowEnv:
                         force=False,
                     )
             else:
-                local_gain_lvl = self._quantize_unsynced_gain_lvl(i)
-                extra_kwargs = {
-                    "known_teammate_positions": self.teammate_known_positions[i],
-                    "robot_clearance": self.role_specs[i].clearance,
-                    "allow_rendezvous": self.enable_slow_rdv,
-                    "is_ideal_comm": self._is_ideal_comm(),
-                    "local_frontier_cnt": int(len(self.frontiers[i])),
-                    "local_unsynced_area_ratio": float(self.unsynced_cells[i]) / max(1.0, self.map_area),
-                    "local_unsynced_gain_lvl": int(local_gain_lvl),
-                    "steps_since_sync": int(max(0, self.step_count - self.last_highbw_sync_step[i])),
-                    "force_replan": bool(
-                        closure_needed and (self.current_plans[i] is None or self.current_plans[i].mode == "EXPLORE")
-                    ),
+                raw_inputs = self._build_slow_planner_inputs(
+                    i, cg, pos_xy, unsynced_peers=unsynced_peers, closure_needed=closure_needed
+                )
+                required_keys = {"robot_id", "community_graph", "own_pos", "step", "teammate_beliefs"}
+                call_kwargs = {
+                    ek: ev
+                    for ek, ev in raw_inputs.items()
+                    if ek in required_keys or slow_accepts_kwargs or ek in slow_params
                 }
-                call_kwargs: Dict[str, Any] = {
-                    "robot_id": i,
-                    "community_graph": cg,
-                    "own_pos": pos_xy,
-                    "step": self.step_count,
-                    "teammate_beliefs": self.teammate_intent_beliefs[i],
-                }
-                for ek, ev in extra_kwargs.items():
-                    if slow_accepts_kwargs or ek in slow_params:
-                        call_kwargs[ek] = ev
                 if not (
                     plan is not None
                     and plan.mode == "CLOSURE_RDV"
@@ -3070,7 +3158,7 @@ class FastSlowEnv:
                             or cur_p_b.mode in ("RENDEZVOUS", "CLOSURE_RDV")
                             or not cur_p_b.target_sequence
                             or int(cur_p_b.target_sequence[0]) not in cg_post.nodes
-                            or int(cg_post.nodes[int(cur_p_b.target_sequence[0])].frontier_count) == 0
+                            or self._node_effective_frontiers(i, cg_post.nodes[int(cur_p_b.target_sequence[0])], cg_post.nodes) == 0
                         )
                         if (
                             cur_p_b is not None
@@ -3081,7 +3169,7 @@ class FastSlowEnv:
                             pos_xy_b = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
                             valid_rem = [
                                 int(c) for c in cur_p_b.target_sequence
-                                if int(c) in cg_post.nodes and int(cg_post.nodes[int(c)].frontier_count) > 0
+                                if int(c) in cg_post.nodes and self._node_effective_frontiers(i, cg_post.nodes[int(c)], cg_post.nodes) > 0
                             ]
                             if valid_rem:
                                 c_now_b = min(

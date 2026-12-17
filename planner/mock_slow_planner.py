@@ -52,10 +52,12 @@ def _extract_communities_and_adj(
             cid = int(obj.get("cid", key))
             centroid = np.asarray(obj.get("centroid", obj.get("xy", (0.0, 0.0))), dtype=float)
             f_cnt = int(obj.get("frontier_count", obj.get("frontiers", 0)))
+            raw_vfr = obj.get("valid_frontier_count")
             communities[cid] = {
                 "cid": cid,
                 "centroid": (float(centroid[0]), float(centroid[1])),
                 "frontier_count": f_cnt,
+                "valid_frontier_count": int(raw_vfr) if raw_vfr is not None else None,
                 "total_utility": float(obj.get("total_utility", obj.get("utility", f_cnt))),
                 "visited_ratio": float(obj.get("visited_ratio", 0.0)),
                 "is_cleared": bool(obj.get("is_cleared", f_cnt == 0)),
@@ -71,10 +73,12 @@ def _extract_communities_and_adj(
             cid = int(getattr(obj, "cid", key))
             centroid_arr = np.asarray(getattr(obj, "centroid", (0.0, 0.0)), dtype=float)
             f_cnt = int(getattr(obj, "frontier_count", 0))
+            raw_vfr = getattr(obj, "valid_frontier_count", None)
             communities[cid] = {
                 "cid": cid,
                 "centroid": (float(centroid_arr[0]), float(centroid_arr[1])),
                 "frontier_count": f_cnt,
+                "valid_frontier_count": int(raw_vfr) if raw_vfr is not None else None,
                 "total_utility": float(getattr(obj, "total_utility", f_cnt)),
                 "visited_ratio": float(getattr(obj, "visited_ratio", 0.0)),
                 "is_cleared": bool(getattr(obj, "is_cleared", f_cnt == 0)),
@@ -582,6 +586,88 @@ def _order_and_expand_macro_path(
     return ordered, macro_path
 
 
+def _effective_node_frontiers(
+    communities: Dict[int, Dict[str, Any]],
+    cid: int,
+    valid_fr: Optional[int] = None,
+    has_vfr: Optional[bool] = None,
+) -> int:
+    """Return community frontier count honoring valid_fr==0 and populated valid_frontier_count."""
+    if valid_fr is not None and int(valid_fr) == 0:
+        return 0
+    info = communities.get(cid)
+    if not info:
+        return 0
+    raw_fr = int(info.get("frontier_count", 0))
+    if raw_fr <= 0:
+        return 0
+    if has_vfr is None:
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
+    if has_vfr:
+        return min(raw_fr, int(info.get("valid_frontier_count") or 0))
+    return raw_fr
+
+
+def _has_unsynced_peer(
+    teammate_list: Sequence[Dict[str, Any]],
+    step: int = 0,
+    stale_lag: Optional[int] = None,
+) -> bool:
+    """Determine if at least one peer has unsynced map state or high-BW sync lag."""
+    if not teammate_list:
+        return False
+    if stale_lag is not None:
+        if int(stale_lag) > 0:
+            return True
+        if int(step) > 0:
+            return False
+    return any(
+        int(tb.get("unsynced_gain_lvl", 0)) > 0
+        or int(tb.get("age_steps", 0)) > 0
+        or int(tb.get("last_hbw_sync_ago", 0)) > 0
+        or int(tb.get("steps_since_high_bw", 0)) > 0
+        or tb.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV")
+        or int(tb.get("anomaly_flag", 0)) >= 5
+        for tb in teammate_list
+    )
+
+
+def _should_replan_common(
+    state: Optional[Dict[str, Any]],
+    community_graph: Any,
+    step: int,
+    robot_clearance: str = "heavy",
+    valid_fr: Optional[int] = None,
+    check_all_accessible_cleared: bool = False,
+) -> bool:
+    """Shared cadence, hazard-safety, and valid-frontier replan trigger check."""
+    if state is None or state.get("plan") is None:
+        return True
+    if step >= state["next_replan_step"]:
+        return True
+
+    plan: SlowPlan = state["plan"]
+    communities, _ = _extract_communities_and_adj(community_graph)
+    if not communities:
+        return False
+    if not plan.target_sequence:
+        return True
+    target_cid = plan.target_sequence[0]
+    if target_cid not in communities:
+        return True
+    if str(robot_clearance or "heavy").strip().lower() == "light" and communities[target_cid].get("has_heavy_only", False):
+        return True
+    if plan.mode == "EXPLORE":
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
+        if _effective_node_frontiers(communities, target_cid, valid_fr=valid_fr, has_vfr=has_vfr) <= 0:
+            return True
+        if check_all_accessible_cleared:
+            accessible, _ = _accessible_and_blocked(communities, robot_clearance)
+            if all(_effective_node_frontiers(communities, c, valid_fr=valid_fr, has_vfr=has_vfr) <= 0 for c in accessible):
+                return True
+    return False
+
+
 class MockSlowPlanner:
     """Pure-Python + OR-Tools fast curriculum slow planner for RL training (zero LLM calls)."""
 
@@ -607,27 +693,16 @@ class MockSlowPlanner:
         community_graph: Any,
         step: int,
         robot_clearance: str = "heavy",
+        valid_fr: Optional[int] = None,
     ) -> bool:
-        state = self._robot_state.get(robot_id)
-        if state is None or state.get("plan") is None:
-            return True
-        if step >= state["next_replan_step"]:
-            return True
-
-        plan: SlowPlan = state["plan"]
-        communities, _ = _extract_communities_and_adj(community_graph)
-        if not communities:
-            return False
-        if not plan.target_sequence:
-            return True
-        target_cid = plan.target_sequence[0]
-        if target_cid not in communities:
-            return True
-        if str(robot_clearance or "heavy").strip().lower() == "light" and communities[target_cid].get("has_heavy_only", False):
-            return True
-        if plan.mode == "EXPLORE" and communities[target_cid]["frontier_count"] <= 0:
-            return True
-        return False
+        return _should_replan_common(
+            state=self._robot_state.get(robot_id),
+            community_graph=community_graph,
+            step=step,
+            robot_clearance=robot_clearance,
+            valid_fr=valid_fr,
+            check_all_accessible_cleared=False,
+        )
 
     def update(
         self,
@@ -643,9 +718,13 @@ class MockSlowPlanner:
         allow_rendezvous: bool = True,
         is_ideal_comm: bool = False,
         local_frontier_cnt: Optional[int] = None,
+        valid_fr: Optional[int] = None,
+        stale_lag: Optional[int] = None,
     ) -> SlowPlan:
         """Return cached plan unless cadence T_plan elapsed or current target cleared."""
-        if force_replan or self.should_replan(robot_id, community_graph, step, robot_clearance=robot_clearance):
+        if force_replan or self.should_replan(
+            robot_id, community_graph, step, robot_clearance=robot_clearance, valid_fr=valid_fr
+        ):
             return self.plan(
                 robot_id=robot_id,
                 community_graph=community_graph,
@@ -658,6 +737,8 @@ class MockSlowPlanner:
                 allow_rendezvous=allow_rendezvous,
                 is_ideal_comm=is_ideal_comm,
                 local_frontier_cnt=local_frontier_cnt,
+                valid_fr=valid_fr,
+                stale_lag=stale_lag,
             )
         return self._robot_state[robot_id]["plan"]
 
@@ -695,6 +776,8 @@ class MockSlowPlanner:
         allow_rendezvous: bool = True,
         is_ideal_comm: bool = False,
         local_frontier_cnt: Optional[int] = None,
+        valid_fr: Optional[int] = None,
+        stale_lag: Optional[int] = None,
     ) -> SlowPlan:
         """Compute a fresh SlowPlan via ProcTHOR curriculum mixture + OR-Tools open-path TSP."""
         del known_teammate_positions
@@ -728,12 +811,17 @@ class MockSlowPlanner:
             teammate_beliefs, robot_id=robot_id, communities=communities, step=step
         )
 
-        accessible_frontiers = [c for c in accessible_cids if communities[c]["frontier_count"] > 0]
-        eff_local_fr = (
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
+        accessible_frontiers = [
+            c for c in accessible_cids
+            if _effective_node_frontiers(communities, c, valid_fr=valid_fr, has_vfr=has_vfr) > 0
+        ]
+        raw_local_fr = (
             int(local_frontier_cnt)
             if local_frontier_cnt is not None
             else sum(communities[c]["frontier_count"] for c in accessible_cids)
         )
+        eff_valid_fr = int(valid_fr) if valid_fr is not None else raw_local_fr
         frontier_cids = accessible_frontiers if accessible_frontiers else list(accessible_cids)
 
         mode = "EXPLORE"
@@ -741,9 +829,10 @@ class MockSlowPlanner:
         selected_cids: List[int] = []
         reason_summary = ""
         rdv_allowed = bool(allow_rendezvous and not is_ideal_comm and len(teammate_list) > 0)
+        has_unsynced_peer = _has_unsynced_peer(teammate_list, step=step, stale_lag=stale_lag)
 
-        # 1) Closure RDV when local frontiers are 0 and un-synced teammates exist
-        if rdv_allowed and eff_local_fr == 0 and not accessible_frontiers:
+        # 1) Closure RDV when valid frontiers are 0 and un-synced teammates exist
+        if rdv_allowed and eff_valid_fr == 0 and not accessible_frontiers and (stale_lag is None or has_unsynced_peer):
             best_tm = max(
                 teammate_list,
                 key=lambda tb: (
@@ -761,9 +850,10 @@ class MockSlowPlanner:
             selected_cids = [rendezvous_hub]
             reason_summary = f"closure_rdv: hub={rendezvous_hub} toward r{best_tm.get('robot_id', '?')}"
         else:
-            # 2) 60% heuristic explore, 20% random frontier, 20% active rendezvous
+            # 2) 60% heuristic explore, 20% random frontier, 20% active rendezvous (boosted under high stale_lag)
             u_draw = float(self.rng.random())
-            if rdv_allowed and u_draw >= 0.80:
+            rdv_thresh = 0.50 if (stale_lag is not None and int(stale_lag) >= 28) else 0.80
+            if rdv_allowed and u_draw >= rdv_thresh:
                 best_tm = max(
                     teammate_list,
                     key=lambda tb: (
@@ -786,7 +876,7 @@ class MockSlowPlanner:
                         f"(gain={best_tm.get('unsynced_gain_lvl', 0)})"
                     )
 
-            if not selected_cids and 0.60 <= u_draw < 0.80:
+            if not selected_cids and 0.60 <= u_draw < rdv_thresh:
                 reachable_frontiers = [c for c in frontier_cids if c in geo_dists]
                 pool = reachable_frontiers if reachable_frontiers else frontier_cids
                 k_pick = min(int(self.rng.integers(1, 4)), len(pool))
@@ -823,7 +913,15 @@ class MockSlowPlanner:
             blocked_cids=blocked_cids,
             order_tsp=(mode == "EXPLORE"),
         )
-        fast_behavior = self._sample_curriculum_behavior(mode, selected_cids, communities)
+        is_residual_pocket = mode == "EXPLORE" and (
+            (valid_fr is not None and 0 < int(valid_fr) <= 16)
+            or (0 < len(accessible_frontiers) <= 2 and eff_valid_fr <= 20)
+        )
+        fast_behavior = (
+            "THOROUGH_CLOSURE"
+            if is_residual_pocket
+            else self._sample_curriculum_behavior(mode, selected_cids, communities)
+        )
         guidance_confidence = float(np.clip(self.rng.uniform(0.55, 1.0), 0.2, 1.0))
 
         plan = SlowPlan(
@@ -851,9 +949,9 @@ class HeuristicSlowPlanner:
       32-bit teammate micro-packets (`teammate_beliefs`) to avoid branch overlap.
     - Respects heterogeneous `robot_clearance` (`light` avoids `has_heavy_only` rooms/hubs).
     - Supports non-LLM geometric bilateral `RENDEZVOUS` (when local unsynced gain/ratio or
-      stale steps cross threshold or nearby peer broadcasts RDV) and geometric `CLOSURE_RDV`
-      (when local remaining frontiers == 0 while un-synced teammates exist).
-    - Drives Fast-RL at fixed `fast_behavior="BALANCED_SWEEP"`, `guidance_confidence=1.0`.
+      stale steps/lag cross threshold or nearby peer broadcasts RDV) and geometric `CLOSURE_RDV`
+      (when valid remaining frontiers == 0 while un-synced teammates exist).
+    - Drives Fast-RL at `BALANCED_SWEEP` during EXPLORE/RENDEZVOUS (`THOROUGH_CLOSURE` on `CLOSURE_RDV`).
     """
 
     def __init__(
@@ -878,30 +976,16 @@ class HeuristicSlowPlanner:
         community_graph: Any,
         step: int,
         robot_clearance: str = "heavy",
+        valid_fr: Optional[int] = None,
     ) -> bool:
-        state = self._robot_state.get(robot_id)
-        if state is None or state.get("plan") is None:
-            return True
-        if step >= state["next_replan_step"]:
-            return True
-        plan: SlowPlan = state["plan"]
-        communities, _ = _extract_communities_and_adj(community_graph)
-        if not communities:
-            return False
-        if not plan.target_sequence:
-            return True
-        target_cid = plan.target_sequence[0]
-        if target_cid not in communities:
-            return True
-        if str(robot_clearance or "heavy").strip().lower() == "light" and communities[target_cid].get("has_heavy_only", False):
-            return True
-        if plan.mode == "EXPLORE":
-            if communities[target_cid]["frontier_count"] <= 0:
-                return True
-            accessible, _ = _accessible_and_blocked(communities, robot_clearance)
-            if all(communities[c]["frontier_count"] <= 0 for c in accessible):
-                return True
-        return False
+        return _should_replan_common(
+            state=self._robot_state.get(robot_id),
+            community_graph=community_graph,
+            step=step,
+            robot_clearance=robot_clearance,
+            valid_fr=valid_fr,
+            check_all_accessible_cleared=True,
+        )
 
     def update(
         self,
@@ -920,9 +1004,13 @@ class HeuristicSlowPlanner:
         allow_rendezvous: bool = True,
         is_ideal_comm: bool = False,
         local_frontier_cnt: Optional[int] = None,
+        valid_fr: Optional[int] = None,
+        stale_lag: Optional[int] = None,
     ) -> SlowPlan:
         """Return cached geometric/TSP plan unless cadence elapsed, target cleared, or forced."""
-        if force_replan or self.should_replan(robot_id, community_graph, step, robot_clearance=robot_clearance):
+        if force_replan or self.should_replan(
+            robot_id, community_graph, step, robot_clearance=robot_clearance, valid_fr=valid_fr
+        ):
             return self.plan(
                 robot_id=robot_id,
                 community_graph=community_graph,
@@ -938,6 +1026,8 @@ class HeuristicSlowPlanner:
                 allow_rendezvous=allow_rendezvous,
                 is_ideal_comm=is_ideal_comm,
                 local_frontier_cnt=local_frontier_cnt,
+                valid_fr=valid_fr,
+                stale_lag=stale_lag,
             )
         return self._robot_state[robot_id]["plan"]
 
@@ -957,6 +1047,8 @@ class HeuristicSlowPlanner:
         allow_rendezvous: bool = True,
         is_ideal_comm: bool = False,
         local_frontier_cnt: Optional[int] = None,
+        valid_fr: Optional[int] = None,
+        stale_lag: Optional[int] = None,
     ) -> SlowPlan:
         """Fair zero-NLP planner using 32-bit packets, clearance safety, and geometric RDV/Closure."""
         communities, adj = _extract_communities_and_adj(community_graph)
@@ -1005,22 +1097,25 @@ class HeuristicSlowPlanner:
         all_avoid_cids = visible_teammate_cids | pkt_target_cids
         all_avoid_pts = visible_teammate_pts + pkt_target_pts
 
-        accessible_frontiers = [c for c in accessible_cids if communities[c]["frontier_count"] > 0]
-        eff_local_fr = (
+        has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
+        accessible_frontiers = [
+            c for c in accessible_cids
+            if _effective_node_frontiers(communities, c, valid_fr=valid_fr, has_vfr=has_vfr) > 0
+        ]
+        raw_local_fr = (
             int(local_frontier_cnt)
             if local_frontier_cnt is not None
             else sum(communities[c]["frontier_count"] for c in accessible_cids)
         )
+        eff_valid_fr = int(valid_fr) if valid_fr is not None else raw_local_fr
 
         # Check geometric CLOSURE_RDV or bilateral RENDEZVOUS triggers
         rdv_allowed = bool(allow_rendezvous and not is_ideal_comm and len(teammate_list) > 0)
-        has_unsynced_peer = any(
-            int(tb.get("unsynced_gain_lvl", 0)) > 0
-            or int(tb.get("age_steps", 0)) > 0
-            or int(tb.get("last_hbw_sync_ago", 0)) > 0
-            or tb.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV")
-            or int(tb.get("anomaly_flag", 0)) == 5
-            for tb in teammate_list
+        has_unsynced_peer = _has_unsynced_peer(teammate_list, step=step, stale_lag=stale_lag)
+        eff_sync_lag = (
+            max(int(steps_since_sync), int(stale_lag))
+            if stale_lag is not None
+            else int(steps_since_sync)
         )
         best_tm = (
             max(
@@ -1040,7 +1135,7 @@ class HeuristicSlowPlanner:
         selected_cids: List[int] = []
         reason_summary = ""
 
-        if rdv_allowed and eff_local_fr == 0 and has_unsynced_peer and best_tm is not None:
+        if rdv_allowed and eff_valid_fr == 0 and has_unsynced_peer and best_tm is not None:
             hub_cid = _select_bridge_hub(
                 curr_cid, best_tm.get("matched_cid"), communities, adj, blocked_cids, accessible_cids=accessible_cids
             )
@@ -1051,12 +1146,12 @@ class HeuristicSlowPlanner:
         elif rdv_allowed and best_tm is not None:
             local_gain_hit = (local_unsynced_gain_lvl is not None and int(local_unsynced_gain_lvl) >= 6)
             local_ratio_hit = (local_unsynced_area_ratio is not None and float(local_unsynced_area_ratio) >= 0.10)
-            stale_sync_hit = (int(steps_since_sync) >= 28 and int(best_tm.get("unsynced_gain_lvl", 0)) >= 3)
+            stale_sync_hit = (eff_sync_lag >= 28 and int(best_tm.get("unsynced_gain_lvl", 0)) >= 3)
             peer_rdv_hit = (
                 best_tm.get("mode_norm") in ("RENDEZVOUS", "CLOSURE_RDV")
                 and int(best_tm.get("age_steps", 0)) <= 12
                 and (
-                    int(steps_since_sync) >= 10
+                    eff_sync_lag >= 10
                     or (local_unsynced_gain_lvl is not None and int(local_unsynced_gain_lvl) >= 3)
                     or (local_unsynced_area_ratio is not None and float(local_unsynced_area_ratio) >= 0.05)
                     or int(best_tm.get("unsynced_gain_lvl", 0)) >= 4
@@ -1127,7 +1222,7 @@ class HeuristicSlowPlanner:
             reason_summary=reason_summary[:160],
             macro_path=macro_path,
             created_step=int(step),
-            fast_behavior="BALANCED_SWEEP",
+            fast_behavior="THOROUGH_CLOSURE" if mode == "CLOSURE_RDV" else "BALANCED_SWEEP",
             guidance_confidence=1.0,
         )
         self._robot_state[robot_id] = {

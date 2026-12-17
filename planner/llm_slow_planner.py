@@ -247,8 +247,8 @@ _SYSTEM_PROMPT = (
     "1.Forecast<=3 fr cids->SHALLOW_DEADEND|DEEP_WING|CORRIDOR_SPINE.\n"
     "2.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
     "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end), set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
-    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or mate RDV/CLS); "
-    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(local_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
+    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or stale_lag>=25 or mate RDV/CLS); "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
     "4.conf[0.2,1]; predicted_teammate_cleared=[int](never 'unclr').\n"
     "JSON:{\"unseen_branch_forecast\":{\"C0\":\"CORRIDOR_SPINE\"},\"predicted_teammate_cleared\":[int],"
     "\"divergence_diagnosis\":\"none|teammate_faster_than_expected|teammate_stalled_or_blocked|missed_rdv_timeout|overlap_risk\","
@@ -263,8 +263,8 @@ _ABLATED_SYSTEM_PROMPT = (
     "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] a<age>.\n"
     "1.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
     "2.EXPLORE=1..3 unclaimed fr cids, set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
-    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or mate RDV/CLS); "
-    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(local_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
+    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or stale_lag>=25 or mate RDV/CLS); "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
     "3.predicted_teammate_cleared=[int](never 'unclr').\n"
     "JSON:{\"predicted_teammate_cleared\":[int],"
     "\"mode\":\"EXPLORE|RENDEZVOUS|CLOSURE_RDV\","
@@ -314,7 +314,7 @@ def _parse_reflection_hints(
 _STEP0_PROTOCOL_HINT = (
     "Strategic notes: (1) Prioritize accessible reachable communities with frontiers>0 "
     "aligned with mission.directive while avoiding peer-claimed targets; (2) For light SCOUT "
-    "robots, never enter has_heavy_only=1 communities; (3) If local_frontier_cnt==0 while "
+    "robots, never enter has_heavy_only=1 communities; (3) If valid_fr==0 while "
     "stale_peers_count>0 or teammates hold unsynced map slices (and allow_rendezvous=true), "
     "choose CLOSURE_RDV toward a central accessible hub; (4) Scale guidance_confidence down "
     "when reflection_memories or divergence_log indicate staleness or blockage."
@@ -384,6 +384,7 @@ def _extract_graph_structures(
             has_debris = bool(item.get("has_debris", False))
             corr_open_fr = int(item.get("corridor_open_frontiers", 0))
             known_free_m2 = float(item.get("known_free_m2", 0.0))
+            valid_frontiers_raw = item.get("valid_frontier_count")
             member_coords = item.get("member_coords", [])
         else:
             cid = int(getattr(item, "cid", getattr(item, "id", idx)))
@@ -399,6 +400,7 @@ def _extract_graph_structures(
             has_debris = bool(getattr(item, "has_debris", False))
             corr_open_fr = int(getattr(item, "corridor_open_frontiers", 0))
             known_free_m2 = float(getattr(item, "known_free_m2", 0.0))
+            valid_frontiers_raw = getattr(item, "valid_frontier_count", None)
             member_coords = getattr(item, "member_coords", [])
 
         arr = np.asarray(centroid, dtype=np.float64).reshape(-1)
@@ -408,6 +410,9 @@ def _extract_graph_structures(
             "cid": cid,
             "centroid": (cx, cy),
             "frontier_count": frontiers,
+            "valid_frontier_count": (
+                int(valid_frontiers_raw) if valid_frontiers_raw is not None else None
+            ),
             "visited_ratio": visited,
             "total_utility": utility,
             "dominant_room_type": room_type,
@@ -1044,6 +1049,7 @@ class LLMSlowPlanner:
         teammate_cids: Set[int] = set()
         claim_counts: Dict[int, int] = {}
         stale_computed = 0
+        max_mate_lag = 0
         for m in list(mates_iter)[:5]:
             mcid = m.get("matched_cid", m.get("cid"))
             age_val = int(m.get("age", m.get("age_steps", 0)))
@@ -1060,9 +1066,11 @@ class LLMSlowPlanner:
             anom_label = _decode_anomaly_label(m.get("anomaly_flag", m.get("anomaly", 0)))
             bias_raw = m.get("speed_bias", speed_bias_map.get(m_rid, speed_bias_map.get(str(m_rid), 1.0)))
             bias_val = round(float(min(1.5, max(0.5, float(bias_raw)))), 2)
-            last_hbw_ago = int(m.get("last_hbw_sync_ago", age_val))
+            last_hbw_ago = int(m.get("steps_since_high_bw", m.get("last_hbw_sync_ago", age_val)))
             if age_val > 10 or last_hbw_ago > 15 or gain_lvl > 0:
                 stale_computed += 1
+            if last_hbw_ago > max_mate_lag:
+                max_mate_lag = last_hbw_ago
             mates_clean.append(
                 {
                     "rid": m_rid,
@@ -1134,7 +1142,15 @@ class LLMSlowPlanner:
                 sum(int(c.get("frontier_count", 0)) for c in comms.values()),
             )
         )
+        raw_valid_fr = self_state.get("valid_fr")
+        valid_fr_cnt = int(raw_valid_fr) if raw_valid_fr is not None else local_frontier_cnt
         stale_peers_cnt = int(self_state.get("stale_peers_count", stale_computed))
+        raw_stale_lag = self_state.get("stale_lag")
+        stale_lag_val = (
+            max(0, int(raw_stale_lag))
+            if raw_stale_lag is not None
+            else (max(steps_since_hbw, max_mate_lag) if stale_peers_cnt > 0 else 0)
+        )
         rssi_summary = self_state.get("rssi_summary", {})
 
         compact_mission = {
@@ -1149,10 +1165,12 @@ class LLMSlowPlanner:
             "cid": curr_cid,
             "kf_m2": known_free_m2,
             "local_fr": local_frontier_cnt,
+            "valid_fr": valid_fr_cnt,
             "unsync": unsynced_val,
             "d_min": delta_m_min_val,
             "hbw_ago": steps_since_hbw,
             "stale_p": stale_peers_cnt,
+            "stale_lag": stale_lag_val,
             "rssi": rssi_summary,
             "mode": curr_mode,
             "step": step_val,
@@ -1177,11 +1195,15 @@ class LLMSlowPlanner:
             "local_frontiers_cleared": "fr0",
         }
 
+        has_vfr = any(int(x.get("valid_frontier_count") or 0) > 0 for x in comms.values())
+
         def _render_user(
             max_comms: int,
             adj_cap: int = 2,
             compact_dir: bool = False,
             note_cap: Optional[int] = None,
+            note_limit: Optional[int] = None,
+            dir_cap: int = 75,
         ) -> str:
             selected = self._select_top_communities(
                 comms=comms,
@@ -1202,7 +1224,13 @@ class LLMSlowPlanner:
                     f"{cid}{rt_str}",
                     f"d{int(round(_comm_dist(cid) / 10.0))}",
                 ]
-                fr_val = int(c["frontier_count"])
+                raw_fr_val = int(c["frontier_count"])
+                if valid_fr_cnt == 0:
+                    fr_val = 0
+                elif has_vfr:
+                    fr_val = min(raw_fr_val, int(c.get("valid_frontier_count") or 0))
+                else:
+                    fr_val = raw_fr_val
                 cfr_val = int(c.get("corridor_open_frontiers", 0))
                 if fr_val > 0:
                     parts.append(f"f{fr_val}/{cfr_val}" if cfr_val > 0 else f"f{fr_val}")
@@ -1244,15 +1272,17 @@ class LLMSlowPlanner:
                 mate_rows.append(" ".join(m_parts))
 
             mission_payload = dict(compact_mission)
-            if compact_dir and len(mission_payload["dir"]) > 75:
-                mission_payload["dir"] = mission_payload["dir"][:75]
+            if compact_dir and len(mission_payload["dir"]) > dir_cap:
+                mission_payload["dir"] = mission_payload["dir"][:dir_cap]
 
+            div_src = div_clean[-note_limit:] if note_limit else div_clean
+            mem_src = mems_clean[-note_limit:] if note_limit else mems_clean
             div_out = (
-                ([d[:note_cap] for d in div_clean] if note_cap else div_clean)
+                ([d[:note_cap] for d in div_src] if note_cap else div_src)
                 if self.use_forecast_mode_mod
                 else []
             )
-            mem_out = [m[:note_cap] for m in mems_clean] if note_cap else mems_clean
+            mem_out = [m[:note_cap] for m in mem_src] if note_cap else mem_src
 
             state_obj: Dict[str, Any] = {
                 "mission": mission_payload,
@@ -1274,29 +1304,30 @@ class LLMSlowPlanner:
             {"role": "user", "content": user_msg},
         ]
         est = self.estimate_prompt_tokens(messages)
+        target_cap = self.token_budget_max - 55
 
-        upper_trim_margin = 55 if not self._is_local else 55
-        if est > self.token_budget_max - upper_trim_margin:
-            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True)
+        def _apply_trim(**render_kw: Any) -> None:
+            nonlocal user_msg, est
+            user_msg = _render_user(**render_kw)
             messages[1]["content"] = user_msg
             est = self.estimate_prompt_tokens(messages)
 
-        if est > self.token_budget_max - upper_trim_margin:
-            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
-            messages[1]["content"] = user_msg
-            est = self.estimate_prompt_tokens(messages)
-
-        while est > self.token_budget_max - upper_trim_margin and max_comms > 18:
+        if est > target_cap:
+            _apply_trim(max_comms=max_comms, adj_cap=1, compact_dir=True)
+        if est > target_cap:
+            _apply_trim(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
+        while est > target_cap and max_comms > 18:
             max_comms -= 1
-            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
-            messages[1]["content"] = user_msg
-            est = self.estimate_prompt_tokens(messages)
-
-        while est > self.token_budget_max - upper_trim_margin and max_comms > 12:
+            _apply_trim(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=48)
+        if est > target_cap:
+            _apply_trim(
+                max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=32, note_limit=3, dir_cap=48
+            )
+        while est > target_cap and max_comms > 12:
             max_comms -= 1
-            user_msg = _render_user(max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=40)
-            messages[1]["content"] = user_msg
-            est = self.estimate_prompt_tokens(messages)
+            _apply_trim(
+                max_comms=max_comms, adj_cap=1, compact_dir=True, note_cap=32, note_limit=3, dir_cap=48
+            )
 
         # Pad concisely when below lower budget (e.g., initial/small graphs)
         if est < self.token_budget_min + 45:
@@ -1304,11 +1335,11 @@ class LLMSlowPlanner:
                 pad_clauses = [
                     "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids from semantic_communities;",
                     "(b) forecast unseen branches via room R, exits e, frontiers f, and corridor open frontiers cfr (CORRIDOR_SPINE vs SHALLOW_DEADEND);",
-                    "(c) keep light SCOUT clearance out of HVY rooms/bridges and choose THOROUGH_CLOSURE or CLOSURE_RDV when local_frontier_cnt==0;",
+                    "(c) keep light SCOUT clearance out of HVY rooms/bridges and choose THOROUGH_CLOSURE or CLOSURE_RDV when valid_fr==0;",
                     "(d) calibrate guidance_confidence in [0.2,1.0] against peer age, rssi, and divergence_log;",
                     "(e) diversify initial frontier branches across teammates to minimize redundant travel and overlap;",
                     "(f) prefer nearest unclaimed frontier-rich hubs when all local regions are balanced;",
-                    "(g) select RENDEZVOUS when unsynced peer gains and steps_since_hbw_sync indicate stale map divergence;",
+                    "(g) select RENDEZVOUS when unsynced peer gains and hbw_ago/stale_lag indicate stale map divergence;",
                     "(h) never mark any 'unclr' community from reflection_memories as cleared in predicted_teammate_cleared;",
                     "(i) align fast_behavior to room topology: BACKBONE_FAST for multi-exit corridors, THOROUGH_CLOSURE for enclosed rooms.",
                 ]
@@ -1316,9 +1347,9 @@ class LLMSlowPlanner:
                 pad_clauses = [
                     "Decision notes: (a) target_sequence holds 1..3 reachable accessible cids listed inside semantic_communities;",
                     "(b) keep light SCOUT clearance units out of HVY rooms and bridges so robots never stall on blocked edges;",
-                    "(c) choose CLOSURE_RDV toward a central accessible hub whenever local_fr==0 and stale_p>0 with allow_rdv true;",
+                    "(c) choose CLOSURE_RDV toward a central accessible hub whenever valid_fr==0 and stale_p>0 with allow_rdv true;",
                     "(d) diversify frontier target branches across teammates using claimed counts c and mate cids to reduce redundant overlap;",
-                    "(e) select RENDEZVOUS when unsynced peer gain g and high-bw sync lag hbw_ago indicate stale map divergence across units;",
+                    "(e) select RENDEZVOUS when unsynced peer gain g and high-bw sync lag hbw_ago/stale_lag indicate stale map divergence across units;",
                     "(f) prefer nearest unclaimed frontier-rich accessible hubs when local regions appear evenly balanced across peers;",
                     "(g) never mark any 'unclr' community noted in reflection_memories as cleared inside predicted_teammate_cleared;",
                     "(h) account for RF shielding weights r and offline peer links when picking safe rendezvous meeting hubs;",
@@ -1697,7 +1728,9 @@ class LLMSlowPlanner:
         if not reachable:
             reachable = set(comms.keys())
         frontiers = [c for c in reachable if comms[c]["frontier_count"] > 0]
-        if not frontiers and self.allow_rendezvous and not bool(self_state.get("is_ideal_comm", False)) and teammate_beliefs:
+        raw_vfr = self_state.get("valid_fr")
+        vfr_zero = raw_vfr is not None and int(raw_vfr) == 0
+        if (not frontiers or vfr_zero) and self.allow_rendezvous and not bool(self_state.get("is_ideal_comm", False)) and teammate_beliefs:
             hub = min(
                 reachable,
                 key=lambda c: (-len(adj.get(c, [])), math.hypot(comms[c]["centroid"][0] - own_pos[0], comms[c]["centroid"][1] - own_pos[1])),

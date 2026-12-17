@@ -654,3 +654,218 @@ def test_scout_light_clearance_never_crosses_heavy_only_bridge():
     p_md = m_planner.plan(0, cg_diamond, (50.0, 50.0), step=5, robot_clearance="light")
     assert 1 not in p_md.target_sequence
     assert all(math.hypot(pt[0] - 150.0, pt[1] - 50.0) > 1.0 for pt in p_md.macro_path)
+
+
+def test_heuristic_slow_planner_valid_fr_zero_and_stale_lag_triggers_closure_rdv():
+    from env.fs_env import FastSlowEnv
+
+    cg_noisy = _make_sample_community_graph(16)
+    for nid in cg_noisy["nodes"]:
+        cg_noisy["nodes"][nid]["frontier_count"] = 2 if nid in (1, 5, 10) else 0
+        cg_noisy["nodes"][nid]["total_utility"] = float(cg_noisy["nodes"][nid]["frontier_count"])
+
+    h_planner = HeuristicSlowPlanner(rng_seed=19, replan_interval=15)
+    quiet_mate = {
+        1: {
+            "robot_id": 1,
+            "mode": 0,
+            "matched_cid": 14,
+            "wx": 210.0,
+            "wy": 290.0,
+            "unsynced_gain_lvl": 0,
+            "known_free_lvl": 10,
+            "age_steps": 0,
+        }
+    }
+
+    # 1) valid_fr == 0 with stale_lag > 0 triggers CLOSURE_RDV even when noisy local_frontier_cnt > 0
+    p_cls = h_planner.plan(
+        robot_id=0,
+        community_graph=cg_noisy,
+        own_pos=(50.0, 50.0),
+        step=30,
+        teammate_beliefs=quiet_mate,
+        robot_clearance="heavy",
+        local_frontier_cnt=6,
+        valid_fr=0,
+        stale_lag=28,
+        steps_since_sync=2,
+    )
+    assert p_cls.mode == "CLOSURE_RDV"
+    assert p_cls.rendezvous_hub is not None
+
+    # 2) valid_fr == 0 with stale_lag == 0 (all peers synced) at step > 0 must NOT trigger CLOSURE_RDV
+    p_synced = h_planner.update(
+        robot_id=0,
+        community_graph=cg_noisy,
+        own_pos=(50.0, 50.0),
+        step=31,
+        teammate_beliefs=quiet_mate,
+        force_replan=True,
+        robot_clearance="heavy",
+        local_frontier_cnt=6,
+        valid_fr=0,
+        stale_lag=0,
+        steps_since_sync=0,
+    )
+    assert p_synced.mode == "EXPLORE"
+
+    # 3) Non-zero valid_fr with high stale_lag >= 28 triggers RENDEZVOUS even when steps_since_sync is low
+    p_lag = h_planner.plan(
+        robot_id=0,
+        community_graph=cg_noisy,
+        own_pos=(50.0, 50.0),
+        step=40,
+        teammate_beliefs={
+            1: {
+                "robot_id": 1,
+                "mode": 0,
+                "matched_cid": 14,
+                "wx": 210.0,
+                "wy": 290.0,
+                "unsynced_gain_lvl": 4,
+                "known_free_lvl": 12,
+                "age_steps": 1,
+            }
+        },
+        robot_clearance="heavy",
+        local_frontier_cnt=6,
+        valid_fr=6,
+        stale_lag=32,
+        steps_since_sync=2,
+    )
+    assert p_lag.mode == "RENDEZVOUS"
+    assert p_lag.rendezvous_hub is not None
+
+    # 4) FastSlowEnv integration: closed room with corner ray-aliasing sliver (frontiers > 0, valid_fr == 0)
+    gt_sliver = np.full((240, 240), 1, dtype=np.uint8)
+    gt_sliver[20:220, 20:220] = 255
+    env = FastSlowEnv(
+        n_agent=2,
+        ground_truth_array=gt_sliver,
+        start_position=(120, 120),
+        team_roles=("SCOUT", "HEAVY"),
+        regime="range_25m",
+        max_steps=50,
+        seed=5,
+        slow_planner=HeuristicSlowPlanner(rng_seed=5, replan_interval=10),
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    # Robot 0 belief has all interior free except a tiny 2-block (8x4) wall-corner sliver -> raw frontiers > 0, valid_fr == 0
+    env.robot_beliefs[0][:] = 1
+    env.robot_beliefs[0][20:220, 20:220] = 255
+    env.robot_beliefs[0][20:24, 20:28] = 127
+    env.self_only_beliefs[0] = env.robot_beliefs[0].copy()
+    from env.topo_community import _extract_frontiers
+
+    env.frontiers[0] = _extract_frontiers(env.robot_beliefs[0])
+    env._sync_valid_frontiers(0, force=True)
+    assert len(env.frontiers[0]) > 0
+    assert len(env.valid_frontiers[0]) == 0
+
+    env.step_count = 25
+    env.last_highbw_sync_step[0] = 24
+    env.last_highbw_sync_matrix[0, 1] = 2
+    env.pair_unsynced[0, 1] = True
+    env.teammate_intent_beliefs[0][1] = {
+        "robot_id": 1,
+        "mode": "EXPLORE",
+        "wx": 180.0,
+        "wy": 180.0,
+        "matched_cid": None,
+        "unsynced_gain_lvl": 0,
+        "known_free_lvl": 5,
+        "last_comm_step": 25,
+    }
+    env._update_communities_and_slow_plans()
+    assert env.current_plans[0] is not None
+    assert env.current_plans[0].mode == "CLOSURE_RDV"
+
+
+def test_mock_slow_planner_valid_fr_stale_lag_and_thorough_closure_residual_sweeps():
+    from env.fs_env import FastSlowEnv
+
+    cg_noisy = _make_sample_community_graph(16)
+    for nid in cg_noisy["nodes"]:
+        cg_noisy["nodes"][nid]["frontier_count"] = 2 if nid in (2, 5, 9) else 0
+        cg_noisy["nodes"][nid]["total_utility"] = float(cg_noisy["nodes"][nid]["frontier_count"])
+
+    planner = MockSlowPlanner(rng_seed=31)
+    quiet_mate = {
+        1: {
+            "robot_id": 1,
+            "mode": 0,
+            "matched_cid": 14,
+            "wx": 210.0,
+            "wy": 290.0,
+            "unsynced_gain_lvl": 0,
+            "age_steps": 0,
+        }
+    }
+
+    # 1) valid_fr == 0 + stale_lag > 0 triggers CLOSURE_RDV + THOROUGH_CLOSURE despite noisy local_frontier_cnt > 0
+    p_cls = planner.update(
+        robot_id=0,
+        community_graph=cg_noisy,
+        own_pos=(50.0, 50.0),
+        step=25,
+        teammate_beliefs=quiet_mate,
+        force_replan=True,
+        robot_clearance="heavy",
+        local_frontier_cnt=6,
+        valid_fr=0,
+        stale_lag=22,
+    )
+    assert p_cls.mode == "CLOSURE_RDV"
+    assert p_cls.fast_behavior == "THOROUGH_CLOSURE"
+    assert p_cls.rendezvous_hub is not None
+
+    # 2) Residual pocket sweep (0 < valid_fr <= 16) emits THOROUGH_CLOSURE in EXPLORE
+    cg_res = _make_sample_community_graph(16)
+    for nid in cg_res["nodes"]:
+        cg_res["nodes"][nid]["frontier_count"] = 4 if nid in (5, 6) else 0
+        cg_res["nodes"][nid]["total_utility"] = float(cg_res["nodes"][nid]["frontier_count"])
+        cg_res["nodes"][nid]["dominant_room_type"] = "CORRIDOR"
+        cg_res["nodes"][nid]["exit_degree"] = 4
+    sweeps = [
+        planner.plan(
+            robot_id=0,
+            community_graph=cg_res,
+            own_pos=(50.0, 50.0),
+            step=30 + k,
+            teammate_beliefs=quiet_mate,
+            robot_clearance="heavy",
+            allow_rendezvous=False,
+            local_frontier_cnt=8,
+            valid_fr=8,
+            stale_lag=4,
+        )
+        for k in range(5)
+    ]
+    assert all(p.mode == "EXPLORE" and p.fast_behavior == "THOROUGH_CLOSURE" for p in sweeps)
+
+    # 3) FastSlowEnv._build_slow_planner_inputs threads valid_fr and max unsynced stale_lag accurately
+    gt = np.full((240, 240), 1, dtype=np.uint8)
+    gt[20:220, 20:220] = 255
+    env = FastSlowEnv(
+        n_agent=3,
+        ground_truth_array=gt,
+        start_position=(120, 120),
+        regime="range_25m",
+        max_steps=50,
+        seed=7,
+        slow_planner=planner,
+        enable_lipschitz_portal=False,
+    )
+    env.prepare_step_observations()
+    env.step_count = 32
+    env.last_highbw_sync_step[0] = 20
+    env.last_highbw_sync_matrix[0, 1] = 20
+    env.last_highbw_sync_matrix[0, 2] = 5
+    env.pair_unsynced[0, 1] = True
+    env.pair_unsynced[0, 2] = True
+    sp_inputs = env._build_slow_planner_inputs(0, env.topo_managers[0].community_graph, (120.0, 120.0))
+    assert sp_inputs["valid_fr"] == int(len(env.valid_frontiers[0]))
+    assert sp_inputs["stale_lag"] == 27
+

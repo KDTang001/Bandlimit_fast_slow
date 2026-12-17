@@ -42,6 +42,7 @@ from model.attention_net import AttentionPolicyNet
 from planner.llm_slow_planner import (
     LLMSlowPlanner,
     SlowPlanSchema,
+    _ABLATED_SYSTEM_PROMPT,
     _SYSTEM_PROMPT,
     _bfs_reachable,
     _dijkstra_community_dists,
@@ -1150,3 +1151,197 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
         assert all(700 <= tok <= 1200 for tok in llm_ad.prompt_tokens_list)
     finally:
         llm.close()
+
+
+def test_llm_slow_planner_valid_fr_stale_lag_budget_and_autonomous_closure_on_noisy_frontiers():
+    assert "valid_fr==0" in _SYSTEM_PROMPT
+    assert "local_fr==0" not in _SYSTEM_PROMPT
+    assert "valid_fr==0" in _ABLATED_SYSTEM_PROMPT
+    assert "local_fr==0" not in _ABLATED_SYSTEM_PROMPT
+
+    planner = LLMSlowPlanner(
+        base_url=VLLM_BASE_URL,
+        model_name=VLLM_MODEL_NAME,
+        timeout_sec=30.0,
+        use_guided_json=True,
+    )
+    try:
+        # 1) Token budget [700, 1200] & STATE_JSON fields on small AND dense 25-node/5-peer scenarios
+        cg_small = _make_synthetic_community_graph(8, semantic=True)
+        for cid in cg_small.nodes:
+            cg_small.nodes[cid].frontier_count = 2 if cid in (1, 3) else 0
+            cg_small.nodes[cid].total_utility = float(cg_small.nodes[cid].frontier_count)
+        msgs_small = planner.build_messages(
+            self_state={
+                "robot_id": 0,
+                "curr_cid": 0,
+                "own_pos": (80.0, 80.0),
+                "role": "HEAVY",
+                "clearance": "heavy",
+                "mode": "EXPLORE",
+                "known_free_m2": 120.0,
+                "local_frontier_cnt": 4,
+                "valid_fr": 0,
+                "unsynced_gain": 2800,
+                "steps_since_last_high_bw_sync": 34,
+                "stale_peers_count": 2,
+                "stale_lag": 34,
+                "step": 62,
+            },
+            community_graph=cg_small,
+            teammate_beliefs=[
+                {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 5, "unsynced_gain_lvl": 6, "known_free_lvl": 11, "eta_or_stall": 2, "anomaly_flag": 5, "age_steps": 14},
+                {"rid": 2, "role": "RELAY", "mode": "CLOSURE_RDV", "matched_cid": 4, "unsynced_gain_lvl": 7, "known_free_lvl": 12, "eta_or_stall": 2, "anomaly_flag": 5, "age_steps": 8},
+            ],
+            reflection_memories=["0 fr, peers unsynced; CLOSURE"],
+        )
+        est_small = planner.estimate_prompt_tokens(msgs_small)
+        assert 700 <= est_small <= 1200, f"small prompt est_toks={est_small} out of [700, 1200]"
+        st_small = json.loads(msgs_small[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        assert st_small["self_state"]["valid_fr"] == 0
+        assert st_small["self_state"]["stale_lag"] == 34
+
+        cg_dense = _make_synthetic_community_graph(25, semantic=True)
+        mates_5 = [
+            {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 12, "unsynced_gain_lvl": 9, "known_free_lvl": 14, "eta_or_stall": 4, "anomaly_flag": 0, "speed_bias": 0.85, "age_steps": 15},
+            {"rid": 2, "role": "HEAVY", "mode": "EXPLORE", "matched_cid": 20, "unsynced_gain_lvl": 6, "known_free_lvl": 11, "eta_or_stall": 6, "anomaly_flag": 3, "speed_bias": 0.72, "age_steps": 20},
+            {"rid": 3, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 15, "unsynced_gain_lvl": 5, "known_free_lvl": 12, "eta_or_stall": 3, "anomaly_flag": 1, "speed_bias": 1.05, "age_steps": 10},
+            {"rid": 4, "role": "RELAY", "mode": "RENDEZVOUS", "matched_cid": 10, "unsynced_gain_lvl": 11, "known_free_lvl": 16, "eta_or_stall": 2, "anomaly_flag": 0, "speed_bias": 1.00, "age_steps": 4},
+            {"rid": 5, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 22, "unsynced_gain_lvl": 4, "known_free_lvl": 9, "eta_or_stall": 5, "anomaly_flag": 2, "speed_bias": 1.15, "age_steps": 18},
+        ]
+        div_log_5 = [
+            "ToM R1 mismatch C12 unclr vs C11 clr; slow bias=0.85",
+            "MissRDV R2 t=20 at C10 hub; rerouting around RF shield",
+            "Blk C13 heavy debris stalled R3 scout; fallback to C15",
+            "RF blackout C18 shield=0.72 dropped R2 narrowband link",
+            "Overlap risk C20/C22 between R2 and R5; split outer wing",
+        ]
+        mems_5 = [
+            "Stall C3 MI=0.22",
+            "ToM 0.67:C7 unclr",
+            "C11 cleared; replan",
+            "ToM 0.50:C14 clr",
+            "Stall C18 MI=0.18",
+        ]
+        dense_self = {
+            "robot_id": 0,
+            "curr_cid": 0,
+            "own_pos": (80.0, 80.0),
+            "role": "HEAVY",
+            "clearance": "heavy",
+            "mission_directive": "Assign scouts to outer rooms and heavy units to obstructed corridors.",
+            "mode": "EXPLORE",
+            "unsynced_gain": 3200,
+            "last_sync_step": 20,
+            "steps_since_last_high_bw_sync": 55,
+            "stale_peers_count": 5,
+            "stale_lag": 55,
+            "local_frontier_cnt": 48,
+            "valid_fr": 18,
+            "rssi_summary": {"R1": 1, "R2": 0, "R3": 1, "R4": 2, "R5": 1},
+            "divergence_log": div_log_5,
+            "step": 75,
+        }
+        msgs_dense = planner.build_messages(
+            self_state=dense_self,
+            community_graph=cg_dense,
+            teammate_beliefs=mates_5,
+            reflection_memories=mems_5,
+        )
+        est_dense = planner.estimate_prompt_tokens(msgs_dense)
+        assert 700 <= est_dense <= 1200, f"dense prompt est_toks={est_dense} out of [700, 1200]"
+        st_dense = json.loads(msgs_dense[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        assert st_dense["self_state"]["valid_fr"] == 18
+        assert st_dense["self_state"]["stale_lag"] == 55
+        assert len(st_dense["semantic_communities"]) >= 16
+
+        res_dense = planner.plan_sync(
+            self_state=dense_self,
+            community_graph=cg_dense,
+            teammate_beliefs=mates_5,
+            reflection_memories=mems_5,
+        )
+        assert res_dense.used_fallback is False, f"dense fallback: {res_dense.error_message}"
+        assert 700 <= res_dense.prompt_tokens <= 1200, f"dense prompt_tokens={res_dense.prompt_tokens}"
+
+        # 2) Live vLLM autonomous CLOSURE_RDV when valid_fr == 0 and stale_p > 0 despite noisy local_fr > 0
+        cg_slivers = _make_synthetic_community_graph(8, semantic=True)
+        for cid in cg_slivers.nodes:
+            cg_slivers.nodes[cid].frontier_count = 3 if cid in (1, 4, 6) else 0
+            cg_slivers.nodes[cid].total_utility = float(cg_slivers.nodes[cid].frontier_count)
+        res_cls = planner.plan_sync(
+            self_state={
+                "robot_id": 0,
+                "curr_cid": 1,
+                "own_pos": (170.0, 80.0),
+                "role": "HEAVY",
+                "clearance": "heavy",
+                "mission_directive": "Merge full map via CLOSURE_RDV once valid_fr==0 and stale_p>0.",
+                "mode": "EXPLORE",
+                "known_free_m2": 142.0,
+                "local_frontier_cnt": 18,
+                "valid_fr": 0,
+                "unsynced_gain": 3800,
+                "steps_since_last_high_bw_sync": 40,
+                "stale_peers_count": 2,
+                "stale_lag": 40,
+                "rssi_summary": {"R1": 0, "R2": 1},
+                "step": 84,
+            },
+            community_graph=cg_slivers,
+            teammate_beliefs=[
+                {"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 5, "unsynced_gain_lvl": 8, "known_free_lvl": 14, "eta_or_stall": 3, "anomaly_flag": 5, "age_steps": 18},
+                {"rid": 2, "role": "RELAY", "mode": "CLOSURE_RDV", "matched_cid": 3, "unsynced_gain_lvl": 7, "known_free_lvl": 12, "eta_or_stall": 2, "anomaly_flag": 5, "age_steps": 6},
+            ],
+            reflection_memories=["0 valid fr, peers unsynced"],
+        )
+        assert res_cls.used_fallback is False, f"closure fallback: {res_cls.error_message}"
+        assert 700 <= res_cls.prompt_tokens <= 1200
+        assert res_cls.plan.mode == "CLOSURE_RDV", f"Expected CLOSURE_RDV on valid_fr==0, got {res_cls.plan}"
+        assert res_cls.i_rdv == 1.0
+        assert res_cls.plan.rendezvous_hub in cg_slivers.nodes
+
+        # 3) Backward compatibility when valid_fr / stale_lag omitted
+        msgs_omitted = planner.build_messages(
+            self_state={
+                "robot_id": 0,
+                "curr_cid": 0,
+                "own_pos": (80.0, 80.0),
+                "local_frontier_cnt": 12,
+                "stale_peers_count": 1,
+                "steps_since_last_high_bw_sync": 10,
+                "step": 20,
+            },
+            community_graph=cg_slivers,
+            teammate_beliefs=[{"rid": 1, "role": "SCOUT", "mode": "EXPLORE", "matched_cid": 2, "unsynced_gain_lvl": 3, "age_steps": 10}],
+        )
+        st_omit = json.loads(msgs_omitted[1]["content"].split("STATE_JSON:", 1)[1].split("\n", 1)[0])
+        assert st_omit["self_state"]["valid_fr"] == 12
+        assert st_omit["self_state"]["stale_lag"] >= 10
+
+        # 4) FastSlowEnv._build_direct_llm_inputs forwards valid_fr and max unsynced stale_lag
+        gt_box = np.full((240, 240), 1, dtype=np.uint8)
+        gt_box[20:220, 20:220] = 255
+        env = FastSlowEnv(
+            n_agent=3,
+            ground_truth_array=gt_box,
+            start_position=(120, 120),
+            regime="range_25m",
+            max_steps=40,
+            seed=9,
+            enable_lipschitz_portal=False,
+        )
+        env.prepare_step_observations()
+        env.step_count = 30
+        env.last_highbw_sync_step[0] = 25
+        env.last_highbw_sync_matrix[0, 1] = 25
+        env.last_highbw_sync_matrix[0, 2] = 8
+        env.pair_unsynced[0, 1] = True
+        env.pair_unsynced[0, 2] = True
+        s_env, _ = env._build_direct_llm_inputs(
+            0, env.topo_managers[0].community_graph, (120.0, 120.0)
+        )
+        assert s_env["valid_fr"] == int(len(env.valid_frontiers[0]))
+        assert s_env["stale_lag"] == 22
+    finally:
+        planner.close()
