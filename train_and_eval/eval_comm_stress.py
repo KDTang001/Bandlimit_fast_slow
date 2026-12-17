@@ -1,24 +1,27 @@
-"""ProcTHOR Communication Stress Evaluation & Ablation Benchmark (7 configs x 4 regimes).
+"""ProcTHOR Communication Stress Evaluation & Ablation Benchmark (8 configs x 4 regimes).
 
 Strictly zero fabricated or hardcoded metrics: every number in eval_episodes.csv,
 eval_summary.csv, eval_summary.json, and fig4_trajectory_showcase.json comes from
 real multi-seed execution on held-out multi-room ProcTHOR-10K houses (val + test):
-  1. IR2               : Native PolicyNet(6, 128) + _IR2StressEnv under shared
-                         ProcTHOR physics (role speed, debris slow, heavy-only
-                         clearance, RF/wall attenuation) & strict closure thresh.
-  2. Heuristic-FS      : Trained 11-dim Fast-RL + zero-NLP HeuristicSlowPlanner
+  1. IR2 (Native)      : Native PolicyNet(6, 128) + _IR2StressEnv under shared
+                         ProcTHOR physics & native full-team min_ind >= 0.99 stop.
+  2. IR2               : Same native PolicyNet(6, 128) exploration under the
+                         identical zero-GT host-closure + 32-bit RECALL/ACK
+                         decentralized stop protocol (Same Recall Stop).
+  3. Heuristic-FS      : Trained 11-dim Fast-RL + zero-NLP HeuristicSlowPlanner
                          (32-bit packets, geometric RDV/CLOSURE_RDV, clearance).
-  3. Fixed-30 LLM      : Live LLMSlowPlanner triggered purely on fixed 30-step
+  4. Fixed-30 LLM      : Live LLMSlowPlanner triggered purely on fixed 30-step
                          periods (adaptive Event A MI & Event B reflection off).
-  4. Passive-Sync      : LLMSlowPlanner v2 + ReflectionManager v2 + 11-dim
+  5. Passive-Sync      : LLMSlowPlanner v2 + ReflectionManager v2 + 11-dim
                          Fast-RL with allow_rendezvous=False, allow_closure_rdv=False.
-  5. w/o MI (Event A)  : Live LLMSlowPlanner v2 + Event B ToM reflection/memory `m`,
+  6. w/o MI (Event A)  : Live LLMSlowPlanner v2 + Event B ToM reflection/memory `m`,
                          disabling adaptive Event A MI/execution-deviation triggers.
-  6. w/o Reflection (m): Live LLMSlowPlanner v2 + Event A MI triggers, disabling
+  7. w/o Reflection (m): Live LLMSlowPlanner v2 + Event A MI triggers, disabling
                          Event B calibration and persistent reflection memory `m`.
-  7. Ours              : Complete v2 system (11-dim Fast-RL + 32-bit packets
+  8. Ours              : Complete v2 system (11-dim Fast-RL + 32-bit packets
                          + DDCL + RELAY RF bridging + live LLMSlowPlanner v2
-                         + Event A/B ReflectionManager & `m` + RDV & CLOSURE_RDV).
+                         + Event A/B ReflectionManager & `m` + RDV & CLOSURE_RDV
+                         + zero-GT decentralized closure & 32-bit recall).
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import copy
 import csv
+import heapq
 import json
 import math
 import multiprocessing as mp
@@ -63,7 +67,15 @@ from config.fs_config import (  # noqa: E402
     get_default_team_roles,
     get_role_spec,
 )
-from env.comm_channel import CommChannel  # noqa: E402
+from env.comm_channel import (  # noqa: E402
+    ANOMALY_MISSION_COMPLETE_RECALL,
+    ANOMALY_RECALL_ACK,
+    MODE_CLOSURE_RDV,
+    CommChannel,
+    encode_semantic_packet,
+    quantize_known_free,
+    quantize_xy,
+)
 from env.fs_env import (  # noqa: E402
     FastSlowEnv,
     _extract_divergence_log,
@@ -71,6 +83,7 @@ from env.fs_env import (  # noqa: E402
     _segment_has_debris,
 )
 from env.graph_generator import _segment_heavy_only_info  # noqa: E402
+from env.topo_community import extract_valid_frontiers  # noqa: E402
 from maps.procthor_adapter import (  # noqa: E402
     HAZARD_DEBRIS_SLOW,
     HAZARD_HEAVY_ONLY,
@@ -91,6 +104,7 @@ from planner.reflection_manager import ReflectionManager  # noqa: E402
 DEFAULT_OUTPUT_DIR: str = os.path.join(_PROJECT_ROOT, "results_v2")
 
 ALL_CONFIGS: Tuple[str, ...] = (
+    "IR2 (Native)",
     "IR2",
     "Heuristic-FS",
     "Fixed-30 LLM",
@@ -185,8 +199,12 @@ EPISODE_CSV_FIELDS: List[str] = [
     "team_roles",
     "explored_rate",
     "team_union_explored_rate",
+    "host_explored_rate",
     "mean_ind_explored_rate",
     "min_ind_explored_rate",
+    "decentralized_done",
+    "host_99_success",
+    "premature_closure",
     "all_merged_success_rate",
     "merged_95_success",
     "merged_99_success",
@@ -196,6 +214,8 @@ EPISODE_CSV_FIELDS: List[str] = [
     "max_travel_dist",
     "total_travel_dist",
     "mean_travel_dist",
+    "steps_to_host_closure",
+    "recall_propagation_steps",
     "steps_to_95_coverage",
     "steps_to_99_coverage",
     "steps_to_full_merge",
@@ -224,8 +244,12 @@ EPISODE_CSV_FIELDS: List[str] = [
 SUMMARY_METRIC_KEYS: Tuple[str, ...] = (
     "explored_rate",
     "team_union_explored_rate",
+    "host_explored_rate",
     "mean_ind_explored_rate",
     "min_ind_explored_rate",
+    "decentralized_done",
+    "host_99_success",
+    "premature_closure",
     "all_merged_success_rate",
     "merged_95_success",
     "merged_99_success",
@@ -234,6 +258,8 @@ SUMMARY_METRIC_KEYS: Tuple[str, ...] = (
     "total_travel_dist",
     "mean_travel_dist",
     "steps",
+    "steps_to_host_closure",
+    "recall_propagation_steps",
     "steps_to_95_coverage",
     "steps_to_99_coverage",
     "steps_to_full_merge",
@@ -997,15 +1023,147 @@ class _RangeLinkShim:
         return d <= self.high_bw_range_px
 
 
+def _compute_ir2_host_explored_rate(
+    ind_rates: Sequence[float],
+    host_confirmed: Sequence[bool],
+    role_specs: Sequence[Any],
+) -> float:
+    """Return explored rate of confirming host (or max heavy robot if unconfirmed)."""
+    if not ind_rates:
+        return 0.0
+    confirmed_rates = [float(ind_rates[i]) for i in range(len(ind_rates)) if host_confirmed[i]]
+    if confirmed_rates:
+        return max(confirmed_rates)
+    heavy_rates = [
+        float(ind_rates[i])
+        for i in range(len(ind_rates))
+        if role_specs[i].clearance == "heavy"
+    ]
+    if heavy_rates:
+        return max(heavy_rates)
+    return max(float(r) for r in ind_rates)
+
+
+def _build_ir2_recall_packet(
+    rid: int,
+    pos_xy: Sequence[float],
+    belief: np.ndarray,
+    map_w: int,
+    map_h: int,
+    anomaly_flag: int,
+) -> bytes:
+    """Encode 32-bit zero-GT RECALL(6) or RECALL_ACK(7) micro-packet."""
+    qx, qy = quantize_xy(float(pos_xy[0]), float(pos_xy[1]), float(map_w), float(map_h))
+    kfree = quantize_known_free(int(np.count_nonzero(belief == 255)), float(map_w * map_h))
+    return encode_semantic_packet(
+        robot_id=int(rid),
+        mode=MODE_CLOSURE_RDV,
+        qx=qx,
+        qy=qy,
+        unsynced_gain_lvl=0,
+        eta_or_stall=0,
+        anomaly_flag=int(anomaly_flag),
+        known_free_lvl=kfree,
+    )
+
+
+def _pick_ir2_recall_sweep_next_node(
+    cur_pos: np.ndarray,
+    target_xy: Optional[Tuple[float, float]],
+    node_coords: Optional[np.ndarray],
+    graph_dict: Optional[Dict[Any, Dict[Any, Any]]],
+    role_spec: Any,
+    local_hazard: np.ndarray,
+    local_belief: np.ndarray,
+) -> Optional[np.ndarray]:
+    """Select next safe native graph node along shortest path toward target_xy for recall sweep."""
+    if node_coords is None or graph_dict is None or len(node_coords) <= 1:
+        return None
+    cur_idx = int(np.argmin(np.linalg.norm(node_coords - cur_pos, axis=1)))
+    cur_pt = node_coords[cur_idx]
+    cur_key = tuple(cur_pt)
+
+    def _edge_safe(u_key: Tuple[Any, ...], v_key: Tuple[Any, ...]) -> bool:
+        if role_spec.clearance != "light":
+            return True
+        has_hz, _, _ = _segment_heavy_only_info(
+            np.asarray(u_key, dtype=np.float64),
+            np.asarray(v_key, dtype=np.float64),
+            local_hazard,
+            robot_belief=local_belief,
+        )
+        return not has_hz
+
+    dist_map: Dict[Tuple[Any, ...], float] = {cur_key: 0.0}
+    parent: Dict[Tuple[Any, ...], Tuple[Any, ...]] = {}
+    pq: List[Tuple[float, Tuple[Any, ...]]] = [(0.0, cur_key)]
+    while pq:
+        d_u, u_key = heapq.heappop(pq)
+        if d_u > dist_map.get(u_key, float("inf")) + 1e-9:
+            continue
+        for edge in graph_dict.get(u_key, {}).values():
+            v_key = tuple(edge.to_node)
+            if v_key == u_key or not _edge_safe(u_key, v_key):
+                continue
+            w = float(getattr(edge, "length", math.hypot(float(v_key[0]) - float(u_key[0]), float(v_key[1]) - float(u_key[1]))))
+            nd = d_u + max(1e-6, w)
+            if nd < dist_map.get(v_key, float("inf")):
+                dist_map[v_key] = nd
+                parent[v_key] = u_key
+                heapq.heappush(pq, (nd, v_key))
+
+    reach_keys = [k for k in dist_map.keys() if k != cur_key]
+    if not reach_keys:
+        nbr_edges = graph_dict.get(cur_key, {})
+        safe_nbrs = [
+            tuple(e.to_node)
+            for e in nbr_edges.values()
+            if tuple(e.to_node) != cur_key and _edge_safe(cur_key, tuple(e.to_node))
+        ]
+        if not safe_nbrs:
+            return None
+        if target_xy is not None:
+            best_k = min(
+                safe_nbrs,
+                key=lambda k: math.hypot(float(k[0]) - target_xy[0], float(k[1]) - target_xy[1]),
+            )
+        else:
+            best_k = safe_nbrs[0]
+        return np.asarray(best_k, dtype=cur_pt.dtype).copy()
+
+    if target_xy is not None and math.hypot(float(cur_pt[0]) - target_xy[0], float(cur_pt[1]) - target_xy[1]) > 20.0:
+        goal_key = min(
+            reach_keys,
+            key=lambda k: math.hypot(float(k[0]) - target_xy[0], float(k[1]) - target_xy[1]),
+        )
+    else:
+        goal_key = max(
+            reach_keys,
+            key=lambda k: (len(graph_dict.get(k, {})), -dist_map[k]),
+        )
+
+    step_key = goal_key
+    while parent.get(step_key) is not None and parent[step_key] != cur_key:
+        step_key = parent[step_key]
+    if step_key == cur_key:
+        return None
+    return np.asarray(step_key, dtype=cur_pt.dtype).copy()
+
+
 def run_ir2_episode(
     scenario: Dict[str, Any],
     regime: str,
     ir2_checkpoint_path: str,
     greedy: bool = True,
     record_history: bool = False,
-    done_explored_thresh: float = 0.95,
+    done_explored_thresh: float = 0.99,
+    ir2_stop_mode: str = "recall",
 ) -> Dict[str, Any]:
-    """Run native IR2 PolicyNet(6, 128) under identical ProcTHOR physics & strict closure."""
+    """Run native IR2 PolicyNet(6, 128) under shared ProcTHOR physics & recall/native stopping."""
+    stop_mode = str(ir2_stop_mode).strip().lower()
+    if stop_mode not in ("recall", "native"):
+        raise ValueError(f"ir2_stop_mode must be 'recall' or 'native', got {ir2_stop_mode!r}")
+
     import test_parameter as tp  # noqa: F401
     import env as root_env_mod
     import graph_generator as root_gg_mod
@@ -1030,7 +1188,7 @@ def run_ir2_episode(
     role_specs = [get_role_spec(r) for r in roles]
     rf_bonuses = [float(rs.rf_bonus_px) for rs in role_specs]
 
-    comm_cfg = get_comm_config(regime=regime, enable_narrowband=False, enable_ddcl=False)
+    comm_cfg = get_comm_config(regime=regime, enable_narrowband=False, enable_ddcl=False, packet_bits=32)
     comm_channel = CommChannel(
         regime=regime,
         n_agents=n_agent,
@@ -1382,8 +1540,27 @@ def run_ir2_episode(
     steps_to_95: Optional[int] = None
     steps_to_99: Optional[int] = None
     steps_to_full_merge: Optional[int] = None
+    steps_to_host_closure: Optional[int] = None
+    recall_propagation_steps = 0
     steps_taken = 0
     reconnect_events = 0
+
+    host_confirmed = [False] * n_agent
+    recall_received = [False] * n_agent
+    stand_down = [False] * n_agent
+    closure_confirm_streak = [0] * n_agent
+    peer_recall_confirmed = [[i == k for k in range(n_agent)] for i in range(n_agent)]
+    recall_sweep_last_rotate_step = [-1] * n_agent
+    recall_sweep_peer_idx = [0] * n_agent
+    last_known_peer_xy: List[List[Optional[Tuple[float, float]]]] = [
+        [
+            (float(env.all_robot_positions_belief[i][k][0]), float(env.all_robot_positions_belief[i][k][1]))
+            if env.all_robot_positions_belief[i][k] is not None
+            else None
+            for k in range(n_agent)
+        ]
+        for i in range(n_agent)
+    ]
 
     init_team = float(np.count_nonzero(team_union_belief == 255)) / float(total_gt_free)
     init_ind = [
@@ -1402,26 +1579,71 @@ def run_ir2_episode(
         astar_failed = False
 
         for rid, robot in enumerate(robot_list):
+            if stop_mode == "recall" and stand_down[rid]:
+                next_pos = robot.robot_position
+                trajectories[rid].append((float(next_pos[0]), float(next_pos[1])))
+                continue
+
             ok = env.update_graph(rid, env.find_frontier(env.all_downsampled_belief[rid]), eps=seed, step=step_idx)
             if not ok:
                 astar_failed = True
                 break
 
-            obs, ok = _get_obs(robot.robot_position, rid)
-            if not ok or obs is None:
-                astar_failed = True
-                break
-
-            node_in_t, edge_in_t, cur_idx_t, node_pad_t, edge_pad_t, edge_mask_t = obs
-            with torch.no_grad():
-                logp = policy_net(node_in_t, edge_in_t, cur_idx_t, node_pad_t, edge_pad_t, edge_mask_t)
-            if greedy:
-                act_idx = int(torch.argmax(logp, dim=1).item())
+            if stop_mode == "recall" and host_confirmed[rid]:
+                env.all_rendezvous_utility_inputs[rid] = np.zeros(
+                    (len(env.all_node_coords[rid]), 1), dtype=np.float32
+                )
+                unacked = [k for k in range(n_agent) if k != rid and not peer_recall_confirmed[rid][k]]
+                cur_xy = (float(robot.robot_position[0]), float(robot.robot_position[1]))
+                peer_info: List[Tuple[float, int, Optional[Tuple[float, float]]]] = []
+                for p_id in unacked:
+                    p_raw = env.all_robot_positions_belief[rid][p_id]
+                    if p_raw is not None:
+                        p_xy: Optional[Tuple[float, float]] = (float(p_raw[0]), float(p_raw[1]))
+                        last_known_peer_xy[rid][p_id] = p_xy
+                    else:
+                        p_xy = last_known_peer_xy[rid][p_id]
+                    d_p = math.hypot(p_xy[0] - cur_xy[0], p_xy[1] - cur_xy[1]) if p_xy is not None else 1e9
+                    peer_info.append((d_p, int(p_id), p_xy))
+                peer_info.sort(key=lambda item: (item[0], item[1]))
+                if recall_sweep_last_rotate_step[rid] < 0:
+                    recall_sweep_last_rotate_step[rid] = int(step_idx)
+                    recall_sweep_peer_idx[rid] = 0
+                elif (int(step_idx) - recall_sweep_last_rotate_step[rid]) >= 15:
+                    recall_sweep_peer_idx[rid] += 1
+                    recall_sweep_last_rotate_step[rid] = int(step_idx)
+                target_xy = (
+                    peer_info[recall_sweep_peer_idx[rid] % len(peer_info)][2]
+                    if peer_info
+                    else None
+                )
+                cand_pos = _pick_ir2_recall_sweep_next_node(
+                    cur_pos=np.asarray(robot.robot_position, dtype=np.float64),
+                    target_xy=target_xy,
+                    node_coords=env.all_node_coords[rid],
+                    graph_dict=env.all_graph[rid],
+                    role_spec=role_specs[rid],
+                    local_hazard=known_hazard_grids[rid],
+                    local_belief=env.all_robot_belief[rid][rid],
+                )
+                if cand_pos is None:
+                    cand_pos = robot.robot_position
             else:
-                act_idx = int(torch.multinomial(logp.exp(), 1).item())
+                obs, ok = _get_obs(robot.robot_position, rid)
+                if not ok or obs is None:
+                    astar_failed = True
+                    break
 
-            next_node_idx = int(edge_in_t[0, 0, act_idx].item())
-            cand_pos = env.all_node_coords[rid][next_node_idx]
+                node_in_t, edge_in_t, cur_idx_t, node_pad_t, edge_pad_t, edge_mask_t = obs
+                with torch.no_grad():
+                    logp = policy_net(node_in_t, edge_in_t, cur_idx_t, node_pad_t, edge_pad_t, edge_mask_t)
+                if greedy:
+                    act_idx = int(torch.argmax(logp, dim=1).item())
+                else:
+                    act_idx = int(torch.multinomial(logp.exp(), 1).item())
+
+                next_node_idx = int(edge_in_t[0, 0, act_idx].item())
+                cand_pos = env.all_node_coords[rid][next_node_idx]
             prev_pos = np.asarray(robot.robot_position, dtype=np.float64).copy()
 
             rs = role_specs[rid]
@@ -1508,6 +1730,10 @@ def run_ir2_episode(
             for group_ids in getattr(env, "group_ids_list", None) or ():
                 if rid in group_ids:
                     _merge_known_hazards(group_ids)
+            for p_k in range(n_agent):
+                if p_k != rid and env.all_robot_positions_belief[rid][p_k] is not None:
+                    p_b = env.all_robot_positions_belief[rid][p_k]
+                    last_known_peer_xy[rid][p_k] = (float(p_b[0]), float(p_b[1]))
 
         gg_nodes = []
         for i in range(n_agent):
@@ -1516,17 +1742,50 @@ def run_ir2_episode(
                 gg_nodes.append([(int(p[0]), int(p[1])) for p in nodes_arr])
             else:
                 gg_nodes.append([])
+
+        recall_active = stop_mode == "recall" and (any(host_confirmed) or any(recall_received))
+        recall_pkts: Optional[List[Optional[bytes]]] = None
+        if recall_active:
+            comm_channel.enable_narrowband = True
+            recall_pkts = []
+            for k in range(n_agent):
+                if host_confirmed[k]:
+                    recall_pkts.append(
+                        _build_ir2_recall_packet(
+                            k,
+                            all_robot_positions[k],
+                            env.all_robot_belief[k][k],
+                            map_w,
+                            map_h,
+                            ANOMALY_MISSION_COMPLETE_RECALL,
+                        )
+                    )
+                elif recall_received[k]:
+                    recall_pkts.append(
+                        _build_ir2_recall_packet(
+                            k,
+                            all_robot_positions[k],
+                            env.all_robot_belief[k][k],
+                            map_w,
+                            map_h,
+                            ANOMALY_RECALL_ACK,
+                        )
+                    )
+                else:
+                    recall_pkts.append(None)
+
         comm_res = comm_channel.step_communicate(
             step=step_idx,
             positions=all_robot_positions,
             beliefs=pre_step_beliefs,
             global_graph_nodes=gg_nodes,
-            intent_packets=None,
+            intent_packets=recall_pkts,
             f_co_vectors=None,
             multi_hop_merge=True,
             rf_attenuation_grid=rf_attenuation_grid,
             robot_roles=roles,
             agent_clearance_rf_px=rf_bonuses,
+            surprise_gate=recall_active,
             wall_mask=wall_mask,
         )
         for comp in CommChannel._connected_components_from_high_bw(comm_res.link_states):
@@ -1547,8 +1806,55 @@ def run_ir2_episode(
         if steps_to_full_merge is None and min_ind_step >= eff_done_thresh:
             steps_to_full_merge = steps_taken
 
-        if astar_failed or min_ind_step >= eff_done_thresh or env.check_done():
-            break
+        decentralized_done = False
+        if stop_mode == "recall":
+            if recall_active:
+                for i in range(n_agent):
+                    for k_sender, pkt_dict in comm_res.received_packets[i].items():
+                        k_int = int(k_sender)
+                        anom_k = int(pkt_dict.get("anomaly_flag", 0))
+                        if anom_k == ANOMALY_MISSION_COMPLETE_RECALL:
+                            peer_recall_confirmed[i][k_int] = True
+                            if not host_confirmed[i]:
+                                recall_received[i] = True
+                                stand_down[i] = True
+                        elif anom_k == ANOMALY_RECALL_ACK:
+                            peer_recall_confirmed[i][k_int] = True
+
+            for i in range(n_agent):
+                if host_confirmed[i]:
+                    stand_down[i] = all(
+                        peer_recall_confirmed[i][k] for k in range(n_agent) if k != i
+                    )
+                    continue
+                if recall_received[i] or role_specs[i].clearance != "heavy":
+                    closure_confirm_streak[i] = 0
+                    continue
+                valid_fr, _, _ = extract_valid_frontiers(env.all_robot_belief[i][i].astype(np.uint8, copy=False))
+                if steps_taken >= 15 and len(valid_fr) == 0:
+                    closure_confirm_streak[i] += 1
+                    if closure_confirm_streak[i] >= 2:
+                        host_confirmed[i] = True
+                        comm_channel.enable_narrowband = True
+                        if steps_to_host_closure is None:
+                            steps_to_host_closure = int(steps_taken)
+                        stand_down[i] = all(
+                            peer_recall_confirmed[i][k] for k in range(n_agent) if k != i
+                        )
+                else:
+                    closure_confirm_streak[i] = 0
+
+            if steps_to_host_closure is not None:
+                recall_propagation_steps = max(0, int(steps_taken) - int(steps_to_host_closure))
+            decentralized_done = bool(
+                any(host_confirmed)
+                and all(host_confirmed[k] or recall_received[k] for k in range(n_agent))
+            )
+            if astar_failed or decentralized_done:
+                break
+        else:
+            if astar_failed or min_ind_step >= eff_done_thresh or env.check_done():
+                break
 
     wall_s = time.perf_counter() - t0
     team_explored = float(np.count_nonzero(team_union_belief == 255)) / float(total_gt_free)
@@ -1558,6 +1864,19 @@ def run_ir2_episode(
     ]
     min_ind_rate = float(min(ind_rates)) if ind_rates else 0.0
     all_merged_ok = bool(min_ind_rate >= eff_done_thresh)
+    decentralized_done_final = (
+        bool(any(host_confirmed) and all(host_confirmed[k] or recall_received[k] for k in range(n_agent)))
+        if stop_mode == "recall"
+        else False
+    )
+    host_explored_rate = _compute_ir2_host_explored_rate(ind_rates, host_confirmed, role_specs)
+    host_99_success = bool(decentralized_done_final and host_explored_rate >= 0.99)
+    premature_closure = bool(decentralized_done_final and host_explored_rate < 0.99)
+    ep_success = (
+        bool(decentralized_done_final and host_explored_rate >= eff_done_thresh)
+        if stop_mode == "recall"
+        else all_merged_ok
+    )
     mission_compliance = float(max(0.0, 1.0 - float(scout_heavy_only_violations) / float(max(1, steps_taken))))
     sum_self = sum(int(np.count_nonzero(b == 255)) for b in self_only_beliefs)
     union_cnt = max(1, int(np.count_nonzero(team_union_belief == 255)))
@@ -1573,18 +1892,24 @@ def run_ir2_episode(
         "team_roles": ",".join(roles),
         "explored_rate": float(team_explored),
         "team_union_explored_rate": float(team_explored),
+        "host_explored_rate": float(host_explored_rate),
         "mean_ind_explored_rate": float(np.mean(ind_rates)),
         "min_ind_explored_rate": float(min_ind_rate),
+        "decentralized_done": decentralized_done_final,
+        "host_99_success": host_99_success,
+        "premature_closure": premature_closure,
         "all_merged_success_rate": 1.0 if all_merged_ok else 0.0,
         "merged_95_success": bool(min_ind_rate >= 0.95),
         "merged_99_success": bool(min_ind_rate >= 0.99),
         "mission_compliance_rate": float(mission_compliance),
         "scout_heavy_only_violations": int(scout_heavy_only_violations),
         "scout_bonus_moves": int(scout_bonus_moves),
-        "success": all_merged_ok,
+        "success": ep_success,
         "max_travel_dist": float(max(travel_dists)) if travel_dists else 0.0,
         "total_travel_dist": float(sum(travel_dists)) if travel_dists else 0.0,
         "mean_travel_dist": float(np.mean(travel_dists)) if travel_dists else 0.0,
+        "steps_to_host_closure": int(steps_to_host_closure) if steps_to_host_closure is not None else int(max_steps),
+        "recall_propagation_steps": int(recall_propagation_steps) if stop_mode == "recall" else 0,
         "steps_to_95_coverage": int(steps_to_95) if steps_to_95 is not None else int(max_steps),
         "steps_to_99_coverage": int(steps_to_99) if steps_to_99 is not None else int(max_steps),
         "steps_to_full_merge": int(steps_to_full_merge) if steps_to_full_merge is not None else int(max_steps),
@@ -1751,7 +2076,9 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
     else:
         showcase_targets = {tuple(x) for x in (showcase_targets or ())}
 
-    policy_net = None if config_name == "IR2" else _load_fs_policy(fs_ckpt)
+    is_ir2 = config_name in ("IR2", "IR2 (Native)")
+    policy_net = None if is_ir2 else _load_fs_policy(fs_ckpt)
+    ir2_stop_mode = "native" if config_name == "IR2 (Native)" else "recall"
     llm_planner: Optional[LLMSlowPlanner] = None
     refl_mgr: Optional[ReflectionManager] = None
     llm_spec = LLM_ABLATION_SPECS.get(config_name)
@@ -1794,7 +2121,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 and config_name in ("IR2", "Ours")
             )
 
-            if config_name == "IR2":
+            if is_ir2:
                 ep_out = run_ir2_episode(
                     scenario=scenario,
                     regime=regime,
@@ -1802,6 +2129,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                     greedy=greedy,
                     record_history=is_showcase,
                     done_explored_thresh=done_thresh,
+                    ir2_stop_mode=ir2_stop_mode,
                 )
                 raw_row = {
                     "config": config_name,
@@ -1900,7 +2228,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
             cls_evs = sum(
                 1 for e in env.events_log if e.get("event") in ("enter_closure_rdv", "closure_rdv_hub_rotated")
             )
-            team_union_exp = float(m.get("explored_rate", 0.0))
+            team_union_exp = float(m.get("team_union_explored_rate", m.get("explored_rate", 0.0)))
 
             row = {
                 "config": config_name,
@@ -1917,8 +2245,12 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "team_roles": ",".join(roles),
                 "explored_rate": team_union_exp,
                 "team_union_explored_rate": team_union_exp,
+                "host_explored_rate": float(m["host_explored_rate"]),
                 "mean_ind_explored_rate": float(m["mean_ind_explored_rate"]),
                 "min_ind_explored_rate": float(m["min_ind_explored_rate"]),
+                "decentralized_done": bool(m["decentralized_done"]),
+                "host_99_success": bool(m["host_99_success"]),
+                "premature_closure": bool(m["premature_closure"]),
                 "all_merged_success_rate": float(m["all_merged_success_rate"]),
                 "merged_95_success": bool(m["merged_95_success"]),
                 "merged_99_success": bool(m["merged_99_success"]),
@@ -1928,6 +2260,8 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "max_travel_dist": float(m["max_travel_dist"]),
                 "total_travel_dist": float(m["total_travel_dist"]),
                 "mean_travel_dist": float(m["mean_travel_dist"]),
+                "steps_to_host_closure": int(m["steps_to_host_closure"]),
+                "recall_propagation_steps": int(m["recall_propagation_steps"]),
                 "steps_to_95_coverage": int(m["steps_to_95_coverage"]),
                 "steps_to_99_coverage": int(m["steps_to_99_coverage"]),
                 "steps_to_full_merge": int(m["steps_to_full_merge"]),
@@ -1952,7 +2286,7 @@ def _run_fs_config_worker(task_batch: List[Dict[str, Any]], worker_cfg: Dict[str
                 "episode_wall_sec": float(m["episode_wall_sec"]),
                 "reconnect_events": int(rec_evs),
                 "rdv_switch_events": int(rdv_evs),
-                "closure_rdv_events": int(cls_evs),
+                "closure_rdv_events": int(m.get("closure_rdv_events", cls_evs)),
                 "event_a_triggers": int(refl_mgr.event_a_triggers) if refl_mgr is not None else 0,
                 "event_b_triggers": int(refl_mgr.event_b_triggers) if refl_mgr is not None else 0,
             }
@@ -2036,7 +2370,7 @@ def aggregate_summary(
                 continue
 
             n_ep = len(rows)
-            succ_cnt = sum(1 for x in rows if str(x["success"]).lower() == "true" or x["success"] is True)
+            succ_cnt = sum(1 for x in rows if (_parse_metric_float(x.get("success")) or 0.0) >= 0.5)
             m95_cnt = sum(
                 1 for x in rows
                 if (_parse_metric_float(x.get("merged_95_success")) or 0.0) >= 0.5
@@ -2046,6 +2380,14 @@ def aggregate_summary(
                 1 for x in rows
                 if (_parse_metric_float(x.get("merged_99_success")) or 0.0) >= 0.5
                 or float(x.get("min_ind_explored_rate", 0.0)) >= 0.99
+            )
+            host_99_cnt = sum(
+                1 for x in rows
+                if (_parse_metric_float(x.get("host_99_success")) or 0.0) >= 0.5
+            )
+            prem_cnt = sum(
+                1 for x in rows
+                if (_parse_metric_float(x.get("premature_closure")) or 0.0) >= 0.5
             )
             sr = float(succ_cnt) / float(n_ep)
 
@@ -2057,6 +2399,10 @@ def aggregate_summary(
                 "merged_95_fraction": f"{m95_cnt}/{n_ep}",
                 "merged_99_count": m99_cnt,
                 "merged_99_fraction": f"{m99_cnt}/{n_ep}",
+                "host_99_count": host_99_cnt,
+                "host_99_fraction": f"{host_99_cnt}/{n_ep}",
+                "premature_closure_count": prem_cnt,
+                "premature_closure_fraction": f"{prem_cnt}/{n_ep}",
                 "success_rate": sr,
             }
             csv_row: Dict[str, Any] = {
@@ -2067,6 +2413,10 @@ def aggregate_summary(
                 "full_merge_fraction": f"{succ_cnt}/{n_ep}",
                 "merged_95_fraction": f"{m95_cnt}/{n_ep}",
                 "merged_99_fraction": f"{m99_cnt}/{n_ep}",
+                "host_99_count": host_99_cnt,
+                "host_99_fraction": f"{host_99_cnt}/{n_ep}",
+                "premature_closure_count": prem_cnt,
+                "premature_closure_fraction": f"{prem_cnt}/{n_ep}",
                 "success_rate": round(sr, 4),
             }
 
@@ -2331,17 +2681,21 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         ep_f.flush()
 
             cfg_wall = time.perf_counter() - t_cfg0
+            mean_host_exp = float(np.mean([float(r["host_explored_rate"]) for r in cfg_rows]))
             mean_min_ind = float(np.mean([float(r["min_ind_explored_rate"]) for r in cfg_rows]))
             mean_union = float(np.mean([float(r["team_union_explored_rate"]) for r in cfg_rows]))
             mean_dist = float(np.mean([float(r["max_travel_dist"]) for r in cfg_rows]))
-            mean_sfm = float(np.mean([float(r["steps_to_full_merge"]) for r in cfg_rows]))
+            mean_steps = float(np.mean([float(r["steps"]) for r in cfg_rows]))
             mean_ovl = float(np.mean([float(r["overlap_ratio"]) for r in cfg_rows]))
+            h99_sum = sum(1 for r in cfg_rows if (_parse_metric_float(r.get("host_99_success")) or 0.0) >= 0.5)
+            prem_sum = sum(1 for r in cfg_rows if (_parse_metric_float(r.get("premature_closure")) or 0.0) >= 0.5)
             fb_sum = sum(int(r.get("llm_fallback_calls", 0)) for r in cfg_rows)
             cls_sum = sum(int(r.get("closure_rdv_events", 0)) for r in cfg_rows)
             print(
                 f"[Config: {cfg}] Done in {cfg_wall:.1f}s | "
+                f"host_exp={mean_host_exp:.3f} host99={h99_sum}/{len(cfg_rows)} prem={prem_sum} "
                 f"min_ind={mean_min_ind:.3f} union={mean_union:.3f} max_dist={mean_dist:.1f} "
-                f"s_merge={mean_sfm:.1f} overlap={mean_ovl:.3f} closure={cls_sum} fallbacks={fb_sum}",
+                f"steps={mean_steps:.1f} overlap={mean_ovl:.3f} closure={cls_sum} fallbacks={fb_sum}",
                 flush=True,
             )
 

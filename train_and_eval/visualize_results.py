@@ -26,6 +26,7 @@ import numpy as np
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CONFIG_ORDER: Tuple[str, ...] = (
+    "IR2 (Native)",
     "IR2",
     "Heuristic-FS",
     "Fixed-30 LLM",
@@ -50,7 +51,8 @@ REGIME_LABELS: Dict[str, str] = {
 }
 
 CONFIG_STYLES: Dict[str, Dict[str, Any]] = {
-    "IR2": {"color": "#6c757d", "marker": "s", "ls": "--", "lw": 2.0, "short": "IR2"},
+    "IR2 (Native)": {"color": "#9aa0a6", "marker": "x", "ls": ":", "lw": 1.8, "short": "IR2 (Native)"},
+    "IR2": {"color": "#5f6368", "marker": "s", "ls": "--", "lw": 2.0, "short": "IR2 (Recall)"},
     "Heuristic-FS": {"color": "#17a2b8", "marker": "^", "ls": "-.", "lw": 2.0, "short": "Heuristic-FS"},
     "Fixed-30 LLM": {"color": "#d62728", "marker": "P", "ls": ":", "lw": 2.0, "short": "Fixed-30 LLM"},
     "Passive-Sync": {"color": "#9b59b6", "marker": "v", "ls": ":", "lw": 2.1, "short": "Passive-Sync"},
@@ -118,6 +120,8 @@ def plot_fig1_rl_convergence(rl_log_csv: str, out_path: str, window: int = 15) -
     stages: List[str] = []
     rewards: List[float] = []
     explored: List[float] = []
+    host_exp: List[float] = []
+    has_host_exp = False
     min_ind: List[float] = []
     max_dists: List[float] = []
     p_losses: List[float] = []
@@ -126,11 +130,17 @@ def plot_fig1_rl_convergence(rl_log_csv: str, out_path: str, window: int = 15) -
 
     with open(rl_log_csv, "r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
+        fieldnames = set(reader.fieldnames or ())
+        has_host_exp = "host_explored_rate" in fieldnames
         for row in reader:
             episodes.append(int(row["episode"]))
             stages.append(str(row.get("stage", "stage_a")))
             rewards.append(float(row["reward"]))
             explored.append(float(row["explored_rate"]) * 100.0)
+            if has_host_exp and str(row.get("host_explored_rate", "")).strip() != "":
+                host_exp.append(float(row["host_explored_rate"]) * 100.0)
+            elif has_host_exp:
+                has_host_exp = False
             min_ind.append(float(row.get("min_ind_explored_rate", row["explored_rate"])) * 100.0)
             max_dists.append(float(row["max_travel_dist"]))
             p_losses.append(float(row["policy_loss"]))
@@ -171,15 +181,19 @@ def plot_fig1_rl_convergence(rl_log_csv: str, out_path: str, window: int = 15) -
     ax.set_ylabel("Reward")
     ax.legend(loc="best", frameon=True, framealpha=0.9)
 
-    # (b) Team Union & Min Individual Exploration Coverage (%)
+    # (b) Team Union, Host & Min Individual Exploration Coverage (%)
     ax = axes[0, 1]
     m_u, s_u = _rolling_stats(exp_arr, window=window)
     m_i, s_i = _rolling_stats(min_arr, window=window)
     ax.plot(ep_arr, exp_arr, color="#b2df8a", alpha=0.25, lw=0.7)
     ax.plot(ep_arr, m_u, color="#33a02c", lw=2.2, label=f"Team Union Mean (w={window})")
     ax.fill_between(ep_arr, np.clip(m_u - s_u, 0, 100), np.clip(m_u + s_u, 0, 100), color="#33a02c", alpha=0.14)
+    if has_host_exp and len(host_exp) == len(ep_arr):
+        host_arr = np.asarray(host_exp, dtype=np.float64)
+        m_h, _ = _rolling_stats(host_arr, window=window)
+        ax.plot(ep_arr, m_h, color="#ff7f00", lw=2.1, ls="-", label=f"Host Explored Mean (w={window})")
     ax.plot(ep_arr, m_i, color="#1f4e79", lw=2.0, ls="-.", label=f"Min Indiv. Mean (w={window})")
-    ax.axhline(95.0, color="#666666", ls=":", lw=1.2, label="95% Closure Target")
+    ax.axhline(99.0, color="#666666", ls=":", lw=1.3, label="99% Closure Target")
     if stage_b_ep is not None:
         ax.axvline(stage_b_ep, color="#d95f02", ls="--", lw=1.4)
     ax.set_title("(b) Exploration & Closure Coverage (%)")
@@ -253,11 +267,28 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
     x_labels = [REGIME_LABELS.get(r, r) for r in regimes]
 
     done_pct = int(round(float(summary.get("done_thresh", 0.99)) * 100.0))
+    has_host_key = any(
+        "host_explored_rate" in cells.get(c, {}).get(r, {})
+        for c in configs
+        for r in regimes
+    )
+    has_steps_key = any(
+        "steps" in cells.get(c, {}).get(r, {})
+        for c in configs
+        for r in regimes
+    )
+    cov_key = "host_explored_rate" if has_host_key else "min_ind_explored_rate"
+    cov_title = "(b) Host Explored Coverage (%)" if has_host_key else "(b) Min Individual Explored Rate (%)"
+    cov_ylabel = "Host Explored Rate (%)" if has_host_key else "Min Individual Coverage (%)"
+    step_key = "steps" if has_steps_key else "steps_to_full_merge"
+    step_title = "(c) Episode Stop Step (Closure / Halt)" if has_steps_key else f"(c) Steps to Full Merge (min_ind >= {done_pct}%)"
+    step_ylabel = "Steps to Stop" if has_steps_key else "Steps to Full Merge"
+
     fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.8), constrained_layout=True)
     panel_specs = [
-        (axes[0, 0], "all_merged_success_rate", 100.0, f"(a) All-Merged Success Rate (% @ min_ind>={done_pct}%)", "Success Rate (%)", (0, 125)),
-        (axes[0, 1], "min_ind_explored_rate", 100.0, "(b) Min Individual Explored Rate (%)", "Min Individual Coverage (%)", (65, 108)),
-        (axes[1, 0], "steps_to_full_merge", 1.0, f"(c) Steps to Full Merge (min_ind >= {done_pct}%)", "Steps to Full Merge", None),
+        (axes[0, 0], "success_rate", 100.0, f"(a) Task Success Rate (% @ {done_pct}% Target)", "Task Success Rate (%)", (0, 108)),
+        (axes[0, 1], cov_key, 100.0, cov_title, cov_ylabel, (65, 105)),
+        (axes[1, 0], step_key, 1.0, step_title, step_ylabel, None),
         (axes[1, 1], "max_travel_dist", 1.0, "(d) Max Robot Travel Distance (px)", "Max Travel Distance (px)", None),
     ]
 
@@ -266,33 +297,61 @@ def plot_fig2_comm_degradation(summary_json_path: str, out_path: str) -> bool:
             st = CONFIG_STYLES.get(cfg, {"color": f"C{idx}", "marker": "o", "ls": "-", "lw": 2.0, "short": cfg})
             means = []
             stds = []
+            has_any_std = False
             valid_x = []
             for xi, reg in enumerate(regimes):
                 cell = cells.get(cfg, {}).get(reg)
-                if cell and metric_key in cell and cell[metric_key].get("mean") is not None:
-                    valid_x.append(xi + (idx - (len(configs) - 1) / 2.0) * 0.025)
-                    means.append(float(cell[metric_key]["mean"]) * scale)
-                    stds.append(float(cell[metric_key]["std"] or 0.0) * scale)
+                if not cell or metric_key not in cell:
+                    continue
+                entry = cell[metric_key]
+                if isinstance(entry, dict):
+                    if entry.get("mean") is None:
+                        continue
+                    m_val = float(entry["mean"]) * scale
+                    s_val = float(entry.get("std") or 0.0) * scale
+                    has_any_std = True
+                elif entry is not None:
+                    m_val = float(entry) * scale
+                    s_val = 0.0
+                else:
+                    continue
+                valid_x.append(xi + (idx - (len(configs) - 1) / 2.0) * 0.025)
+                means.append(m_val)
+                stds.append(s_val)
             if not valid_x:
                 continue
-            ax.errorbar(
-                valid_x,
-                means,
-                yerr=stds,
-                color=st["color"],
-                marker=st["marker"],
-                linestyle=st["ls"],
-                linewidth=st["lw"],
-                markersize=6.0,
-                capsize=3.0,
-                elinewidth=1.05,
-                alpha=0.95,
-                label=st["short"],
-                zorder=5 if cfg == "Ours" else 3,
-            )
+            if has_any_std:
+                ax.errorbar(
+                    valid_x,
+                    means,
+                    yerr=stds,
+                    color=st["color"],
+                    marker=st["marker"],
+                    linestyle=st["ls"],
+                    linewidth=st["lw"],
+                    markersize=6.0,
+                    capsize=3.0,
+                    elinewidth=1.05,
+                    alpha=0.95,
+                    label=st["short"],
+                    zorder=5 if cfg == "Ours" else 3,
+                )
+            else:
+                ax.plot(
+                    valid_x,
+                    means,
+                    color=st["color"],
+                    marker=st["marker"],
+                    linestyle=st["ls"],
+                    linewidth=st["lw"],
+                    markersize=6.2,
+                    alpha=0.95,
+                    label=st["short"],
+                    zorder=5 if cfg == "Ours" else 3,
+                )
         if ylim is not None:
             ax.set_ylim(*ylim)
-            if scale == 100.0 and "min_ind" in metric_key:
+            if scale == 100.0 and ("host_explored" in metric_key or "min_ind" in metric_key):
                 ax.axhline(float(done_pct), color="#444444", lw=1.0, ls=":")
         ax.set_title(title)
         ax.set_xticks(x)
@@ -330,7 +389,7 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
         summary = json.load(f)
 
     cells = summary.get("cells", {})
-    configs = [c for c in CONFIG_ORDER if c in cells]
+    configs = [c for c in CONFIG_ORDER if c in cells] + [c for c in summary.get("configs", []) if c not in CONFIG_ORDER and c in cells]
     regimes = [r for r in REGIME_ORDER if any(r in cells.get(c, {}) for c in configs)]
     if not configs or not regimes:
         print("[visualize] Skipping Fig 3: no populated cells")
@@ -408,7 +467,7 @@ def plot_fig3_ablation_metrics(summary_json_path: str, out_path: str) -> bool:
 
     # (f) LLM Overhead: LLM Calls + Async Compute vs Blocking Wait Ratio
     ax = axes[1, 2]
-    llm_cfgs = [c for c in configs if c not in ("IR2", "Heuristic-FS")]
+    llm_cfgs = [c for c in configs if c not in ("IR2 (Native)", "IR2", "Heuristic-FS")]
     if not llm_cfgs:
         llm_cfgs = configs
     x_c = np.arange(len(llm_cfgs), dtype=np.float64)
@@ -637,11 +696,15 @@ def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str)
         m = cdata.get("metrics", {})
         dir_str = cdata.get("mission_directive", m.get("mission_directive", ""))
         dir_hdr = f" | Dir-{dir_str}" if dir_str and dir_str != "NONE" else ""
+        host_exp_val = float(m.get("host_explored_rate", m.get("min_ind_explored_rate", 0.0)))
+        dec_done_val = str(m.get("decentralized_done", "")).lower() == "true" or m.get("decentralized_done") is True
+        hc_steps = int(m.get("steps_to_host_closure", m.get("steps", 0)))
+        rec_prop = int(m.get("recall_propagation_steps", 0))
         info_txt = (
             f"Union: {float(m.get('team_union_explored_rate', m.get('explored_rate', 0.0))) * 100:.1f}% | "
-            f"MinInd: {float(m.get('min_ind_explored_rate', 0.0)) * 100:.1f}%\n"
-            f"Full Merge: {'Yes' if float(m.get('all_merged_success_rate', 0.0)) >= 0.5 else 'No'} "
-            f"({int(m.get('steps_to_full_merge', 0))} st)\n"
+            f"Host: {host_exp_val * 100:.1f}%\n"
+            f"Closure: {'Yes' if dec_done_val else 'No'} ({hc_steps}+{rec_prop} st) | "
+            f"Stop: {int(m.get('steps', 0))} st\n"
             f"Max Dist: {float(m.get('max_travel_dist', 0.0)):.0f} px | "
             f"Comp: {float(m.get('mission_compliance_rate', 1.0)) * 100:.0f}%\n"
             f"Overlap: {float(m.get('overlap_ratio', 0.0)):.2f} | "
@@ -658,7 +721,8 @@ def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str)
             bbox={"boxstyle": "round,pad=0.35", "facecolor": "white", "alpha": 0.90, "edgecolor": "#444444"},
             zorder=10,
         )
-        ax.set_title(f"{cname} ({cdata.get('map_pool', '')}/{cdata.get('map_name', '')}{dir_hdr})")
+        disp_name = "IR2 (Same Recall)" if cname == "IR2" else cname
+        ax.set_title(f"{disp_name} ({cdata.get('map_pool', '')}/{cdata.get('map_name', '')}{dir_hdr})")
         ax.set_xlabel("X (px)")
         ax.set_ylabel("Y (px)")
         ax.grid(False)

@@ -357,7 +357,7 @@ def test_probe2_packet_24bit_boundaries_and_ddcl_variance():
 
 
 def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
-    """Independently recompute all 28 summary cells in results_v2 & verify fig4 distinctness."""
+    """Independently recompute all 32 summary cells in results_v2 & verify fig4 distinctness."""
     from train_and_eval.eval_comm_stress import ALL_CONFIGS, ALL_REGIMES, _parse_metric_float
 
     res_dir = os.path.join(PROJECT_ROOT, "results_v2")
@@ -370,15 +370,15 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
 
     with open(ep_path, "r", encoding="utf-8") as f:
         ep_rows = list(csv.DictReader(f))
-    assert len(ep_rows) == 840
+    assert len(ep_rows) == 960
 
     with open(sum_csv_path, "r", encoding="utf-8") as f:
         sum_csv = list(csv.DictReader(f))
-    assert len(sum_csv) == 28
+    assert len(sum_csv) == 32
 
     with open(sum_json_path, "r", encoding="utf-8") as f:
         sum_json = json.load(f)
-    assert sum_json["total_episodes"] == 840
+    assert sum_json["total_episodes"] == 960
     assert abs(float(sum_json.get("done_thresh", 0.0)) - 0.99) < 1e-6
     assert tuple(sum_json["configs"]) == ALL_CONFIGS
     assert tuple(sum_json["regimes"]) == ALL_REGIMES
@@ -386,14 +386,18 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
     grouped = defaultdict(list)
     for r in ep_rows:
         grouped[(r["config"], r["regime"])].append(r)
-    assert len(grouped) == 28
+    assert len(grouped) == 32
     assert all(len(v) == 30 for v in grouped.values())
 
     num_cols = [
         "explored_rate",
         "team_union_explored_rate",
+        "host_explored_rate",
         "mean_ind_explored_rate",
         "min_ind_explored_rate",
+        "decentralized_done",
+        "host_99_success",
+        "premature_closure",
         "all_merged_success_rate",
         "merged_95_success",
         "merged_99_success",
@@ -402,6 +406,8 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
         "total_travel_dist",
         "mean_travel_dist",
         "steps",
+        "steps_to_host_closure",
+        "recall_propagation_steps",
         "steps_to_95_coverage",
         "steps_to_99_coverage",
         "steps_to_full_merge",
@@ -422,10 +428,14 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
     for r in ep_rows:
         for c in num_cols:
             v = _parse_metric_float(r[c])
-            if c == "target_overlap_rate_pct" and r["config"] == "IR2":
+            if c == "target_overlap_rate_pct" and r["config"] in ("IR2", "IR2 (Native)"):
                 assert v is None
             else:
                 assert v is not None and math.isfinite(v), f"Invalid {c}={r[c]!r} on {r['config']}"
+        if r["config"] == "IR2 (Native)":
+            assert (_parse_metric_float(r["decentralized_done"]) or 0.0) < 0.5
+            assert (_parse_metric_float(r["host_99_success"]) or 0.0) < 0.5
+            assert (_parse_metric_float(r["premature_closure"]) or 0.0) < 0.5
 
     ideal_means = {}
     ideal_by_seed = {}
@@ -451,10 +461,18 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
             ccell = csv_lookup[(cfg, reg)]
 
             succ_cnt = sum(1 for x in rows if str(x["success"]).lower() == "true")
+            h99_cnt = sum(1 for x in rows if (_parse_metric_float(x.get("host_99_success")) or 0.0) >= 0.5)
+            prem_cnt = sum(1 for x in rows if (_parse_metric_float(x.get("premature_closure")) or 0.0) >= 0.5)
             sr = float(succ_cnt) / float(len(rows))
             assert jcell["full_merge_count"] == succ_cnt
             assert jcell["full_merge_fraction"] == f"{succ_cnt}/{len(rows)}"
             assert ccell["full_merge_fraction"] == f"{succ_cnt}/{len(rows)}"
+            assert jcell["host_99_count"] == h99_cnt
+            assert jcell["host_99_fraction"] == f"{h99_cnt}/{len(rows)}"
+            assert ccell["host_99_fraction"] == f"{h99_cnt}/{len(rows)}"
+            assert jcell["premature_closure_count"] == prem_cnt
+            assert jcell["premature_closure_fraction"] == f"{prem_cnt}/{len(rows)}"
+            assert ccell["premature_closure_fraction"] == f"{prem_cnt}/{len(rows)}"
             assert abs(sr - jcell["success_rate"]) < 1e-9
             assert abs(round(sr, 4) - float(ccell["success_rate"])) < 1e-6
 
@@ -531,8 +549,14 @@ def test_probe3_eval_artifacts_differential_recompute_and_fig4_distinctness():
         "steps",
         "explored_rate",
         "team_union_explored_rate",
+        "host_explored_rate",
         "mean_ind_explored_rate",
         "min_ind_explored_rate",
+        "decentralized_done",
+        "host_99_success",
+        "premature_closure",
+        "steps_to_host_closure",
+        "recall_propagation_steps",
         "all_merged_success_rate",
         "mission_compliance_rate",
         "scout_heavy_only_violations",
@@ -772,13 +796,13 @@ def test_probe4_regression_event_b_exact_0_30_boundary():
 
 
 def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
-    """Verify 840-row results_v2/eval_episodes.csv LLM accounting, zero wait, and 7-group ablation invariants."""
-    from train_and_eval.eval_comm_stress import ALL_CONFIGS, ALL_REGIMES
+    """Verify 960-row results_v2/eval_episodes.csv LLM accounting, zero wait, and 8-group ablation invariants."""
+    from train_and_eval.eval_comm_stress import ALL_CONFIGS, ALL_REGIMES, _parse_metric_float
 
     ep_path = os.path.join(PROJECT_ROOT, "results_v2", "eval_episodes.csv")
     with open(ep_path, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    assert len(rows) == 840
+    assert len(rows) == 960
 
     by_cell = defaultdict(list)
     for r in rows:
@@ -789,7 +813,7 @@ def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
         assert float(r["blocking_wait_ratio"]) == 0.0
         by_cell[(r["config"], r["regime"])].append(r)
 
-    assert len(by_cell) == 28
+    assert len(by_cell) == 32
 
     # Near-zero fallbacks in Ours (< 0.5% across full N=30 local vLLM run)
     ours_calls = sum(int(x["llm_calls"]) for reg in ALL_REGIMES for x in by_cell[("Ours", reg)])
@@ -803,11 +827,17 @@ def test_probe5_eval_episodes_llm_accounting_and_rdv_gating_invariants():
         assert sum(int(x["event_b_triggers"]) for x in by_cell[("Fixed-30 LLM", reg)]) == 0
         assert sum(int(x["event_b_triggers"]) for x in by_cell[("w/o Reflection (m)", reg)]) == 0
 
-    # RDV / closure events must be 0 in IR2, Passive-Sync, and all ideal cells
-    for cfg in ("IR2", "Passive-Sync"):
+    # RDV / closure events must be 0 in IR2 (Native), IR2, Passive-Sync, and all ideal cells
+    for cfg in ("IR2 (Native)", "IR2", "Passive-Sync"):
         for reg in ALL_REGIMES:
             assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, reg)]) == 0
             assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, reg)]) == 0
+    for reg in ALL_REGIMES:
+        for r in by_cell[("IR2 (Native)", reg)]:
+            assert (_parse_metric_float(r["decentralized_done"]) or 0.0) < 0.5
+            assert (_parse_metric_float(r["host_99_success"]) or 0.0) < 0.5
+            assert (_parse_metric_float(r["premature_closure"]) or 0.0) < 0.5
+        assert sum(int(x["recall_propagation_steps"]) for x in by_cell[("IR2 (Native)", reg)]) == 0
     for cfg in ALL_CONFIGS:
         assert sum(int(x["rdv_switch_events"]) for x in by_cell[(cfg, "ideal")]) == 0
         assert sum(int(x["closure_rdv_events"]) for x in by_cell[(cfg, "ideal")]) == 0
@@ -1286,8 +1316,9 @@ def test_probe8_collect_experience_terminal_rollout():
 
 
 def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
-    """Verify 5-group ProcTHOR scenarios, _IR2StressEnv parity, strict closure, and Forecast/Mode-Mod ablation."""
+    """Verify 8-group ProcTHOR scenarios, dual-pass IR2 parity, decentralized recall, and ablation wiring."""
     import asyncio
+    import inspect
     from config.fs_config import get_comm_config, get_default_team_roles
     from env.comm_channel import CommChannel
     from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
@@ -1296,14 +1327,17 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     from train_and_eval.eval_comm_stress import (
         ALL_CONFIGS,
         DEFAULT_OUTPUT_DIR,
+        EPISODE_CSV_FIELDS,
         LLMSlowPlannerEnvAdapter,
         ReflectionManagerEnvAdapter,
+        SUMMARY_METRIC_KEYS,
         _RangeLinkShim,
         build_eval_scenarios,
         run_ir2_episode,
     )
 
     assert ALL_CONFIGS == (
+        "IR2 (Native)",
         "IR2",
         "Heuristic-FS",
         "Fixed-30 LLM",
@@ -1312,7 +1346,20 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         "w/o Reflection (m)",
         "Ours",
     )
+    for req_col in (
+        "decentralized_done",
+        "host_explored_rate",
+        "host_99_success",
+        "premature_closure",
+        "steps_to_host_closure",
+        "recall_propagation_steps",
+    ):
+        assert req_col in EPISODE_CSV_FIELDS, f"Missing {req_col} from EPISODE_CSV_FIELDS"
+        assert req_col in SUMMARY_METRIC_KEYS, f"Missing {req_col} from SUMMARY_METRIC_KEYS"
     assert os.path.basename(os.path.normpath(DEFAULT_OUTPUT_DIR)) == "results_v2"
+    ir2_sig = inspect.signature(run_ir2_episode)
+    assert ir2_sig.parameters["ir2_stop_mode"].default == "recall"
+    assert abs(float(ir2_sig.parameters["done_explored_thresh"].default) - 0.99) < 1e-9
 
     # 1. Held-out ProcTHOR scenario suite balance (N=6 & N=30 uniqueness)
     scenarios = build_eval_scenarios(n_seeds=6, base_seed=4200)
@@ -1473,30 +1520,46 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert shim.is_within_signal_strength(occ, (100, 40), (140, 40)) is False
 
     ir2_ckpt = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
-    out_ir2 = run_ir2_episode(
-        scenario={
-            "seed_idx": 0,
-            "seed": 11,
-            "map_pool": "procthor/test",
-            "map_name": "probe9_syn",
-            "map_path": "procthor://test/probe9_syn",
-            "n_agent": 4,
-            "max_steps": 14,
-            "building": syn_b,
-            "team_roles": list(get_default_team_roles(4)),
-            "mission_directive": "B",
-        },
+    sc_probe9 = {
+        "seed_idx": 0,
+        "seed": 11,
+        "map_pool": "procthor/test",
+        "map_name": "probe9_syn",
+        "map_path": "procthor://test/probe9_syn",
+        "n_agent": 4,
+        "max_steps": 8,
+        "building": syn_b,
+        "team_roles": list(get_default_team_roles(4)),
+        "mission_directive": "B",
+    }
+    with pytest.raises(ValueError):
+        run_ir2_episode(
+            scenario=sc_probe9,
+            regime="range_12m_drop50",
+            ir2_checkpoint_path=ir2_ckpt,
+            ir2_stop_mode="invalid_mode",
+        )
+
+    out_ir2_native = run_ir2_episode(
+        scenario=sc_probe9,
         regime="range_12m_drop50",
         ir2_checkpoint_path=ir2_ckpt,
         greedy=True,
         record_history=False,
         done_explored_thresh=0.99,
+        ir2_stop_mode="native",
     )
-    m_ir2 = out_ir2["metrics"]
+    m_ir2_nat = out_ir2_native["metrics"]
     for req_k in (
         "min_ind_explored_rate",
         "all_merged_success_rate",
         "team_union_explored_rate",
+        "host_explored_rate",
+        "decentralized_done",
+        "host_99_success",
+        "premature_closure",
+        "steps_to_host_closure",
+        "recall_propagation_steps",
         "steps_to_full_merge",
         "mission_compliance_rate",
         "explored_rate",
@@ -1507,12 +1570,89 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         "high_bw_sync_pair_steps",
         "target_overlap_rate_pct",
         "closure_rdv_events",
+        "rdv_switch_events",
+        "llm_calls",
     ):
-        assert req_k in m_ir2, f"Missing IR2 metric {req_k}"
-    assert m_ir2["mission_compliance_rate"] == 1.0
-    assert m_ir2["success"] == (m_ir2["min_ind_explored_rate"] >= 0.99)
-    assert math.isnan(float(m_ir2["target_overlap_rate_pct"]))
-    assert m_ir2["closure_rdv_events"] == 0
+        assert req_k in m_ir2_nat, f"Missing IR2 (Native) metric {req_k}"
+    assert m_ir2_nat["mission_compliance_rate"] == 1.0
+    assert m_ir2_nat["decentralized_done"] is False
+    assert m_ir2_nat["host_99_success"] is False
+    assert m_ir2_nat["premature_closure"] is False
+    assert m_ir2_nat["recall_propagation_steps"] == 0
+    assert m_ir2_nat["steps_to_host_closure"] == 8
+    assert m_ir2_nat["success"] == (m_ir2_nat["min_ind_explored_rate"] >= 0.99)
+    assert math.isnan(float(m_ir2_nat["target_overlap_rate_pct"]))
+    assert m_ir2_nat["closure_rdv_events"] == 0
+    assert m_ir2_nat["rdv_switch_events"] == 0
+    assert m_ir2_nat["llm_calls"] == 0
+
+    # Pre-closure parity (< 15 steps): recall mode MUST NOT emit narrowband bits or hints before closure
+    out_ir2_pre = run_ir2_episode(
+        scenario=sc_probe9,
+        regime="range_12m_drop50",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=False,
+        done_explored_thresh=0.99,
+        ir2_stop_mode="recall",
+    )
+    m_ir2_pre = out_ir2_pre["metrics"]
+    assert m_ir2_pre["total_bits"] == m_ir2_nat["total_bits"]
+    assert abs(m_ir2_pre["explored_rate"] - m_ir2_nat["explored_rate"]) < 1e-12
+    assert abs(m_ir2_pre["max_travel_dist"] - m_ir2_nat["max_travel_dist"]) < 1e-12
+
+    # 3a. IR2 Same-Recall decentralized closure (heavy host only, 32-bit RECALL(6)/ACK(7), stand-down)
+    h_sm, w_sm = 160, 160
+    occ_sm = np.full((h_sm, w_sm), WALL_VAL, dtype=np.uint8)
+    occ_sm[12:148, 12:148] = FREE_VAL
+    occ_sm[72:88, 72:88] = START_VAL
+    room_sm = np.full((h_sm, w_sm), ROOM_TYPE_IDS["LIVING_HALL"], dtype=np.uint8)
+    room_sm[occ_sm == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    b_small = ProcTHORBuilding(
+        house_id="probe9_recall_sm",
+        split="test",
+        occupancy=occ_sm,
+        room_type_grid=room_sm,
+        rf_shield_grid=np.zeros((h_sm, w_sm), dtype=np.float32),
+        hazard_grid=np.zeros((h_sm, w_sm), dtype=np.uint8),
+        start_position=(80, 80),
+        num_rooms=6,
+        map_h=h_sm,
+        map_w=w_sm,
+    )
+    sc_recall_sm = {
+        "seed_idx": 1,
+        "seed": 17,
+        "map_pool": "procthor/test",
+        "map_name": "probe9_recall_sm",
+        "map_path": "procthor://test/probe9_recall_sm",
+        "n_agent": 4,
+        "max_steps": 32,
+        "building": b_small,
+        "team_roles": ["SCOUT", "HEAVY", "SCOUT", "RELAY"],  # robot 0 is SCOUT -> must NOT confirm closure!
+        "mission_directive": "A",
+    }
+    out_ir2_recall = run_ir2_episode(
+        scenario=sc_recall_sm,
+        regime="range_12m_drop50",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=True,
+        done_explored_thresh=0.99,
+        ir2_stop_mode="recall",
+    )
+    m_rec = out_ir2_recall["metrics"]
+    assert m_rec["decentralized_done"] is True
+    assert m_rec["host_explored_rate"] >= 0.99
+    assert m_rec["host_99_success"] is True
+    assert m_rec["premature_closure"] is False
+    assert m_rec["success"] is True
+    assert 16 <= m_rec["steps_to_host_closure"] < m_rec["steps"] < 32
+    assert m_rec["recall_propagation_steps"] == (m_rec["steps"] - m_rec["steps_to_host_closure"]) >= 1
+    assert m_rec["closure_rdv_events"] == 0
+    assert m_rec["rdv_switch_events"] == 0
+    assert m_rec["llm_calls"] == 0
+    assert math.isnan(float(m_rec["target_overlap_rate_pct"]))
 
     # 3b. IR2 High-BW hazard sync (no spurious violations near teammate-explored heavy_only) & 1.25x SCOUT bonus moves
     h_hz, w_hz = 320, 320
@@ -1647,3 +1787,256 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
         assert captured["mates"] and "known_free_lvl" in captured["mates"][0]
     finally:
         pl_ad_tgt.close()
+
+
+def test_probe9_summary_worker_and_visualize_smoke(tmp_path):
+    """Verify worker CSV forwarding, 8x4 aggregate_summary, and synthetic Fig1-4 rendering."""
+    from config.fs_config import get_default_team_roles
+    from maps.dungeon_generator import FREE_VAL, START_VAL, WALL_VAL
+    from maps.procthor_adapter import ROOM_TYPE_IDS, ProcTHORBuilding
+    from train_and_eval.eval_comm_stress import (
+        ALL_CONFIGS,
+        ALL_REGIMES,
+        EPISODE_CSV_FIELDS,
+        _run_fs_config_worker,
+        _sanitize_json_obj,
+        aggregate_summary,
+    )
+    from train_and_eval.visualize_results import (
+        CONFIG_ORDER,
+        CONFIG_STYLES,
+        plot_fig1_rl_convergence,
+        plot_fig2_comm_degradation,
+        plot_fig3_ablation_metrics,
+        plot_fig4_trajectories,
+    )
+
+    assert tuple(CONFIG_ORDER) == ALL_CONFIGS
+    for cfg in ALL_CONFIGS:
+        assert cfg in CONFIG_STYLES
+
+    h_sm, w_sm = 160, 160
+    occ_sm = np.full((h_sm, w_sm), WALL_VAL, dtype=np.uint8)
+    occ_sm[12:148, 12:148] = FREE_VAL
+    occ_sm[72:88, 72:88] = START_VAL
+    room_sm = np.full((h_sm, w_sm), ROOM_TYPE_IDS["LIVING_HALL"], dtype=np.uint8)
+    room_sm[occ_sm == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    b_sm = ProcTHORBuilding(
+        house_id="probe9_worker_sm",
+        split="test",
+        occupancy=occ_sm,
+        room_type_grid=room_sm,
+        rf_shield_grid=np.zeros((h_sm, w_sm), dtype=np.float32),
+        hazard_grid=np.zeros((h_sm, w_sm), dtype=np.uint8),
+        start_position=(80, 80),
+        num_rooms=6,
+        map_h=h_sm,
+        map_w=w_sm,
+    )
+    sc_w = {
+        "seed_idx": 0,
+        "seed": 31,
+        "map_pool": "procthor/test",
+        "map_name": "probe9_worker_sm",
+        "map_path": "procthor://test/probe9_worker_sm",
+        "n_agent": 4,
+        "max_steps": 3,
+        "building": b_sm,
+        "team_roles": list(get_default_team_roles(4)),
+        "mission_directive": "A",
+    }
+    fs_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth")
+    if not os.path.isfile(fs_ckpt):
+        fs_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth")
+    ir2_ckpt = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
+
+    # 1. Verify _run_fs_config_worker forwards all EPISODE_CSV_FIELDS cleanly across IR2 (Native), IR2, Heuristic-FS
+    worker_cfgs_to_check = ["IR2 (Native)", "IR2"]
+    if os.path.isfile(fs_ckpt):
+        worker_cfgs_to_check.append("Heuristic-FS")
+    for cname in worker_cfgs_to_check:
+        out_items = _run_fs_config_worker(
+            [{"regime": "range_12m_drop50", "scenario": sc_w}],
+            {
+                "config_name": cname,
+                "fs_checkpoint": fs_ckpt,
+                "ir2_checkpoint": ir2_ckpt,
+                "vllm_url": "http://127.0.0.1:8000/v1",
+                "vllm_model": "unused",
+                "greedy": True,
+                "done_thresh": 0.99,
+                "showcase_targets": {("range_12m_drop50", 0)},
+            },
+        )
+        assert len(out_items) == 1
+        row = out_items[0]["row"]
+        for col in EPISODE_CSV_FIELDS:
+            assert col in row, f"{cname} worker row missing {col}"
+        if cname == "IR2":
+            assert "showcase" in out_items[0]
+        elif cname == "IR2 (Native)":
+            assert "showcase" not in out_items[0]
+            assert row["decentralized_done"] is False
+            assert row["host_99_success"] is False
+            assert row["premature_closure"] is False
+
+    # 2. Verify aggregate_summary over all 8 configs x 4 regimes x 2 synthetic rows = 64 rows -> 32 cells
+    mock_rows = []
+    for c_idx, cfg in enumerate(ALL_CONFIGS):
+        is_native = cfg == "IR2 (Native)"
+        is_ir2 = cfg in ("IR2 (Native)", "IR2")
+        for r_idx, reg in enumerate(ALL_REGIMES):
+            for s_idx in (0, 1):
+                h_rate = 0.995 if (not is_native or r_idx == 0) else 0.97
+                dec_done = not is_native
+                h99 = bool(dec_done and h_rate >= 0.99)
+                prem = bool(dec_done and h_rate < 0.99)
+                succ = bool((min_ind := (0.992 if (not is_native and r_idx == 0) else (0.991 if (is_native and r_idx == 0) else 0.94))) >= 0.99) if is_native else h99
+                mock_rows.append(
+                    {
+                        "config": cfg,
+                        "regime": reg,
+                        "seed_idx": s_idx,
+                        "seed": 4200 + s_idx * 17,
+                        "map_pool": "procthor/test",
+                        "map_name": f"syn_{s_idx}",
+                        "map_path": f"procthor://test/syn_{s_idx}",
+                        "n_agent": 4,
+                        "max_steps": 260,
+                        "steps": 140 + c_idx * 5 + r_idx * 10 + s_idx,
+                        "mission_directive": "A",
+                        "team_roles": "RELAY,SCOUT,SCOUT,HEAVY",
+                        "explored_rate": 0.996,
+                        "team_union_explored_rate": 0.996,
+                        "host_explored_rate": h_rate,
+                        "mean_ind_explored_rate": 0.97,
+                        "min_ind_explored_rate": min_ind,
+                        "decentralized_done": dec_done,
+                        "host_99_success": h99,
+                        "premature_closure": prem,
+                        "all_merged_success_rate": 1.0 if min_ind >= 0.99 else 0.0,
+                        "merged_95_success": True,
+                        "merged_99_success": bool(min_ind >= 0.99),
+                        "mission_compliance_rate": 1.0,
+                        "scout_heavy_only_violations": 0,
+                        "success": succ,
+                        "max_travel_dist": 620.0 + c_idx * 20.0 + r_idx * 30.0 + s_idx,
+                        "total_travel_dist": 2100.0 + c_idx * 50.0 + s_idx,
+                        "mean_travel_dist": 525.0 + c_idx * 10.0 + s_idx,
+                        "steps_to_host_closure": 260 if is_native else 135 + c_idx * 4 + s_idx,
+                        "recall_propagation_steps": 0 if is_native else 3 + r_idx,
+                        "steps_to_95_coverage": 95 + c_idx * 2 + s_idx,
+                        "steps_to_99_coverage": 125 + c_idx * 3 + s_idx,
+                        "steps_to_full_merge": 135 + c_idx * 5 + r_idx * 15 + s_idx,
+                        "overlap_ratio": 0.35 + 0.02 * c_idx,
+                        "target_overlap_rate_pct": float("nan") if is_ir2 else (12.0 + c_idx),
+                        "bits_per_step": 1200.0 + c_idx * 50.0,
+                        "total_bits": 180000,
+                        "total_comm_mb": 0.25 + 0.03 * c_idx,
+                        "high_bw_sync_pair_steps": 45.0 + c_idx * 3.0,
+                        "llm_calls": 0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS") else 18,
+                        "llm_success_calls": 0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS") else 18,
+                        "llm_fallback_calls": 0,
+                        "mean_prompt_tokens": 0.0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS") else 840.0,
+                        "blocking_wait_ratio": 0.0,
+                        "async_llm_compute_ratio": 0.0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS") else 0.08,
+                        "blocking_wait_sec": 0.0,
+                        "async_llm_latency_sec": 0.0,
+                        "episode_wall_sec": 2.0,
+                        "reconnect_events": 2,
+                        "rdv_switch_events": 0 if cfg in ("IR2 (Native)", "IR2", "Passive-Sync") else 1,
+                        "closure_rdv_events": 0 if cfg in ("IR2 (Native)", "IR2", "Passive-Sync") else 1,
+                        "event_a_triggers": 0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS", "Fixed-30 LLM", "w/o MI (Event A)") else 2,
+                        "event_b_triggers": 0 if cfg in ("IR2 (Native)", "IR2", "Heuristic-FS", "Fixed-30 LLM", "w/o Reflection (m)") else 1,
+                    }
+                )
+    sum_rows, sum_json = aggregate_summary(mock_rows, ALL_CONFIGS, ALL_REGIMES, done_thresh=0.99)
+    assert len(sum_rows) == 32
+    assert sum_json["total_episodes"] == 64
+    for cfg in ("IR2 (Native)", "IR2"):
+        assert sum_json["cells"][cfg]["ideal"]["target_overlap_rate_pct"]["mean"] is None
+    ours_cell = sum_json["cells"]["Ours"]["range_12m_drop50"]
+    assert ours_cell["host_99_count"] == 2 and ours_cell["host_99_fraction"] == "2/2"
+    assert ours_cell["premature_closure_count"] == 0 and ours_cell["premature_closure_fraction"] == "0/2"
+
+    # 3. Smoke-render Fig 1-4 cleanly inside tmp_path (never touches results_v2/)
+    rl_csv = tmp_path / "rl_training_log.csv"
+    with open(rl_csv, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(
+            f,
+            fieldnames=[
+                "episode", "stage", "reward", "explored_rate", "host_explored_rate",
+                "min_ind_explored_rate", "max_travel_dist", "policy_loss", "q_loss", "entropy",
+            ],
+        )
+        w.writeheader()
+        for ep in range(1, 11):
+            w.writerow(
+                {
+                    "episode": ep,
+                    "stage": "stage_a" if ep <= 5 else "stage_b",
+                    "reward": -5.0 + ep * 3.0,
+                    "explored_rate": 0.90 + ep * 0.009,
+                    "host_explored_rate": 0.88 + ep * 0.011,
+                    "min_ind_explored_rate": 0.80 + ep * 0.015,
+                    "max_travel_dist": 700.0 - ep * 12.0,
+                    "policy_loss": 1.2 - ep * 0.05,
+                    "q_loss": 0.8 - ep * 0.04,
+                    "entropy": 1.1 - ep * 0.03,
+                }
+            )
+    sum_json_p = tmp_path / "eval_summary.json"
+    with open(sum_json_p, "w", encoding="utf-8") as f:
+        json.dump(sum_json, f)
+    sc_json_p = tmp_path / "fig4_trajectory_showcase.json"
+    sc_npz_p = tmp_path / "fig4_trajectory_maps.npz"
+    with open(sc_json_p, "w", encoding="utf-8") as f:
+        json.dump(
+            _sanitize_json_obj(
+                {
+                    "regime": "range_12m_drop50",
+                    "seed_idx": 0,
+                    "configs": {
+                        "IR2": {
+                            "map_name": "syn",
+                            "map_pool": "procthor/test",
+                            "mission_directive": "A",
+                            "team_roles": ["RELAY", "SCOUT", "SCOUT", "HEAVY"],
+                            "trajectories": [[[20.0, 20.0], [50.0, 50.0]], [[20.0, 20.0], [80.0, 40.0]]],
+                            "metrics": mock_rows[4],
+                        },
+                        "Ours": {
+                            "map_name": "syn",
+                            "map_pool": "procthor/test",
+                            "mission_directive": "A",
+                            "team_roles": ["RELAY", "SCOUT", "SCOUT", "HEAVY"],
+                            "trajectories": [[[20.0, 20.0], [60.0, 80.0]], [[20.0, 20.0], [90.0, 30.0]]],
+                            "community_hubs": [{"x": 50.0, "y": 50.0}],
+                            "community_edges": [[[50.0, 50.0], [80.0, 50.0]]],
+                            "rendezvous_events": [{"event": "enter_closure_rdv", "x": 50.0, "y": 50.0}],
+                            "metrics": mock_rows[-1],
+                        },
+                    },
+                }
+            ),
+            f,
+            allow_nan=False,
+        )
+    np.savez_compressed(
+        sc_npz_p,
+        ir2_ground_truth=occ_sm,
+        ir2_explored_union=occ_sm,
+        ours_ground_truth=occ_sm,
+        ours_explored_union=occ_sm,
+    )
+
+    f1 = tmp_path / "fig1.png"
+    f2 = tmp_path / "fig2.png"
+    f3 = tmp_path / "fig3.png"
+    f4 = tmp_path / "fig4.png"
+    assert plot_fig1_rl_convergence(str(rl_csv), str(f1), window=3)
+    assert plot_fig2_comm_degradation(str(sum_json_p), str(f2))
+    assert plot_fig3_ablation_metrics(str(sum_json_p), str(f3))
+    assert plot_fig4_trajectories(str(sc_json_p), str(sc_npz_p), str(f4))
+    for fig_p in (f1, f2, f3, f4):
+        assert fig_p.is_file() and fig_p.stat().st_size > 1000
