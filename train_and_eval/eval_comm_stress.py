@@ -1551,7 +1551,7 @@ def run_ir2_episode(
     closure_confirm_streak = [0] * n_agent
     peer_recall_confirmed = [[i == k for k in range(n_agent)] for i in range(n_agent)]
     recall_sweep_last_rotate_step = [-1] * n_agent
-    recall_sweep_peer_idx = [0] * n_agent
+    recall_sweep_target_pid: List[Optional[int]] = [None] * n_agent
     last_known_peer_xy: List[List[Optional[Tuple[float, float]]]] = [
         [
             (float(env.all_robot_positions_belief[i][k][0]), float(env.all_robot_positions_belief[i][k][1]))
@@ -1595,7 +1595,7 @@ def run_ir2_episode(
                 )
                 unacked = [k for k in range(n_agent) if k != rid and not peer_recall_confirmed[rid][k]]
                 cur_xy = (float(robot.robot_position[0]), float(robot.robot_position[1]))
-                peer_info: List[Tuple[float, int, Optional[Tuple[float, float]]]] = []
+                peer_xy_map: Dict[int, Optional[Tuple[float, float]]] = {}
                 for p_id in unacked:
                     p_raw = env.all_robot_positions_belief[rid][p_id]
                     if p_raw is not None:
@@ -1603,20 +1603,30 @@ def run_ir2_episode(
                         last_known_peer_xy[rid][p_id] = p_xy
                     else:
                         p_xy = last_known_peer_xy[rid][p_id]
-                    d_p = math.hypot(p_xy[0] - cur_xy[0], p_xy[1] - cur_xy[1]) if p_xy is not None else 1e9
-                    peer_info.append((d_p, int(p_id), p_xy))
-                peer_info.sort(key=lambda item: (item[0], item[1]))
-                if recall_sweep_last_rotate_step[rid] < 0:
-                    recall_sweep_last_rotate_step[rid] = int(step_idx)
-                    recall_sweep_peer_idx[rid] = 0
-                elif (int(step_idx) - recall_sweep_last_rotate_step[rid]) >= 15:
-                    recall_sweep_peer_idx[rid] += 1
-                    recall_sweep_last_rotate_step[rid] = int(step_idx)
-                target_xy = (
-                    peer_info[recall_sweep_peer_idx[rid] % len(peer_info)][2]
-                    if peer_info
-                    else None
-                )
+                    peer_xy_map[p_id] = p_xy
+                if unacked:
+                    cur_tgt = recall_sweep_target_pid[rid]
+                    if cur_tgt not in unacked:
+                        cur_tgt = min(
+                            unacked,
+                            key=lambda pid: (
+                                math.hypot(peer_xy_map[pid][0] - cur_xy[0], peer_xy_map[pid][1] - cur_xy[1])
+                                if peer_xy_map[pid] is not None
+                                else 1e9,
+                                pid,
+                            ),
+                        )
+                        recall_sweep_target_pid[rid] = cur_tgt
+                        recall_sweep_last_rotate_step[rid] = int(step_idx)
+                    elif (int(step_idx) - recall_sweep_last_rotate_step[rid]) >= 15:
+                        ordered_unacked = sorted(unacked)
+                        cur_tgt = ordered_unacked[(ordered_unacked.index(cur_tgt) + 1) % len(ordered_unacked)]
+                        recall_sweep_target_pid[rid] = cur_tgt
+                        recall_sweep_last_rotate_step[rid] = int(step_idx)
+                    target_xy = peer_xy_map.get(cur_tgt)
+                else:
+                    recall_sweep_target_pid[rid] = None
+                    target_xy = None
                 cand_pos = _pick_ir2_recall_sweep_next_node(
                     cur_pos=np.asarray(robot.robot_position, dtype=np.float64),
                     target_xy=target_xy,
@@ -1883,6 +1893,10 @@ def run_ir2_episode(
     overlap_ratio = float(max(0, sum_self - union_cnt)) / float(union_cnt)
     travel_dists = [float(r.travel_dist) for r in robot_list]
     total_bits = int(comm_channel.get_total_bits())
+    narrowband_bits = int(sum(int(e.get("narrowband_bits", 0)) for e in comm_channel.step_bits_log))
+    narrowband_packet_bits = int(
+        sum(int(e.get("narrowband_packet_bits", 0)) for e in comm_channel.step_bits_log)
+    )
     total_comm_mb = float(total_bits) / (8.0 * 1024.0 * 1024.0)
     high_bw_pair_steps = int(comm_channel.get_total_high_bw_pair_steps())
 
@@ -1917,6 +1931,8 @@ def run_ir2_episode(
         "target_overlap_rate_pct": float("nan"),
         "bits_per_step": float(comm_channel.get_mean_bits_per_step()),
         "total_bits": total_bits,
+        "narrowband_bits": narrowband_bits,
+        "narrowband_packet_bits": narrowband_packet_bits,
         "total_comm_mb": float(total_comm_mb),
         "high_bw_sync_pair_steps": high_bw_pair_steps,
         "llm_calls": 0,

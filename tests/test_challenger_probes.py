@@ -1598,6 +1598,8 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     )
     m_ir2_pre = out_ir2_pre["metrics"]
     assert m_ir2_pre["total_bits"] == m_ir2_nat["total_bits"]
+    assert m_ir2_pre["narrowband_packet_bits"] == 0
+    assert m_ir2_nat["narrowband_packet_bits"] == 0
     assert abs(m_ir2_pre["explored_rate"] - m_ir2_nat["explored_rate"]) < 1e-12
     assert abs(m_ir2_pre["max_travel_dist"] - m_ir2_nat["max_travel_dist"]) < 1e-12
 
@@ -1653,6 +1655,96 @@ def test_probe9_procthor_benchmark_physics_and_ablation_wiring():
     assert m_rec["rdv_switch_events"] == 0
     assert m_rec["llm_calls"] == 0
     assert math.isnan(float(m_rec["target_overlap_rate_pct"]))
+
+    # (a) All-SCOUT falsification: light-clearance team must NEVER confirm closure
+    out_scout_only = run_ir2_episode(
+        scenario={
+            **sc_recall_sm,
+            "seed_idx": 2,
+            "team_roles": ["SCOUT", "SCOUT", "SCOUT", "SCOUT"],
+            "max_steps": 22,
+        },
+        regime="range_12m_drop50",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=False,
+        done_explored_thresh=0.99,
+        ir2_stop_mode="recall",
+    )
+    m_so = out_scout_only["metrics"]
+    assert m_so["decentralized_done"] is False
+    assert m_so["host_99_success"] is False
+    assert m_so["premature_closure"] is False
+    assert m_so["success"] is False
+    assert m_so["recall_propagation_steps"] == 0
+    assert m_so["steps_to_host_closure"] == 22
+
+    # (b) Multi-step recall propagation (>= 2 steps), peer stand_down (dist == 0), ACK(7), & NB bits
+    h_sep, w_sep = 200, 200
+    occ_sep = np.full((h_sep, w_sep), WALL_VAL, dtype=np.uint8)
+    occ_sep[12:188, 12:188] = FREE_VAL
+    occ_sep[12:188, 97:103] = WALL_VAL
+    occ_sep[85:115, 97:103] = FREE_VAL
+    occ_sep[88:112, 36:60] = START_VAL
+    room_sep = np.full((h_sep, w_sep), ROOM_TYPE_IDS["LIVING_HALL"], dtype=np.uint8)
+    room_sep[occ_sep == WALL_VAL] = ROOM_TYPE_IDS["WALL"]
+    rf_sep = np.zeros((h_sep, w_sep), dtype=np.float32)
+    rf_sep[occ_sep == WALL_VAL] = 4.0
+    hz_sep = np.zeros((h_sep, w_sep), dtype=np.uint8)
+    hz_sep[85:115, 97:103] = HAZARD_HEAVY_ONLY
+    b_sep = ProcTHORBuilding(
+        house_id="probe9_sep",
+        split="test",
+        occupancy=occ_sep,
+        room_type_grid=room_sep,
+        rf_shield_grid=rf_sep,
+        hazard_grid=hz_sep,
+        start_position=(48, 100),
+        num_rooms=6,
+        map_h=h_sep,
+        map_w=w_sep,
+    )
+    out_multi = run_ir2_episode(
+        scenario={
+            "seed_idx": 3,
+            "seed": 19,
+            "map_pool": "procthor/test",
+            "map_name": "probe9_sep",
+            "map_path": "procthor://test/probe9_sep",
+            "n_agent": 4,
+            "max_steps": 32,
+            "building": b_sep,
+            "team_roles": ["HEAVY", "SCOUT", "SCOUT", "SCOUT"],
+            "mission_directive": "B",
+        },
+        regime="range_12m_drop50",
+        ir2_checkpoint_path=ir2_ckpt,
+        greedy=True,
+        record_history=True,
+        done_explored_thresh=0.99,
+        ir2_stop_mode="recall",
+    )
+    m_multi = out_multi["metrics"]
+    assert m_multi["decentralized_done"] is True
+    assert m_multi["host_explored_rate"] >= 0.99
+    assert m_multi["host_99_success"] is True
+    assert m_multi["premature_closure"] is False
+    assert m_multi["success"] is True
+    hc_multi = int(m_multi["steps_to_host_closure"])
+    assert 16 <= hc_multi < m_multi["steps"] <= 32
+    assert m_multi["recall_propagation_steps"] == (m_multi["steps"] - hc_multi) >= 2
+    assert m_multi["narrowband_packet_bits"] >= 32
+    assert m_multi["narrowband_packet_bits"] % 32 == 0
+    assert m_multi["narrowband_bits"] == m_multi["narrowband_packet_bits"]
+    stationary_peers = [
+        rid
+        for rid, tr in enumerate(out_multi["trajectories"])
+        if any(
+            math.hypot(tr[k + 1][0] - tr[k][0], tr[k + 1][1] - tr[k][1]) == 0.0
+            for k in range(hc_multi, len(tr) - 1)
+        )
+    ]
+    assert len(stationary_peers) >= 1, "Expected >=1 recalled peer to stand down (dist == 0.0) during multi-step recall"
 
     # 3b. IR2 High-BW hazard sync (no spurious violations near teammate-explored heavy_only) & 1.25x SCOUT bonus moves
     h_hz, w_hz = 320, 320
@@ -1990,6 +2082,11 @@ def test_probe9_summary_worker_and_visualize_smoke(tmp_path):
         json.dump(sum_json, f)
     sc_json_p = tmp_path / "fig4_trajectory_showcase.json"
     sc_npz_p = tmp_path / "fig4_trajectory_maps.npz"
+    ir2_sc_metrics = dict(mock_rows[4])
+    ir2_sc_metrics["decentralized_done"] = "1"
+    ir2_sc_metrics["steps_to_host_closure"] = f"{ir2_sc_metrics['steps_to_host_closure']}.0"
+    ir2_sc_metrics["recall_propagation_steps"] = f"{ir2_sc_metrics['recall_propagation_steps']}.0"
+    ir2_sc_metrics["steps"] = f"{ir2_sc_metrics['steps']}.0"
     with open(sc_json_p, "w", encoding="utf-8") as f:
         json.dump(
             _sanitize_json_obj(
@@ -2003,7 +2100,7 @@ def test_probe9_summary_worker_and_visualize_smoke(tmp_path):
                             "mission_directive": "A",
                             "team_roles": ["RELAY", "SCOUT", "SCOUT", "HEAVY"],
                             "trajectories": [[[20.0, 20.0], [50.0, 50.0]], [[20.0, 20.0], [80.0, 40.0]]],
-                            "metrics": mock_rows[4],
+                            "metrics": ir2_sc_metrics,
                         },
                         "Ours": {
                             "map_name": "syn",

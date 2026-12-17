@@ -697,14 +697,19 @@ def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str)
         dir_str = cdata.get("mission_directive", m.get("mission_directive", ""))
         dir_hdr = f" | Dir-{dir_str}" if dir_str and dir_str != "NONE" else ""
         host_exp_val = float(m.get("host_explored_rate", m.get("min_ind_explored_rate", 0.0)))
-        dec_done_val = str(m.get("decentralized_done", "")).lower() == "true" or m.get("decentralized_done") is True
-        hc_steps = int(m.get("steps_to_host_closure", m.get("steps", 0)))
-        rec_prop = int(m.get("recall_propagation_steps", 0))
+        raw_dec = m.get("decentralized_done", False)
+        if isinstance(raw_dec, (bool, int, float, np.integer, np.floating)):
+            dec_done_val = bool(raw_dec)
+        else:
+            dec_done_val = str(raw_dec).strip().lower() in ("true", "1", "1.0", "yes")
+        hc_steps = int(float(m.get("steps_to_host_closure", m.get("steps", 0))))
+        rec_prop = int(float(m.get("recall_propagation_steps", 0)))
+        stop_steps = int(float(m.get("steps", 0)))
         info_txt = (
             f"Union: {float(m.get('team_union_explored_rate', m.get('explored_rate', 0.0))) * 100:.1f}% | "
             f"Host: {host_exp_val * 100:.1f}%\n"
             f"Closure: {'Yes' if dec_done_val else 'No'} ({hc_steps}+{rec_prop} st) | "
-            f"Stop: {int(m.get('steps', 0))} st\n"
+            f"Stop: {stop_steps} st\n"
             f"Max Dist: {float(m.get('max_travel_dist', 0.0)):.0f} px | "
             f"Comp: {float(m.get('mission_compliance_rate', 1.0)) * 100:.0f}%\n"
             f"Overlap: {float(m.get('overlap_ratio', 0.0)):.2f} | "
