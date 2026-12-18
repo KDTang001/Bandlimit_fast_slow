@@ -74,6 +74,7 @@ from env.comm_channel import (  # noqa: E402
 )
 from env.graph_generator import (  # noqa: E402
     FSGraphGenerator,
+    _check_collision_belief,
     _segment_heavy_only_info,
 )
 from env.topo_community import (  # noqa: E402
@@ -272,6 +273,64 @@ def _load_ir2_map(map_path: str) -> Tuple[np.ndarray, np.ndarray]:
 
     ground_truth = ((raw_int > 150).astype(np.int32) * 254 + 1).astype(np.int32)
     return ground_truth, start_xy
+
+
+def select_recall_peer_target(
+    step_count: int,
+    pos_xy: Tuple[float, float],
+    ordered_peers: Sequence[int],
+    peer_xy_map: Dict[int, Optional[Tuple[float, float]]],
+    peer_comm_step: Dict[int, int],
+    cur_tgt: Optional[int],
+    last_rotate_step: int,
+    last_eval_step: int,
+    checked_coords: Dict[int, Tuple[float, float]],
+    peer_dist_map: Optional[Dict[int, float]] = None,
+) -> Tuple[Optional[int], int, bool]:
+    """Select active recall peer target, mark visited stale coordinates, and rotate deterministically.
+
+    Shared by FastSlowEnv._manage_host_recall_sweep and eval_comm_stress.run_ir2_episode.
+    All inputs are strictly zero-GT communicated beliefs.
+    """
+    if not ordered_peers:
+        return None, int(last_rotate_step), False
+
+    peers = [int(p) for p in ordered_peers]
+    for pid in peers:
+        pxy = peer_xy_map.get(pid)
+        if pid in checked_coords and pxy is not None:
+            cx0, cy0 = checked_coords[pid]
+            if math.hypot(pxy[0] - cx0, pxy[1] - cy0) > 65.0:
+                checked_coords.pop(pid, None)
+
+    def _dist_for(pid: int) -> float:
+        if peer_dist_map is not None and pid in peer_dist_map:
+            return float(peer_dist_map[pid])
+        pxy = peer_xy_map.get(pid)
+        if pxy is not None:
+            return math.hypot(pxy[0] - pos_xy[0], pxy[1] - pos_xy[1])
+        return 1e9
+
+    step_diff = int(step_count) - int(last_rotate_step)
+    continuous_eval = int(last_eval_step) >= 0 and (int(step_count) - int(last_eval_step)) <= 2
+    if cur_tgt in peer_xy_map and step_diff >= 3 and (step_diff < 15 or continuous_eval):
+        xy_c = peer_xy_map[int(cur_tgt)]
+        comm_age = int(step_count) - int(peer_comm_step.get(int(cur_tgt), -1))
+        if xy_c is not None and _dist_for(int(cur_tgt)) <= 65.0 and comm_age >= 3:
+            checked_coords[int(cur_tgt)] = (float(xy_c[0]), float(xy_c[1]))
+
+    unchecked = [pid for pid in peers if pid not in checked_coords]
+    pool = unchecked if unchecked else peers
+
+    if cur_tgt not in pool:
+        cur_tgt = min(pool, key=lambda pid: (_dist_for(pid), pid))
+        last_rotate_step = int(step_count)
+    elif last_rotate_step < 0 or step_diff >= 15:
+        if last_rotate_step >= 0:
+            cur_tgt = pool[(pool.index(cur_tgt) + 1) % len(pool)]
+        last_rotate_step = int(step_count)
+
+    return int(cur_tgt), int(last_rotate_step), bool(unchecked)
 
 
 class FastSlowEnv:
@@ -739,8 +798,14 @@ class FastSlowEnv:
         self.steps_to_host_closure: Optional[int] = None
         self.recall_propagation_steps: int = 0
         self._recall_sweep_last_rotate_step: List[int] = [-1 for _ in range(self.n_agent)]
-        self._recall_sweep_peer_idx: List[int] = [0 for _ in range(self.n_agent)]
         self._recall_sweep_target_pid: List[Optional[int]] = [None for _ in range(self.n_agent)]
+        self._recall_checked_peer_coords: List[Dict[int, Tuple[float, float]]] = [
+            {} for _ in range(self.n_agent)
+        ]
+        self._recall_visited_hubs: List[Set[int]] = [set() for _ in range(self.n_agent)]
+        self._recall_active_patrol_hub: List[Optional[int]] = [None for _ in range(self.n_agent)]
+        self._recall_last_sweep_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self._recall_patrol_hub_set_step: List[int] = [-1 for _ in range(self.n_agent)]
         self._terminal_bonus_applied: bool = False
 
         self.travel_dists: List[float] = [0.0 for _ in range(self.n_agent)]
@@ -1136,17 +1201,25 @@ class FastSlowEnv:
         pos_xy: Tuple[float, float],
         unacked_peers: Sequence[int],
     ) -> bool:
-        """Steer confirming host deterministically toward un-ACKed peers while broadcasting RECALL(6)."""
+        """Steer confirming host deterministically toward un-ACKed peers or unvisited hubs while broadcasting RECALL(6)."""
         if not unacked_peers:
             self.stand_down[robot_id] = True
             self._recall_sweep_target_pid[robot_id] = None
+            self._recall_active_patrol_hub[robot_id] = None
+            self._recall_last_sweep_step[robot_id] = -1
+            self._recall_patrol_hub_set_step[robot_id] = -1
             return False
 
         self.stand_down[robot_id] = False
         nodes = getattr(cg, "nodes", None) or {}
         adj = getattr(cg, "adj", None) or {}
+        checked_coords = self._recall_checked_peer_coords[robot_id]
 
         peer_map: Dict[int, Tuple[float, Optional[Tuple[float, float]], Optional[int]]] = {}
+        peer_xy_only: Dict[int, Optional[Tuple[float, float]]] = {}
+        peer_dist_only: Dict[int, float] = {}
+        peer_comm_step: Dict[int, int] = {}
+        tm_beliefs = self.teammate_intent_beliefs[robot_id]
         for peer in unacked_peers:
             pid = int(peer)
             p_xy, p_cid = self._resolve_peer_comm_xy_and_cid(robot_id, pid, nodes)
@@ -1163,66 +1236,122 @@ class FastSlowEnv:
                 )
             )
             peer_map[pid] = (dist_p, p_xy, p_cid)
+            peer_xy_only[pid] = p_xy
+            peer_dist_only[pid] = dist_p
+            if self.teammate_known_positions[robot_id][pid] is not None:
+                peer_comm_step[pid] = int(self.step_count)
+            else:
+                peer_comm_step[pid] = int((tm_beliefs.get(pid) or {}).get("last_comm_step", -1))
 
         ordered_unacked = sorted(peer_map.keys())
-        cur_tgt = self._recall_sweep_target_pid[robot_id]
-        if cur_tgt not in peer_map:
-            cur_tgt = min(ordered_unacked, key=lambda pid: (peer_map[pid][0], pid))
-            self._recall_sweep_target_pid[robot_id] = int(cur_tgt)
-            self._recall_sweep_last_rotate_step[robot_id] = int(self.step_count)
-        elif (
-            self._recall_sweep_last_rotate_step[robot_id] < 0
-            or (int(self.step_count) - self._recall_sweep_last_rotate_step[robot_id]) >= 15
-        ):
-            if self._recall_sweep_last_rotate_step[robot_id] >= 0:
-                cur_tgt = ordered_unacked[(ordered_unacked.index(cur_tgt) + 1) % len(ordered_unacked)]
-                self._recall_sweep_peer_idx[robot_id] += 1
-            self._recall_sweep_target_pid[robot_id] = int(cur_tgt)
-            self._recall_sweep_last_rotate_step[robot_id] = int(self.step_count)
+        cur_tgt, rot_step_new, has_unchecked = select_recall_peer_target(
+            step_count=int(self.step_count),
+            pos_xy=pos_xy,
+            ordered_peers=ordered_unacked,
+            peer_xy_map=peer_xy_only,
+            peer_comm_step=peer_comm_step,
+            cur_tgt=self._recall_sweep_target_pid[robot_id],
+            last_rotate_step=self._recall_sweep_last_rotate_step[robot_id],
+            last_eval_step=self._recall_last_sweep_step[robot_id],
+            checked_coords=checked_coords,
+            peer_dist_map=peer_dist_only,
+        )
+        self._recall_sweep_target_pid[robot_id] = cur_tgt
+        self._recall_sweep_last_rotate_step[robot_id] = rot_step_new
+        self._recall_last_sweep_step[robot_id] = int(self.step_count)
 
         _, target_xy, target_cid = peer_map[int(cur_tgt)]
-
-        hub_cid: Optional[int] = target_cid if (target_cid is not None and target_cid in nodes) else None
-        macro_path: List[Tuple[float, float]] = []
-        if nodes:
-            curr_cid = min(
+        curr_cid: Optional[int] = (
+            min(
                 nodes.keys(),
                 key=lambda c: math.hypot(
                     float(nodes[c].centroid[0]) - pos_xy[0],
                     float(nodes[c].centroid[1]) - pos_xy[1],
                 ),
             )
+            if nodes
+            else None
+        )
+
+        # When all un-ACKed peers' stale locations have been checked (or unknown) without ACK,
+        # patrol unvisited community hubs deterministically across the discovered topology.
+        sweeping_hubs = bool(nodes and (not has_unchecked or target_xy is None))
+        if sweeping_hubs and nodes:
+            visited_set = self._recall_visited_hubs[robot_id]
+            if curr_cid is not None:
+                c_xy = nodes[curr_cid].centroid
+                if math.hypot(float(c_xy[0]) - pos_xy[0], float(c_xy[1]) - pos_xy[1]) <= 65.0:
+                    visited_set.add(int(curr_cid))
+            prev_ph = self._recall_active_patrol_hub[robot_id]
+            ph = prev_ph
+            if ph is not None and ph in nodes:
+                pc = nodes[ph].centroid
+                ph_age = (
+                    int(self.step_count) - int(self._recall_patrol_hub_set_step[robot_id])
+                    if self._recall_patrol_hub_set_step[robot_id] >= 0
+                    else 0
+                )
+                if math.hypot(float(pc[0]) - pos_xy[0], float(pc[1]) - pos_xy[1]) <= 65.0 or ph_age >= 20:
+                    visited_set.add(int(ph))
+                    ph = None
+            else:
+                ph = None
+            ph_reset = ph is None
+            if ph is None or ph in visited_set:
+                rem_hubs = [int(c) for c in nodes.keys() if int(c) not in visited_set and int(c) != curr_cid]
+                if not rem_hubs:
+                    visited_set.clear()
+                    if curr_cid is not None:
+                        visited_set.add(int(curr_cid))
+                    rem_hubs = [int(c) for c in nodes.keys() if int(c) != curr_cid] or [int(c) for c in nodes.keys()]
+                ph = min(
+                    rem_hubs,
+                    key=lambda c: (
+                        math.hypot(float(nodes[c].centroid[0]) - pos_xy[0], float(nodes[c].centroid[1]) - pos_xy[1]),
+                        c,
+                    ),
+                )
+            if ph != prev_ph or ph_reset or self._recall_patrol_hub_set_step[robot_id] < 0:
+                self._recall_patrol_hub_set_step[robot_id] = int(self.step_count)
+            self._recall_active_patrol_hub[robot_id] = int(ph)
+            hub_cid: Optional[int] = int(ph)
+            target_xy = (float(nodes[hub_cid].centroid[0]), float(nodes[hub_cid].centroid[1]))
+        else:
+            self._recall_active_patrol_hub[robot_id] = None
+            self._recall_patrol_hub_set_step[robot_id] = -1
+            hub_cid = target_cid if (target_cid is not None and target_cid in nodes) else None
+
+        macro_path: List[Tuple[float, float]] = []
+        if nodes and curr_cid is not None and hub_cid is not None and hub_cid in nodes:
             comm_dict = {
                 cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
                 for cid, cn in nodes.items()
             }
-            if hub_cid is None:
-                by_deg = sorted(
-                    nodes.keys(),
-                    key=lambda c: (
-                        len(adj.get(c, [])),
-                        -math.hypot(
-                            float(nodes[c].centroid[0]) - pos_xy[0],
-                            float(nodes[c].centroid[1]) - pos_xy[1],
-                        ),
-                    ),
-                    reverse=True,
+            cid_seq = _astar_community_path(curr_cid, hub_cid, comm_dict, adj)
+            skip_curr_los = bool(
+                len(cid_seq) >= 2
+                and curr_cid in comm_dict
+                and not _check_collision_belief(
+                    pos_xy,
+                    comm_dict[curr_cid]["centroid"],
+                    self.robot_beliefs[robot_id],
                 )
-                if by_deg:
-                    hub_cid = int(by_deg[int(self._recall_sweep_peer_idx[robot_id]) % len(by_deg)])
-            if hub_cid is not None and hub_cid in comm_dict:
-                cid_seq = _astar_community_path(curr_cid, hub_cid, comm_dict, adj)
-                macro_path = [comm_dict[c]["centroid"] for c in cid_seq if c in comm_dict]
-                if not macro_path:
-                    macro_path = [comm_dict[hub_cid]["centroid"]]
+            )
+            seq_after = cid_seq[1:] if skip_curr_los else cid_seq
+            macro_path = [
+                comm_dict[c]["centroid"]
+                for c in seq_after
+                if c in comm_dict
+            ]
 
         if target_xy is not None:
-            if not macro_path:
-                macro_path = [pos_xy, target_xy]
-            elif math.hypot(target_xy[0] - macro_path[-1][0], target_xy[1] - macro_path[-1][1]) > 20.0:
+            if not macro_path or math.hypot(target_xy[0] - macro_path[-1][0], target_xy[1] - macro_path[-1][1]) > 20.0:
                 macro_path.append(target_xy)
-        elif not macro_path:
-            macro_path = [pos_xy]
+        # Anchor macro_path from robot's current position pos_xy so b_j illuminates immediate neighbors.
+        tail_pts = [pt for pt in macro_path if math.hypot(pt[0] - pos_xy[0], pt[1] - pos_xy[1]) > 15.0]
+        macro_path = [pos_xy] + tail_pts
+        if len(macro_path) == 1 and target_xy is not None:
+            macro_path = [pos_xy, target_xy]
 
         plan = self.current_plans[robot_id]
         prev_mode = str(plan.mode).upper() if plan is not None else "EXPLORE"
@@ -1270,7 +1399,12 @@ class FastSlowEnv:
                 }
             )
 
-        return bool(prev_mode != target_mode or prev_hub != hub_cid or prev_path != macro_path)
+        anchor_moved = (
+            not prev_path
+            or math.hypot(prev_path[0][0] - pos_xy[0], prev_path[0][1] - pos_xy[1]) > 20.0
+            or prev_path[-1] != macro_path[-1]
+        )
+        return bool(prev_mode != target_mode or prev_hub != hub_cid or anchor_moved)
 
     def _handle_received_recall_packet(
         self,
@@ -2740,8 +2874,34 @@ class FastSlowEnv:
                 rdv_pos = (float(c[0]), float(c[1]))
 
         delta_m_min = self.map_area * DELTA_M_MIN_RATIO
+        if (
+            self.host_confirmed[robot_id]
+            and plan is not None
+            and str(plan.mode).upper() == "CLOSURE_RDV"
+            and plan.macro_path
+        ):
+            goal_xy = (float(plan.macro_path[-1][0]), float(plan.macro_path[-1][1]))
+            act_pid = self._recall_sweep_target_pid[robot_id]
+            if act_pid is not None and not self.peer_recall_confirmed[robot_id][int(act_pid)]:
+                rep_pid = int(act_pid)
+            else:
+                unacked = self._get_unacked_recall_peers(robot_id)
+                rep_pid = int(unacked[0]) if unacked else -1
+            if rep_pid >= 0:
+                return [
+                    {
+                        "robot_id": rep_pid,
+                        "target_pos": goal_xy,
+                        "delta_m": float(max(float(self.unsynced_cells[robot_id]), float(delta_m_min))),
+                        "unsynced_gain_lvl": 1,
+                    }
+                ], goal_xy
+            return [], rdv_pos
+
         for k in range(self.n_agent):
             if k == robot_id:
+                continue
+            if self.host_confirmed[robot_id] and self.peer_recall_confirmed[robot_id][k]:
                 continue
             known_pos = self.teammate_known_positions[robot_id][k]
             tb = self.teammate_intent_beliefs[robot_id].get(k, {})
@@ -3119,6 +3279,10 @@ class FastSlowEnv:
                     "packet_bits": int(pkt_dict.get("packet_bits", self.packet_bits)),
                     "last_comm_step": int(self.step_count),
                 }
+                if k_int in self._recall_checked_peer_coords[i]:
+                    cx0, cy0 = self._recall_checked_peer_coords[i][k_int]
+                    if math.hypot(float(wx) - cx0, float(wy) - cy0) > 65.0:
+                        self._recall_checked_peer_coords[i].pop(k_int, None)
                 self._handle_received_recall_packet(i, k_int, pkt_dict, float(wx), float(wy))
 
             # Update graph & post-merge communities before Event B evaluates/submits forced replan
@@ -3154,10 +3318,9 @@ class FastSlowEnv:
                 else:
                     self.stand_down[i] = False
                     pos_xy_i = (float(self.robot_positions[i][0]), float(self.robot_positions[i][1]))
-                    if comm_rx_any or topo_updated_stage3:
-                        sweep_updated = self._manage_host_recall_sweep(
-                            i, self.topo_managers[i].community_graph, pos_xy_i, unacked_after
-                        )
+                    sweep_updated = self._manage_host_recall_sweep(
+                        i, self.topo_managers[i].community_graph, pos_xy_i, unacked_after
+                    )
                     portal_inserted = self._maybe_insert_lipschitz_portal(i, pos_xy_i)
             else:
                 # Reconnection & Event B reflection check

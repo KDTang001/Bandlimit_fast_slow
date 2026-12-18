@@ -81,6 +81,7 @@ from env.fs_env import (  # noqa: E402
     _extract_divergence_log,
     _fast_sensor_scan,
     _segment_has_debris,
+    select_recall_peer_target,
 )
 from env.graph_generator import _segment_heavy_only_info  # noqa: E402
 from env.topo_community import extract_valid_frontiers  # noqa: E402
@@ -1166,7 +1167,9 @@ def _pick_ir2_recall_sweep_next_node(
             best_k = safe_nbrs[0]
         return np.asarray(best_k, dtype=cur_pt.dtype).copy()
 
-    if target_xy is not None and math.hypot(float(cur_pt[0]) - target_xy[0], float(cur_pt[1]) - target_xy[1]) > 20.0:
+    if target_xy is not None:
+        if math.hypot(float(cur_pt[0]) - target_xy[0], float(cur_pt[1]) - target_xy[1]) <= 20.0:
+            return None
         goal_key = min(
             reach_keys,
             key=lambda k: math.hypot(float(k[0]) - target_xy[0], float(k[1]) - target_xy[1]),
@@ -1183,6 +1186,83 @@ def _pick_ir2_recall_sweep_next_node(
     if step_key == cur_key:
         return None
     return np.asarray(step_key, dtype=cur_pt.dtype).copy()
+
+
+def _select_ir2_recall_target_and_sweep_hub(
+    step_idx: int,
+    cur_xy: Tuple[float, float],
+    unacked: Sequence[int],
+    peer_xy_map: Dict[int, Optional[Tuple[float, float]]],
+    peer_last_comm_step: Dict[int, int],
+    cur_tgt: Optional[int],
+    last_rotate_step: int,
+    checked_peer_coords: Dict[int, Tuple[float, float]],
+    visited_hub_pts: List[Tuple[int, int]],
+    node_coords: Optional[np.ndarray],
+    graph_dict: Optional[Dict[Any, Dict[Any, Any]]],
+    last_eval_step: int = -1,
+    patrol_hub_state: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[int], Optional[Tuple[float, float]], int]:
+    """Select active recall peer or patrol next unvisited native graph hub when stale coords yield no ACK."""
+    if not unacked:
+        return None, None, last_rotate_step
+
+    ordered_unacked = sorted(int(p) for p in unacked)
+    cur_tgt, last_rotate_step, has_unchecked = select_recall_peer_target(
+        step_count=int(step_idx),
+        pos_xy=cur_xy,
+        ordered_peers=ordered_unacked,
+        peer_xy_map=peer_xy_map,
+        peer_comm_step=peer_last_comm_step,
+        cur_tgt=cur_tgt,
+        last_rotate_step=last_rotate_step,
+        last_eval_step=int(last_eval_step),
+        checked_coords=checked_peer_coords,
+    )
+
+    target_xy = peer_xy_map.get(int(cur_tgt)) if cur_tgt is not None else None
+    if has_unchecked and target_xy is not None:
+        if patrol_hub_state is not None:
+            patrol_hub_state.clear()
+        return cur_tgt, target_xy, int(last_rotate_step)
+
+    # All un-ACKed peers checked or unknown without ACK: patrol native graph hubs spaced >= 90px apart.
+    if node_coords is not None and len(node_coords) > 0:
+        cur_int = (int(round(cur_xy[0])), int(round(cur_xy[1])))
+        if not visited_hub_pts or all(math.hypot(hx - cur_int[0], hy - cur_int[1]) > 55.0 for hx, hy in visited_hub_pts):
+            visited_hub_pts.append(cur_int)
+        if patrol_hub_state is not None and "hub_xy" in patrol_hub_state:
+            hx0, hy0 = patrol_hub_state["hub_xy"]
+            hub_age = int(step_idx) - int(patrol_hub_state.get("set_step", step_idx))
+            if math.hypot(hx0 - cur_xy[0], hy0 - cur_xy[1]) <= 65.0 or hub_age >= 20:
+                hi = (int(round(hx0)), int(round(hy0)))
+                if all(math.hypot(hi[0] - vx, hi[1] - vy) > 25.0 for vx, vy in visited_hub_pts):
+                    visited_hub_pts.append(hi)
+                patrol_hub_state.clear()
+            else:
+                return cur_tgt, (float(hx0), float(hy0)), int(last_rotate_step)
+        cands = []
+        for pt in node_coords:
+            px, py = int(pt[0]), int(pt[1])
+            if all(math.hypot(px - hx, py - hy) >= 90.0 for hx, hy in visited_hub_pts):
+                deg = len(graph_dict.get(tuple(pt), {})) if graph_dict is not None else 0
+                cands.append((math.hypot(px - cur_xy[0], py - cur_xy[1]) - 15.0 * deg, float(px), float(py)))
+        if not cands:
+            visited_hub_pts[:] = [cur_int]
+            for pt in node_coords:
+                px, py = int(pt[0]), int(pt[1])
+                if math.hypot(px - cur_int[0], py - cur_int[1]) >= 90.0:
+                    deg = len(graph_dict.get(tuple(pt), {})) if graph_dict is not None else 0
+                    cands.append((math.hypot(px - cur_xy[0], py - cur_xy[1]) - 15.0 * deg, float(px), float(py)))
+        if cands:
+            cands.sort(key=lambda item: (item[0], item[1], item[2]))
+            chosen_xy = (cands[0][1], cands[0][2])
+            if patrol_hub_state is not None:
+                patrol_hub_state["hub_xy"] = chosen_xy
+                patrol_hub_state["set_step"] = int(step_idx)
+            return cur_tgt, chosen_xy, int(last_rotate_step)
+
+    return cur_tgt, target_xy, int(last_rotate_step)
 
 
 def run_ir2_episode(
@@ -1578,6 +1658,18 @@ def run_ir2_episode(
     steps_to_host_closure: Optional[int] = None
     recall_propagation_steps = 0
     steps_taken = 0
+    ir2_checked_peer_coords: List[Dict[int, Tuple[float, float]]] = [{} for _ in range(n_agent)]
+    ir2_visited_hub_pts: List[List[Tuple[int, int]]] = [[] for _ in range(n_agent)]
+    ir2_peer_last_comm_step: List[Dict[int, int]] = [
+        {
+            k: int(env.all_robot_positions_step_updated[i][k])
+            for k in range(n_agent)
+            if k != i and env.all_robot_positions_belief[i][k] is not None
+        }
+        for i in range(n_agent)
+    ]
+    ir2_last_sweep_step: List[int] = [-1 for _ in range(n_agent)]
+    ir2_patrol_hub_state: List[Dict[str, Any]] = [{} for _ in range(n_agent)]
     reconnect_events = 0
 
     host_confirmed = [False] * n_agent
@@ -1636,29 +1728,33 @@ def run_ir2_episode(
                     if p_raw is not None:
                         p_xy: Optional[Tuple[float, float]] = (float(p_raw[0]), float(p_raw[1]))
                         last_known_peer_xy[rid][p_id] = p_xy
+                        upd_s = int(env.all_robot_positions_step_updated[rid][p_id])
+                        if upd_s >= 0:
+                            ir2_peer_last_comm_step[rid][p_id] = upd_s
                     else:
                         p_xy = last_known_peer_xy[rid][p_id]
                     peer_xy_map[p_id] = p_xy
                 if unacked:
-                    cur_tgt = recall_sweep_target_pid[rid]
-                    if cur_tgt not in unacked:
-                        cur_tgt = min(
-                            unacked,
-                            key=lambda pid: (
-                                math.hypot(peer_xy_map[pid][0] - cur_xy[0], peer_xy_map[pid][1] - cur_xy[1])
-                                if peer_xy_map[pid] is not None
-                                else 1e9,
-                                pid,
-                            ),
-                        )
-                        recall_sweep_target_pid[rid] = cur_tgt
-                        recall_sweep_last_rotate_step[rid] = int(step_idx)
-                    elif (int(step_idx) - recall_sweep_last_rotate_step[rid]) >= 15:
-                        ordered_unacked = sorted(unacked)
-                        cur_tgt = ordered_unacked[(ordered_unacked.index(cur_tgt) + 1) % len(ordered_unacked)]
-                        recall_sweep_target_pid[rid] = cur_tgt
-                        recall_sweep_last_rotate_step[rid] = int(step_idx)
-                    target_xy = peer_xy_map.get(cur_tgt)
+                    (
+                        recall_sweep_target_pid[rid],
+                        target_xy,
+                        recall_sweep_last_rotate_step[rid],
+                    ) = _select_ir2_recall_target_and_sweep_hub(
+                        step_idx=int(step_idx),
+                        cur_xy=cur_xy,
+                        unacked=unacked,
+                        peer_xy_map=peer_xy_map,
+                        peer_last_comm_step=ir2_peer_last_comm_step[rid],
+                        cur_tgt=recall_sweep_target_pid[rid],
+                        last_rotate_step=recall_sweep_last_rotate_step[rid],
+                        checked_peer_coords=ir2_checked_peer_coords[rid],
+                        visited_hub_pts=ir2_visited_hub_pts[rid],
+                        node_coords=env.all_node_coords[rid],
+                        graph_dict=env.all_graph[rid],
+                        last_eval_step=ir2_last_sweep_step[rid],
+                        patrol_hub_state=ir2_patrol_hub_state[rid],
+                    )
+                    ir2_last_sweep_step[rid] = int(step_idx)
                 else:
                     recall_sweep_target_pid[rid] = None
                     target_xy = None
@@ -1779,6 +1875,9 @@ def run_ir2_episode(
                 if p_k != rid and env.all_robot_positions_belief[rid][p_k] is not None:
                     p_b = env.all_robot_positions_belief[rid][p_k]
                     last_known_peer_xy[rid][p_k] = (float(p_b[0]), float(p_b[1]))
+                    upd_step = int(env.all_robot_positions_step_updated[rid][p_k])
+                    if upd_step >= 0:
+                        ir2_peer_last_comm_step[rid][p_k] = upd_step
 
         gg_nodes = []
         for i in range(n_agent):

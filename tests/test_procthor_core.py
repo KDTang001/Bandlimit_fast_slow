@@ -3036,8 +3036,267 @@ def test_manage_host_recall_sweep_target_stability_and_rotation():
     assert env._recall_sweep_last_rotate_step == [-1, -1, -1, -1]
 
 
+def test_extract_valid_frontiers_2hop_doorway_and_exterior_crack():
+    """3-hop doorway traversal preserves narrow walled & border-adjacent doorways while rejecting outer-wall cracks."""
+    from env.topo_community import extract_valid_frontiers
+
+    # 1. Two-room 320x320 house connected by an 8px (2-block) doorway whose frontier cells
+    # all sit at wall_cheb == 1 (touching doorframe corners), opening 3 blocks deeper into a room.
+    doorway_b = np.full((320, 320), 127, dtype=np.uint8)
+    doorway_b[32:280, 32:280] = 1
+    doorway_b[40:272, 40:152] = 255    # explored left room
+    doorway_b[40:272, 160:272] = 127   # enclosed unexplored right room (>12 interior blocks)
+    doorway_b[148:156, 152:160] = 127  # 8px (2-block) doorway opening through 8px divider wall
+
+    v_dw, n_dw, sz_dw = extract_valid_frontiers(doorway_b)
+    assert len(v_dw) >= 2 and n_dw >= 1 and sum(sz_dw) == len(v_dw)
+
+    # 1b. Border-adjacent outer wall within <20px (5 blocks) of map border must NOT erode & collapse interior_hull.
+    border_dw = np.full((320, 320), 127, dtype=np.uint8)
+    border_dw[8:312, 8:312] = 1        # outer walls right at block 2..77 (< 5 blocks from border!)
+    border_dw[16:304, 16:152] = 255
+    border_dw[16:304, 160:304] = 127
+    border_dw[148:156, 152:160] = 127
+    v_bdw, n_bdw, _ = extract_valid_frontiers(border_dw)
+    assert len(v_bdw) >= 2 and n_bdw >= 1
+
+    # 1c. Unscanned outer-wing 20px (5-block, uw>=3) open doorway must be preserved before far walls are seen.
+    wing_b = np.full((320, 320), 127, dtype=np.uint8)
+    wing_b[32:200, 32:180] = 1
+    wing_b[40:192, 40:176] = 255
+    wing_b[100:120, 172:] = 127        # 5-block wide open corridor mouth into unscanned east wing (no far wall)
+    wing_b[100:120, 40:176] = 255
+    v_wg, n_wg, _ = extract_valid_frontiers(wing_b)
+    assert len(v_wg) >= 5 and n_wg >= 1
+
+    # 2. Explored 320x320 house with an 8px (2-block) crack in its SOUTH outer wall opening directly
+    # into unbounded exterior void (NOT enclosed interior) -> must be filtered out as 0 valid frontiers.
+    crack_b = np.full((320, 320), 127, dtype=np.uint8)
+    crack_b[40:220, 40:280] = 1
+    crack_b[48:212, 48:272] = 255
+    crack_b[212:220, 152:160] = 127    # 8px (2-block) outer-wall breach into exterior border canvas
+
+    v_cr, n_cr, sz_cr = extract_valid_frontiers(crack_b)
+    assert v_cr.shape == (0, 2) and n_cr == 0 and sz_cr == []
 
 
+def test_manage_host_recall_sweep_anchors_b_marks_stale_and_patrols_hubs():
+    """Host recall sweep anchors P_g from pos_xy (nonzero neighbor b_j), excludes ACKed peers from s_j, and patrols hubs after stale arrival."""
+    import math
+    from env.fs_env import FastSlowEnv
+    from env.topo_community import CommunityGraph, CommunityNode
 
+    h, w = 400, 320
+    gt = np.full((h, w), 255, dtype=np.uint8)
+    gt[0:8, :] = 1
+    gt[-8:, :] = 1
+    gt[:, 0:8] = 1
+    gt[:, -8:] = 1
+
+    env = FastSlowEnv(
+        n_agent=3,
+        ground_truth_array=gt,
+        start_position=(240, 160),
+        regime="range_12m_drop50",
+        max_steps=60,
+        seed=11,
+        enable_lipschitz_portal=False,
+        topo_update_interval=1,
+    )
+    env.robot_beliefs[0] = gt.copy()
+    env.self_only_beliefs[0] = gt.copy()
+    for pt in ((240, 160), (220, 160), (160, 160), (100, 160), (40, 160)):
+        env.graph_generators[0].update_decentralized_graph(
+            own_pos=np.array(pt, dtype=np.int64),
+            robot_belief=env.robot_beliefs[0],
+            frontiers=np.zeros((0, 2), dtype=np.int32),
+            known_teammate_positions=[],
+            step=0,
+        )
+
+    # Synthetic community graph where host sits at (240,160) in curr_cid=0 whose centroid is 85px away (155,160)
+    cg = CommunityGraph(
+        nodes={
+            0: CommunityNode(0, np.array([155.0, 160.0]), [(155, 160)], 100.0, 0, 0.0, 1.0, True, 0),
+            1: CommunityNode(1, np.array([60.0, 160.0]), [(60, 160)], 100.0, 0, 0.0, 1.0, True, 0),
+        },
+        adj={0: {1: 95.0}, 1: {0: 95.0}},
+        node_to_cid={(155, 160): 0, (60, 160): 1},
+    )
+    env.topo_managers[0].community_graph = cg
+    env.host_confirmed[0] = True
+    env.stand_down[0] = False
+    # Peer 1 already ACKed (must NOT pollute s_j), Peer 2 still un-ACKed at stale coord (235, 160)
+    env.peer_recall_confirmed[0][1] = True
+    env.pair_unsynced[0][1] = True
+    env.teammate_intent_beliefs[0][1] = {"robot_id": 1, "mode": "EXPLORE", "wx": 40.0, "wy": 160.0, "matched_cid": 1, "last_comm_step": 0}
+    env.teammate_intent_beliefs[0][2] = {"robot_id": 2, "mode": "EXPLORE", "wx": 180.0, "wy": 160.0, "matched_cid": 0, "last_comm_step": 0}
+
+    pos_xy = (240.0, 160.0)
+    env.robot_positions[0] = np.array([240, 160], dtype=np.int64)
+    env.step_count = 0
+    env._manage_host_recall_sweep(0, cg, pos_xy, [2])
+    assert env.current_plans[0] is not None
+    assert math.hypot(env.current_plans[0].macro_path[0][0] - 240.0, env.current_plans[0].macro_path[0][1] - 160.0) < 1e-3
+
+    # Build obs and confirm immediate neighbors have nonzero b_j AND ACKed peer 1 is excluded from surplus targets
+    ob = env._assemble_single_obs(0)
+    n_loc = int(ob["n_nodes"])
+    assert float(np.max(ob["node_inputs"][:n_loc, 4])) > 0.3
+    st_targets, _ = env._build_surplus_targets(0)
+    assert all(int(entry["robot_id"]) != 1 for entry in st_targets)
+
+    # After 4 steps still within <=65px of stale peer 2 without ACK, marks checked and patrols hub cid=1 (60,160)
+    env.step_count = 4
+    env._manage_host_recall_sweep(0, cg, pos_xy, [2])
+    assert math.hypot(env.current_plans[0].macro_path[-1][0] - 60.0, env.current_plans[0].macro_path[-1][1] - 160.0) <= 25.0
+
+    # After continuous stepping to step=15 (step_diff >= 15 while continuous_eval), arrival at <=65px
+    # STILL marks stale peer 1 checked even when step_diff >= 15; unreachable patrol hub also rotates at +20 steps.
+    env.reset()
+    env.topo_managers[0].community_graph = CommunityGraph(
+        nodes={
+            0: CommunityNode(0, np.array([240.0, 160.0]), [(240, 160)], 100.0, 0, 0.0, 1.0, True, 0),
+            1: CommunityNode(1, np.array([155.0, 160.0]), [(155, 160)], 100.0, 0, 0.0, 1.0, True, 0),
+            2: CommunityNode(2, np.array([60.0, 160.0]), [(60, 160)], 100.0, 0, 0.0, 1.0, True, 0),
+        },
+        adj={0: {1: 85.0}, 1: {0: 85.0, 2: 95.0}, 2: {1: 95.0}},
+        node_to_cid={(240, 160): 0, (155, 160): 1, (60, 160): 2},
+    )
+    env.host_confirmed[0] = True
+    env.stand_down[0] = False
+    env.teammate_intent_beliefs[0][1] = {"robot_id": 1, "mode": "EXPLORE", "wx": 200.0, "wy": 160.0, "matched_cid": 0, "last_comm_step": 0}
+    env.robot_positions[0] = np.array([40, 160], dtype=np.int64)
+    env.step_count = 0
+    env._manage_host_recall_sweep(0, env.topo_managers[0].community_graph, (40.0, 160.0), [1])
+    env.step_count = 14  # last_eval_step=14 while still >65px away
+    env._manage_host_recall_sweep(0, env.topo_managers[0].community_graph, (40.0, 160.0), [1])
+    env.step_count = 15  # continuous arrival at step_diff == 15 -> marks peer 1 checked & enters hub patrol!
+    env._manage_host_recall_sweep(0, env.topo_managers[0].community_graph, (190.0, 160.0), [1])
+    assert 1 in env._recall_checked_peer_coords[0]
+    first_hub = env._recall_active_patrol_hub[0]
+    assert first_hub is not None
+    # Dwelling 20 steps without reaching off-center hub centroid forces rotation to next unvisited hub
+    env.step_count = 36
+    env._manage_host_recall_sweep(0, env.topo_managers[0].community_graph, (190.0, 160.0), [1])
+    assert env._recall_active_patrol_hub[0] != first_hub
+
+
+def test_ir2_recall_sweep_helper_patrols_hubs_after_stale_arrival():
+    """IR2 symmetric recall sweep helper holds <=20px on target, marks stale sites >=3 steps, and patrols hubs."""
+    from train_and_eval.eval_comm_stress import (
+        _pick_ir2_recall_sweep_next_node,
+        _select_ir2_recall_target_and_sweep_hub,
+    )
+    from config.fs_config import get_role_spec
+
+    coords = np.array([[40, 40], [160, 40], [280, 40], [40, 200], [280, 200]], dtype=np.float64)
+    graph = {}
+    for u in coords:
+        uk = tuple(u)
+        graph[uk] = {}
+        for v in coords:
+            vk = tuple(v)
+            if uk != vk:
+                graph[uk][vk] = type("E", (), {"to_node": vk, "length": float(np.linalg.norm(u - v))})()
+
+    # Holding within <=20px of target_xy returns None instead of wandering off to highest-degree node
+    hold_pos = _pick_ir2_recall_sweep_next_node(
+        cur_pos=np.array([40.0, 40.0]),
+        target_xy=(45.0, 45.0),
+        node_coords=coords,
+        graph_dict=graph,
+        role_spec=get_role_spec("HEAVY"),
+        local_hazard=np.zeros((240, 320), dtype=np.uint8),
+        local_belief=np.full((240, 320), 255, dtype=np.uint8),
+    )
+    assert hold_pos is None
+
+    checked = {}
+    visited_hubs = []
+    # Step 0: selects peer 1 at stale (45, 45)
+    tgt, tgt_xy, rot_step = _select_ir2_recall_target_and_sweep_hub(
+        step_idx=0,
+        cur_xy=(40.0, 40.0),
+        unacked=[1],
+        peer_xy_map={1: (45.0, 45.0)},
+        peer_last_comm_step={1: 0},
+        cur_tgt=None,
+        last_rotate_step=-1,
+        checked_peer_coords=checked,
+        visited_hub_pts=visited_hubs,
+        node_coords=coords,
+        graph_dict=graph,
+    )
+    assert tgt == 1 and tgt_xy == (45.0, 45.0) and rot_step == 0
+
+    # Step 4: host stayed within <=65px without ACK -> marks peer 1 checked & selects distant hub (>=90px away)
+    tgt2, hub_xy, _ = _select_ir2_recall_target_and_sweep_hub(
+        step_idx=4,
+        cur_xy=(40.0, 40.0),
+        unacked=[1],
+        peer_xy_map={1: (45.0, 45.0)},
+        peer_last_comm_step={1: 0},
+        cur_tgt=tgt,
+        last_rotate_step=rot_step,
+        checked_peer_coords=checked,
+        visited_hub_pts=visited_hubs,
+        node_coords=coords,
+        graph_dict=graph,
+        last_eval_step=3,
+    )
+    assert tgt2 == 1 and 1 in checked
+    assert hub_xy is not None and np.hypot(hub_xy[0] - 40.0, hub_xy[1] - 40.0) >= 90.0
+
+    # Continuous stepping holds active patrol hub across intermediate steps (<20) and rotates after >=20 dwell steps
+    patrol_state = {}
+    _, hub_init, _ = _select_ir2_recall_target_and_sweep_hub(
+        step_idx=5,
+        cur_xy=(40.0, 40.0),
+        unacked=[1],
+        peer_xy_map={1: (45.0, 45.0)},
+        peer_last_comm_step={1: 0},
+        cur_tgt=tgt2,
+        last_rotate_step=rot_step,
+        checked_peer_coords=checked,
+        visited_hub_pts=visited_hubs,
+        node_coords=coords,
+        graph_dict=graph,
+        last_eval_step=4,
+        patrol_hub_state=patrol_state,
+    )
+    assert patrol_state.get("set_step") == 5
+    _, hub_mid, _ = _select_ir2_recall_target_and_sweep_hub(
+        step_idx=15,
+        cur_xy=(40.0, 40.0),
+        unacked=[1],
+        peer_xy_map={1: (45.0, 45.0)},
+        peer_last_comm_step={1: 0},
+        cur_tgt=tgt2,
+        last_rotate_step=rot_step,
+        checked_peer_coords=checked,
+        visited_hub_pts=visited_hubs,
+        node_coords=coords,
+        graph_dict=graph,
+        last_eval_step=14,
+        patrol_hub_state=patrol_state,
+    )
+    assert hub_mid == hub_init and patrol_state.get("set_step") == 5
+    _, hub_rot, _ = _select_ir2_recall_target_and_sweep_hub(
+        step_idx=26,
+        cur_xy=(40.0, 40.0),
+        unacked=[1],
+        peer_xy_map={1: (45.0, 45.0)},
+        peer_last_comm_step={1: 0},
+        cur_tgt=tgt2,
+        last_rotate_step=rot_step,
+        checked_peer_coords=checked,
+        visited_hub_pts=visited_hubs,
+        node_coords=coords,
+        graph_dict=graph,
+        last_eval_step=25,
+        patrol_hub_state=patrol_state,
+    )
+    assert hub_rot != hub_init and patrol_state.get("set_step") == 26
 
 

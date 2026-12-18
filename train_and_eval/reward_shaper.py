@@ -539,8 +539,10 @@ class RewardShaper:
             return False, 1.0, None, []
 
         pg = [(float(p[0]), float(p[1])) for p in macro_path]
-        target_next = pg[0]
         pos_xy = (float(robot_pos[0]), float(robot_pos[1]))
+        # Strip any self-pose anchor at pg[0] so Lipschitz checks target_next ahead of robot_pos.
+        pg_eff = pg[1:] if (len(pg) >= 2 and math.hypot(pg[0][0] - pos_xy[0], pg[0][1] - pos_xy[1]) < 10.0) else pg
+        target_next = pg_eff[0]
 
         d_euc = math.hypot(target_next[0] - pos_xy[0], target_next[1] - pos_xy[1])
         if d_euc < 10.0:
@@ -613,8 +615,8 @@ class RewardShaper:
         if v_p is None:
             return False, rho, None, pg
 
-        if math.hypot(v_p[0] - pg[0][0], v_p[1] - pg[0][1]) <= sep_px:
+        if math.hypot(v_p[0] - pg_eff[0][0], v_p[1] - pg_eff[0][1]) <= sep_px:
             return False, rho, None, pg
 
-        updated_pg = [v_p] + pg
+        updated_pg = [v_p] + pg_eff
         return True, rho, v_p, updated_pg

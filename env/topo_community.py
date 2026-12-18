@@ -162,39 +162,76 @@ def extract_valid_frontiers(
     raw_sizes = np.bincount(f_lbls, minlength=num_raw + 1)
 
     keep_flags = np.zeros(num_raw + 1, dtype=bool)
-    small_cids: List[int] = []
-    for cid in range(1, num_raw + 1):
-        sz = int(raw_sizes[cid])
-        if sz >= min_cluster_cells:
-            keep_flags[cid] = True
-        elif sz > 0:
-            small_cids.append(cid)
+    is_wall = down == 1
+    mwc = int(min_wall_clearance_blocks)
+    if mwc <= 1 or not np.any(is_wall):
+        eligible_unk = is_unk
+    elif mwc == 2:
+        # Chebyshev distance >= 2 from known walls equals no 8-connected wall neighbor.
+        eligible_unk = is_unk & ~_has_nbr8(is_wall)
+    else:
+        wall_cheb = ndimage.distance_transform_cdt(~is_wall, metric="chessboard")
+        eligible_unk = is_unk & (wall_cheb >= mwc)
 
-    if small_cids:
-        is_wall = down == 1
-        mwc = int(min_wall_clearance_blocks)
-        if mwc <= 1 or not np.any(is_wall):
-            eligible_unk = is_unk
-        elif mwc == 2:
-            # Chebyshev distance >= 2 from known walls equals no 8-connected wall neighbor.
-            eligible_unk = is_unk & ~_has_nbr8(is_wall)
+    if np.any(eligible_unk):
+        # Morphological closing + hole fill estimates enclosed interior space (seals <=10-block gaps
+        # while excluding outer-wall pinholes/cracks that leak out to unbounded border void).
+        # Zero-pad before closing so outer walls within <5 blocks of map borders never erode away.
+        obs_known = is_free | is_wall
+        pad_w = 5
+        obs_padded = np.pad(obs_known, pad_w, mode="constant", constant_values=False)
+        interior_padded = ndimage.binary_fill_holes(
+            ndimage.binary_closing(obs_padded, structure=_STRUCT8, iterations=5)
+        )
+        interior_hull = interior_padded[pad_w:-pad_w, pad_w:-pad_w]
+
+        unwalled_fr = frontier_mask & ~_has_nbr8(is_wall)
+        uw_sizes = np.bincount(labels[unwalled_fr], minlength=num_raw + 1)
+
+        raw_lbl, _ = ndimage.label(eligible_unk, structure=_STRUCT4)
+        raw_pocket_sizes = np.bincount(raw_lbl.ravel())
+
+        elig_int = eligible_unk & interior_hull
+        has_interior = bool(np.any(elig_int))
+        if has_interior:
+            int_lbl, _ = ndimage.label(elig_int, structure=_STRUCT4)
+            int_pocket_sizes = np.bincount(int_lbl.ravel())
         else:
-            wall_cheb = ndimage.distance_transform_cdt(~is_wall, metric="chessboard")
-            eligible_unk = is_unk & (wall_cheb >= mwc)
+            int_lbl = np.zeros_like(raw_lbl)
+            int_pocket_sizes = np.zeros(1, dtype=np.int64)
 
-        if np.any(eligible_unk):
-            # 4-connected labeling inside eligible_unk equals exact union of reachable pockets.
-            pocket_labels, _ = ndimage.label(eligible_unk, structure=_STRUCT4)
-            pocket_sizes = np.bincount(pocket_labels.ravel())
-            slices = ndimage.find_objects(labels)
-            for cid in small_cids:
-                sl = slices[cid - 1]
-                if sl is None:
+        slices = ndimage.find_objects(labels)
+        h_d, w_d = down.shape
+        for cid in range(1, num_raw + 1):
+            sz = int(raw_sizes[cid])
+            if sz == 0:
+                continue
+            sl = slices[cid - 1]
+            if sl is None:
+                continue
+            # Bounded 3-hop traversal inside is_unk so doorway clusters on 8-12px doorframe walls
+            # (wall_cheb == 1) reach eligible interior room pockets behind the doorway.
+            y0, y1 = max(0, sl[0].start - 3), min(h_d, sl[0].stop + 3)
+            x0, x1 = max(0, sl[1].start - 3), min(w_d, sl[1].stop + 3)
+            sub_cm = labels[y0:y1, x0:x1] == cid
+            sub_unk = is_unk[y0:y1, x0:x1]
+            seed = sub_cm.copy()
+            for _ in range(3):
+                seed = seed | (ndimage.binary_dilation(seed, structure=_STRUCT4) & sub_unk)
+
+            # Wide fronts (>=min_cluster_cells) OR open-mouth wing doorways (>=5 blocks with >=3
+            # unwalled center cells, e.g. protruding unvisited wings) qualify via raw pockets.
+            if sz >= min_cluster_cells or (sz >= 5 and int(uw_sizes[cid]) >= 3):
+                r_ids = np.unique(raw_lbl[y0:y1, x0:x1][seed])
+                r_ids = r_ids[r_ids > 0]
+                if len(r_ids) > 0 and int(raw_pocket_sizes[r_ids].sum()) >= min_unk_pocket_blocks:
+                    keep_flags[cid] = True
                     continue
-                c_mask = labels[sl] == cid
-                p_ids = np.unique(pocket_labels[sl][c_mask])
-                p_ids = p_ids[p_ids > 0]
-                if len(p_ids) > 0 and int(pocket_sizes[p_ids].sum()) >= min_unk_pocket_blocks:
+
+            if has_interior:
+                i_ids = np.unique(int_lbl[y0:y1, x0:x1][seed])
+                i_ids = i_ids[i_ids > 0]
+                if len(i_ids) > 0 and int(int_pocket_sizes[i_ids].sum()) >= min_unk_pocket_blocks:
                     keep_flags[cid] = True
 
     valid_cids = [cid for cid in range(1, num_raw + 1) if keep_flags[cid]]
