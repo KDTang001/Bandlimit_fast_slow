@@ -1,84 +1,72 @@
-=== STAGE A START 2026-12-16T14:24:41+08:00 ===
-[train_fast_rl] FS warm-start loaded from model/fast_slow/checkpoint.pth (src_dim=8->11, src_ep=3600, old_cols=(0, 1, 2, 3, 4, 5, 6, 7), critic_warmup_eps=150, backbone_lr_scale=0.25)
-2026-12-16 14:24:53,384	INFO worker.py:2012 -- Started a local Ray instance.
-[36m(pid=gcs_server)[0m [2026-12-16 14:25:22,282 E 3124107 3124107] (gcs_server) gcs_server.cc:302: Failed to establish connection to the event+metrics exporter agent. Events and metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[33m(raylet)[0m [2026-12-16 14:25:23,357 E 3125799 3125799] (raylet) main.cc:975: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[36m(pid=3126009)[0m [2026-12-16 14:25:24,368 E 3126009 3132974] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[2026-12-16 14:25:24,683 E 3120871 3126003] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[Ep 25/200 | warmup | 129.7s] buf=3449 exp=0.966 min_ind=0.965 rew=55.91 max_dist=1364.3 s95=38.2 p_loss=0.0000 q_loss=28.7987 ent=0.701 alpha=0.0498
-[Ep 50/200 | warmup | 278.2s] buf=8294 exp=0.962 min_ind=0.961 rew=66.15 max_dist=1888.2 s95=53.8 p_loss=0.0000 q_loss=21.0126 ent=0.678 alpha=0.0498
-[Ep 75/200 | warmup | 432.0s] buf=13510 exp=0.968 min_ind=0.968 rew=67.56 max_dist=2038.0 s95=54.1 p_loss=0.0000 q_loss=19.8973 ent=0.691 alpha=0.0498
-[Ep 100/200 | warmup | 589.9s] buf=20000 exp=0.971 min_ind=0.966 rew=66.24 max_dist=3022.0 s95=59.6 p_loss=0.0000 q_loss=16.7767 ent=0.716 alpha=0.0498
-[Ep 125/200 | warmup | 757.8s] buf=20000 exp=0.987 min_ind=0.985 rew=67.46 max_dist=3329.8 s95=58.6 p_loss=0.0000 q_loss=14.9201 ent=0.679 alpha=0.0498
-[Ep 150/200 | warmup | 926.4s] buf=20000 exp=0.990 min_ind=0.983 rew=68.74 max_dist=4342.4 s95=58.4 p_loss=0.0000 q_loss=10.0729 ent=0.712 alpha=0.0498
-[Ep 175/200 | stage_b | 1119.1s] buf=20000 exp=0.981 min_ind=0.974 rew=64.66 max_dist=2956.6 s95=46.5 p_loss=-24.0329 q_loss=10.7255 ent=0.861 alpha=0.0368
-[Ep 200/200 | stage_b | 1306.0s] buf=20000 exp=0.981 min_ind=0.977 rew=67.88 max_dist=3927.9 s95=59.0 p_loss=-22.6247 q_loss=9.6317 ent=0.822 alpha=0.0272
-[36m(FastRLRolloutWorker pid=3142175)[0m [2026-12-16 14:25:25,447 E 3142175 3144193] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14[32m [repeated 255x across cluster] (Ray deduplicates logs by default. Set RAY_DEDUP_LOGS=0 to disable log deduplication, or see https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#log-deduplication for more options.)[0m
-Training Summary: {'episodes': 200, 'wall_time_s': 1309.45, 'init_explored_rate': 0.9655404, 'final_explored_rate': 0.9808628, 'init_min_ind_explored_rate': 0.9649160000000001, 'final_min_ind_explored_rate': 0.9767232, 'init_reward': 55.910768, 'final_reward': 67.883176, 'init_max_travel_dist': 1364.3167999999998, 'final_max_travel_dist': 3927.8884000000007, 'checkpoint_path': 'model/fast_slow_v2/checkpoint.pth', 'log_csv_path': 'results_v2/rl_training_log.csv'}
-=== STAGE B START 2026-12-16T14:46:45+08:00 ===
-2026-12-16 14:46:57,452	INFO worker.py:2012 -- Started a local Ray instance.
-[36m(pid=gcs_server)[0m [2026-12-16 14:47:26,276 E 3629079 3629079] (gcs_server) gcs_server.cc:302: Failed to establish connection to the event+metrics exporter agent. Events and metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[33m(raylet)[0m [2026-12-16 14:47:27,507 E 3630781 3630781] (raylet) main.cc:975: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[36m(pid=3631000)[0m [2026-12-16 14:47:28,522 E 3631000 3637770] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[2026-12-16 14:47:28,800 E 3626041 3630990] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[Ep 250/1700 | stage_a | 1594.9s] buf=7556 exp=0.962 min_ind=0.960 rew=65.15 max_dist=1354.3 s95=41.2 p_loss=-30.6776 q_loss=14.1488 ent=0.534 alpha=0.0216
-[Ep 300/1700 | stage_a | 1925.5s] buf=16018 exp=0.965 min_ind=0.965 rew=64.97 max_dist=1748.0 s95=46.9 p_loss=-29.2437 q_loss=12.0637 ent=0.495 alpha=0.0167
-[Ep 350/1700 | stage_a | 2259.6s] buf=20000 exp=0.962 min_ind=0.962 rew=63.44 max_dist=2115.7 s95=57.2 p_loss=-25.2798 q_loss=12.9479 ent=0.452 alpha=0.0127
-[Ep 400/1700 | stage_a | 2597.5s] buf=20000 exp=0.962 min_ind=0.961 rew=67.51 max_dist=1913.8 s95=56.3 p_loss=-24.0689 q_loss=11.1309 ent=0.458 alpha=0.0097
-[Ep 450/1700 | stage_b | 2931.4s] buf=20000 exp=0.970 min_ind=0.967 rew=66.98 max_dist=2836.8 s95=54.8 p_loss=-21.5156 q_loss=10.2221 ent=0.488 alpha=0.0075
-[Ep 500/1700 | stage_b | 3289.5s] buf=20000 exp=0.977 min_ind=0.974 rew=62.22 max_dist=3595.5 s95=57.9 p_loss=-15.9404 q_loss=7.8852 ent=0.594 alpha=0.0052
-[Ep 550/1700 | stage_b | 3639.4s] buf=20000 exp=0.976 min_ind=0.971 rew=62.61 max_dist=2830.6 s95=49.0 p_loss=-18.1888 q_loss=8.5829 ent=0.464 alpha=0.0039
-[Ep 600/1700 | stage_b | 3992.3s] buf=20000 exp=0.978 min_ind=0.972 rew=68.28 max_dist=3266.5 s95=58.5 p_loss=-16.5777 q_loss=6.8810 ent=0.497 alpha=0.0029
-[36m(FastRLRolloutWorker pid=3646636)[0m [2026-12-16 14:47:29,598 E 3646636 3648675] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14[32m [repeated 255x across cluster] (Ray deduplicates logs by default. Set RAY_DEDUP_LOGS=0 to disable log deduplication, or see https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#log-deduplication for more options.)[0m
-Traceback (most recent call last):
-  File "/home/user/Bandlimit_fast_slow/train_and_eval/train_fast_rl.py", line 1497, in <module>
-    main()
-  File "/home/user/Bandlimit_fast_slow/train_and_eval/train_fast_rl.py", line 1462, in main
-    summary = train_fast_rl(
-              ^^^^^^^^^^^^^^
-  File "/home/user/Bandlimit_fast_slow/train_and_eval/train_fast_rl.py", line 1217, in train_fast_rl
-    res = ray.get(done_ref)
-          ^^^^^^^^^^^^^^^^^
-  File "/home/user/anaconda3/envs/ex/lib/python3.11/site-packages/ray/_private/auto_init_hook.py", line 22, in auto_init_wrapper
-    return fn(*args, **kwargs)
-           ^^^^^^^^^^^^^^^^^^^
-  File "/home/user/anaconda3/envs/ex/lib/python3.11/site-packages/ray/_private/client_mode_hook.py", line 104, in wrapper
-    return func(*args, **kwargs)
-           ^^^^^^^^^^^^^^^^^^^^^
-  File "/home/user/anaconda3/envs/ex/lib/python3.11/site-packages/ray/_private/worker.py", line 2961, in get
-    values, debugger_breakpoint = worker.get_objects(
-                                  ^^^^^^^^^^^^^^^^^^^
-  File "/home/user/anaconda3/envs/ex/lib/python3.11/site-packages/ray/_private/worker.py", line 1028, in get_objects
-    raise value
-ray.exceptions.ActorUnavailableError: The actor 5b6ab54b3e09cf0cde2e205d01000000 is unavailable: The actor is temporarily unavailable: RpcError: RPC Error message: recvmsg:Connection timed out; RPC Error details:  rpc_code: 14. The task may or may not have been executed on the actor.
-=== STAGE B RESUME (601..1700) START 2026-12-16T16:45:59+08:00 ===
-2026-12-16 16:46:11,776	INFO worker.py:2012 -- Started a local Ray instance.
-[36m(pid=gcs_server)[0m [2026-12-16 16:46:40,782 E 2107040 2107040] (gcs_server) gcs_server.cc:302: Failed to establish connection to the event+metrics exporter agent. Events and metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[33m(raylet)[0m [2026-12-16 16:46:41,734 E 2108634 2108634] (raylet) main.cc:975: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[2026-12-16 16:46:42,481 E 2103774 2108875] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[36m(FastRLRolloutWorker pid=2111135)[0m [2026-12-16 16:46:43,105 E 2111135 2112026] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
-[Ep 650/1700 | stage_b | 4423.1s] buf=15933 exp=0.980 min_ind=0.976 rew=66.24 max_dist=3118.2 s95=54.6 p_loss=-15.3810 q_loss=6.0342 ent=0.518 alpha=0.0025
-[Ep 700/1700 | stage_b | 4800.4s] buf=20000 exp=0.975 min_ind=0.972 rew=64.96 max_dist=2695.8 s95=50.9 p_loss=-15.9823 q_loss=7.8018 ent=0.458 alpha=0.0025
-[Ep 750/1700 | stage_b | 5161.8s] buf=20000 exp=0.978 min_ind=0.972 rew=65.00 max_dist=2921.5 s95=53.2 p_loss=-15.4847 q_loss=6.7332 ent=0.504 alpha=0.0025
-[Ep 800/1700 | stage_b | 5508.9s] buf=20000 exp=0.979 min_ind=0.973 rew=72.23 max_dist=2904.2 s95=56.2 p_loss=-16.3140 q_loss=6.2631 ent=0.431 alpha=0.0025
-[Ep 850/1700 | stage_b | 5882.9s] buf=20000 exp=0.979 min_ind=0.977 rew=67.71 max_dist=4211.8 s95=64.7 p_loss=-12.4532 q_loss=5.9215 ent=0.571 alpha=0.0025
-[Ep 900/1700 | stage_b | 6262.8s] buf=20000 exp=0.975 min_ind=0.971 rew=66.56 max_dist=3135.9 s95=53.5 p_loss=-14.5063 q_loss=7.5635 ent=0.477 alpha=0.0025
-[Ep 950/1700 | stage_b | 6623.3s] buf=20000 exp=0.977 min_ind=0.972 rew=68.54 max_dist=2864.3 s95=54.8 p_loss=-15.8990 q_loss=7.7304 ent=0.400 alpha=0.0025
-[Ep 1000/1700 | stage_b | 6978.6s] buf=20000 exp=0.977 min_ind=0.972 rew=65.26 max_dist=3428.2 s95=58.3 p_loss=-14.4365 q_loss=6.7533 ent=0.444 alpha=0.0025
-[Ep 1050/1700 | stage_b | 7344.2s] buf=20000 exp=0.975 min_ind=0.972 rew=65.03 max_dist=2968.2 s95=54.2 p_loss=-13.9019 q_loss=6.9033 ent=0.448 alpha=0.0025
-[Ep 1100/1700 | stage_b | 7707.4s] buf=20000 exp=0.978 min_ind=0.974 rew=67.45 max_dist=3365.9 s95=57.3 p_loss=-14.3353 q_loss=5.9756 ent=0.460 alpha=0.0025
-[Ep 1150/1700 | stage_b | 8057.5s] buf=20000 exp=0.976 min_ind=0.972 rew=69.24 max_dist=3025.0 s95=56.1 p_loss=-15.1424 q_loss=6.8769 ent=0.415 alpha=0.0025
-[Ep 1200/1700 | stage_b | 8447.6s] buf=20000 exp=0.975 min_ind=0.969 rew=66.36 max_dist=2689.7 s95=52.3 p_loss=-14.4604 q_loss=5.8644 ent=0.441 alpha=0.0025
-[Ep 1250/1700 | stage_b | 8814.0s] buf=20000 exp=0.974 min_ind=0.970 rew=71.92 max_dist=2609.9 s95=54.0 p_loss=-16.0394 q_loss=8.3428 ent=0.407 alpha=0.0025
-[Ep 1300/1700 | stage_b | 9188.6s] buf=20000 exp=0.978 min_ind=0.971 rew=72.51 max_dist=3382.9 s95=56.6 p_loss=-15.4056 q_loss=6.3186 ent=0.454 alpha=0.0025
-[Ep 1350/1700 | stage_b | 9666.3s] buf=20000 exp=0.979 min_ind=0.975 rew=69.24 max_dist=3710.0 s95=63.4 p_loss=-13.0261 q_loss=6.1048 ent=0.466 alpha=0.0025
-[Ep 1400/1700 | stage_b | 10120.4s] buf=20000 exp=0.974 min_ind=0.968 rew=70.01 max_dist=2859.7 s95=54.0 p_loss=-14.6686 q_loss=6.9795 ent=0.427 alpha=0.0025
-[Ep 1450/1700 | stage_b | 10583.0s] buf=20000 exp=0.979 min_ind=0.976 rew=67.20 max_dist=4061.6 s95=67.5 p_loss=-12.2791 q_loss=5.9739 ent=0.455 alpha=0.0025
-[Ep 1500/1700 | stage_b | 11032.4s] buf=20000 exp=0.974 min_ind=0.962 rew=69.34 max_dist=3189.7 s95=57.9 p_loss=-14.2101 q_loss=6.8490 ent=0.480 alpha=0.0025
-[Ep 1550/1700 | stage_b | 11350.9s] buf=20000 exp=0.979 min_ind=0.976 rew=69.30 max_dist=2874.7 s95=54.4 p_loss=-14.1379 q_loss=7.1237 ent=0.410 alpha=0.0025
-[Ep 1600/1700 | stage_b | 11558.0s] buf=20000 exp=0.979 min_ind=0.974 rew=67.04 max_dist=2576.5 s95=49.2 p_loss=-14.6894 q_loss=7.1624 ent=0.438 alpha=0.0025
-[Ep 1650/1700 | stage_b | 11717.9s] buf=20000 exp=0.974 min_ind=0.972 rew=62.75 max_dist=2567.9 s95=48.9 p_loss=-15.3705 q_loss=6.0862 ent=0.421 alpha=0.0025
-[Ep 1700/1700 | stage_b | 11867.6s] buf=20000 exp=0.974 min_ind=0.972 rew=62.62 max_dist=2547.1 s95=51.0 p_loss=-15.5734 q_loss=6.2598 ent=0.393 alpha=0.0025
-[36m(FastRLRolloutWorker pid=2111259)[0m [2026-12-16 16:46:43,410 E 2111259 2115315] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14[32m [repeated 31x across cluster] (Ray deduplicates logs by default. Set RAY_DEDUP_LOGS=0 to disable log deduplication, or see https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#log-deduplication for more options.)[0m
-Training Summary: {'episodes': 1100, 'wall_time_s': 7879.01, 'init_explored_rate': 0.9806655999999999, 'final_explored_rate': 0.9714535999999999, 'init_min_ind_explored_rate': 0.9769131999999999, 'final_min_ind_explored_rate': 0.9699516000000001, 'init_reward': 66.191888, 'final_reward': 61.48832, 'init_max_travel_dist': 3040.8107999999997, 'final_max_travel_dist': 2260.7192, 'checkpoint_path': 'model/fast_slow_v2/checkpoint.pth', 'log_csv_path': 'results_v2/rl_training_log.csv'}
-=== ALL DONE 2026-12-16T18:57:33+08:00 ===
+[train_fast_rl] FS warm-start loaded from model/fast_slow/checkpoint.pth (src_dim=8->11, src_ep=3600, old_cols=(0, 1, 2, 3, 4, 5, 6, 7), critic_warmup_eps=150, backbone_lr_scale=0.35)
+2026-12-18 17:53:02,399	INFO worker.py:2012 -- Started a local Ray instance.
+[36m(pid=gcs_server)[0m [2026-12-18 17:53:31,440 E 1081153 1081153] (gcs_server) gcs_server.cc:302: Failed to establish connection to the event+metrics exporter agent. Events and metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[33m(raylet)[0m [2026-12-18 17:53:32,332 E 1082773 1082773] (raylet) main.cc:975: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[2026-12-18 17:53:32,776 E 1079512 1083007] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[36m(FastRLRolloutWorker pid=1084188)[0m [2026-12-18 17:53:33,332 E 1084188 1084579] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[Ep 50/1700 | warmup | 213.6s] buf=10283 exp=0.997 host_exp=0.997 host99=0.960 prem=0.040 min_ind=0.982 rew=110.79 max_dist=2021.8 s95=44.0 p_loss=0.0000 q_loss=7.1619 ent=0.705 alpha=0.0498
+[Ep 100/1700 | warmup | 419.7s] buf=20000 exp=0.997 host_exp=0.997 host99=1.000 prem=0.000 min_ind=0.989 rew=113.66 max_dist=2171.5 s95=47.8 p_loss=0.0000 q_loss=6.6228 ent=0.717 alpha=0.0498
+[Ep 150/1700 | warmup | 621.2s] buf=20000 exp=0.996 host_exp=0.996 host99=0.960 prem=0.040 min_ind=0.986 rew=109.40 max_dist=2023.6 s95=44.5 p_loss=0.0000 q_loss=6.5147 ent=0.711 alpha=0.0498
+[Ep 200/1700 | stage_a | 863.1s] buf=20000 exp=0.996 host_exp=0.996 host99=0.980 prem=0.020 min_ind=0.993 rew=116.94 max_dist=1973.6 s95=41.4 p_loss=-39.5981 q_loss=8.6637 ent=0.753 alpha=0.0366
+[Ep 250/1700 | stage_a | 1103.7s] buf=20000 exp=0.996 host_exp=0.996 host99=0.960 prem=0.020 min_ind=0.994 rew=129.36 max_dist=2386.9 s95=45.8 p_loss=-39.9310 q_loss=5.7984 ent=0.662 alpha=0.0274
+[Ep 300/1700 | stage_a | 1394.1s] buf=20000 exp=0.995 host_exp=0.995 host99=0.960 prem=0.020 min_ind=0.990 rew=120.24 max_dist=2335.8 s95=41.8 p_loss=-41.3518 q_loss=5.7370 ent=0.621 alpha=0.0207
+[Ep 350/1700 | stage_a | 1674.0s] buf=20000 exp=0.994 host_exp=0.994 host99=0.900 prem=0.080 min_ind=0.994 rew=121.34 max_dist=2550.1 s95=41.9 p_loss=-42.4577 q_loss=6.0426 ent=0.552 alpha=0.0160
+[Ep 400/1700 | stage_a | 1977.6s] buf=20000 exp=0.994 host_exp=0.994 host99=0.860 prem=0.100 min_ind=0.994 rew=113.53 max_dist=2622.0 s95=41.7 p_loss=-42.0364 q_loss=9.7428 ent=0.511 alpha=0.0123
+[Ep 450/1700 | stage_b | 2303.6s] buf=20000 exp=0.995 host_exp=0.995 host99=0.940 prem=0.040 min_ind=0.992 rew=116.29 max_dist=2882.6 s95=41.5 p_loss=-42.3677 q_loss=6.8182 ent=0.526 alpha=0.0094
+[Ep 500/1700 | stage_b | 2683.8s] buf=20000 exp=0.996 host_exp=0.996 host99=0.900 prem=0.020 min_ind=0.983 rew=116.68 max_dist=4864.6 s95=50.1 p_loss=-39.9984 q_loss=6.5578 ent=0.613 alpha=0.0068
+[Ep 550/1700 | stage_b | 3064.4s] buf=20000 exp=0.996 host_exp=0.996 host99=0.800 prem=0.080 min_ind=0.994 rew=110.17 max_dist=5728.2 s95=51.8 p_loss=-39.0751 q_loss=4.2061 ent=0.565 alpha=0.0051
+[Ep 600/1700 | stage_b | 3479.6s] buf=20000 exp=0.996 host_exp=0.995 host99=0.900 prem=0.040 min_ind=0.986 rew=115.32 max_dist=5604.4 s95=55.2 p_loss=-37.3537 q_loss=4.5199 ent=0.600 alpha=0.0038
+[Ep 650/1700 | stage_b | 3874.3s] buf=20000 exp=0.996 host_exp=0.996 host99=0.840 prem=0.060 min_ind=0.992 rew=109.45 max_dist=6174.3 s95=56.9 p_loss=-36.6512 q_loss=4.8722 ent=0.626 alpha=0.0029
+[Ep 700/1700 | stage_b | 4202.2s] buf=20000 exp=0.996 host_exp=0.996 host99=0.960 prem=0.040 min_ind=0.985 rew=120.64 max_dist=4090.5 s95=50.1 p_loss=-41.4304 q_loss=4.7898 ent=0.461 alpha=0.0025
+[Ep 750/1700 | stage_b | 4546.1s] buf=20000 exp=0.995 host_exp=0.995 host99=0.920 prem=0.040 min_ind=0.976 rew=117.87 max_dist=4436.6 s95=54.8 p_loss=-39.9476 q_loss=5.9787 ent=0.536 alpha=0.0025
+[Ep 800/1700 | stage_b | 4904.8s] buf=20000 exp=0.995 host_exp=0.995 host99=0.900 prem=0.060 min_ind=0.994 rew=113.28 max_dist=4810.3 s95=48.3 p_loss=-39.9882 q_loss=7.9127 ent=0.552 alpha=0.0025
+[Ep 850/1700 | stage_b | 5268.0s] buf=20000 exp=0.996 host_exp=0.996 host99=0.900 prem=0.040 min_ind=0.990 rew=120.53 max_dist=5274.4 s95=52.7 p_loss=-40.2530 q_loss=4.6699 ent=0.520 alpha=0.0025
+[Ep 900/1700 | stage_b | 5560.5s] buf=20000 exp=0.994 host_exp=0.994 host99=0.860 prem=0.120 min_ind=0.984 rew=114.64 max_dist=3874.4 s95=46.3 p_loss=-41.5844 q_loss=5.7123 ent=0.502 alpha=0.0025
+[Ep 950/1700 | stage_b | 5939.0s] buf=20000 exp=0.995 host_exp=0.995 host99=0.960 prem=0.000 min_ind=0.987 rew=119.32 max_dist=5032.9 s95=49.7 p_loss=-39.0378 q_loss=4.9853 ent=0.514 alpha=0.0025
+[Ep 1000/1700 | stage_b | 6335.1s] buf=20000 exp=0.996 host_exp=0.996 host99=0.880 prem=0.040 min_ind=0.980 rew=116.33 max_dist=6754.7 s95=58.3 p_loss=-36.2004 q_loss=4.0426 ent=0.588 alpha=0.0025
+[Ep 1050/1700 | stage_b | 6688.8s] buf=20000 exp=0.995 host_exp=0.995 host99=0.900 prem=0.100 min_ind=0.993 rew=113.75 max_dist=4454.0 s95=51.0 p_loss=-39.8789 q_loss=11.3524 ent=0.506 alpha=0.0025
+[Ep 1100/1700 | stage_b | 7058.9s] buf=20000 exp=0.996 host_exp=0.996 host99=0.860 prem=0.020 min_ind=0.975 rew=123.16 max_dist=5657.4 s95=54.9 p_loss=-38.6623 q_loss=4.6592 ent=0.526 alpha=0.0025
+[Ep 1150/1700 | stage_b | 7385.4s] buf=20000 exp=0.995 host_exp=0.995 host99=0.900 prem=0.080 min_ind=0.986 rew=116.16 max_dist=4273.8 s95=52.8 p_loss=-39.8190 q_loss=5.5954 ent=0.490 alpha=0.0025
+[Ep 1200/1700 | stage_b | 7730.0s] buf=20000 exp=0.996 host_exp=0.996 host99=0.920 prem=0.040 min_ind=0.977 rew=121.69 max_dist=4655.2 s95=54.7 p_loss=-40.0583 q_loss=5.6063 ent=0.490 alpha=0.0025
+[Ep 1250/1700 | stage_b | 8095.0s] buf=20000 exp=0.995 host_exp=0.995 host99=0.940 prem=0.020 min_ind=0.989 rew=118.65 max_dist=4714.6 s95=54.5 p_loss=-39.6103 q_loss=6.6051 ent=0.501 alpha=0.0025
+[Ep 1300/1700 | stage_b | 8426.2s] buf=20000 exp=0.995 host_exp=0.995 host99=0.840 prem=0.140 min_ind=0.982 rew=110.36 max_dist=4128.6 s95=47.9 p_loss=-41.0739 q_loss=11.5311 ent=0.453 alpha=0.0025
+[Ep 1350/1700 | stage_b | 8784.5s] buf=20000 exp=0.996 host_exp=0.996 host99=0.940 prem=0.040 min_ind=0.987 rew=119.24 max_dist=3624.8 s95=47.4 p_loss=-41.1732 q_loss=5.4089 ent=0.469 alpha=0.0025
+[Ep 1400/1700 | stage_b | 9147.6s] buf=20000 exp=0.995 host_exp=0.995 host99=0.800 prem=0.140 min_ind=0.983 rew=114.00 max_dist=5179.7 s95=55.9 p_loss=-39.8278 q_loss=6.1275 ent=0.453 alpha=0.0025
+[Ep 1450/1700 | stage_b | 9534.4s] buf=20000 exp=0.996 host_exp=0.996 host99=0.940 prem=0.040 min_ind=0.988 rew=115.02 max_dist=4375.7 s95=48.6 p_loss=-38.8324 q_loss=4.8015 ent=0.550 alpha=0.0025
+[Ep 1500/1700 | stage_b | 9887.3s] buf=20000 exp=0.996 host_exp=0.996 host99=0.960 prem=0.000 min_ind=0.989 rew=120.34 max_dist=4747.1 s95=54.4 p_loss=-39.4902 q_loss=4.8176 ent=0.493 alpha=0.0025
+[Ep 1550/1700 | stage_b | 10258.5s] buf=20000 exp=0.995 host_exp=0.995 host99=0.820 prem=0.100 min_ind=0.992 rew=119.15 max_dist=5348.3 s95=55.8 p_loss=-37.6084 q_loss=4.2381 ent=0.502 alpha=0.0025
+[Ep 1600/1700 | stage_b | 10615.8s] buf=20000 exp=0.996 host_exp=0.996 host99=0.880 prem=0.060 min_ind=0.988 rew=115.01 max_dist=4818.8 s95=49.3 p_loss=-38.4469 q_loss=6.3228 ent=0.503 alpha=0.0025
+[Ep 1650/1700 | stage_b | 10969.3s] buf=20000 exp=0.995 host_exp=0.995 host99=0.860 prem=0.060 min_ind=0.988 rew=119.64 max_dist=4387.6 s95=48.0 p_loss=-39.7570 q_loss=5.4598 ent=0.501 alpha=0.0025
+[33m(raylet)[0m Raylet is terminated. Termination is unexpected. Possible reasons include: (1) SIGKILL by the user or system OOM killer, (2) Invalid memory access from Raylet causing SIGSEGV or SIGBUS, (3) Other termination signals. Last 20 lines of the Raylet logs:
+    [state-dump] 	ray::rpc::JobInfoGcsService.grpc_client.AddJob.OnReplyReceived - 1 total (0 active), Execution time: mean = 0.03ms, total = 0.03ms, Queueing time: mean = 0.02ms, max = 0.02ms, min = 0.02ms, total = 0.02ms
+    [state-dump] 	ray::rpc::NodeInfoGcsService.grpc_client.RegisterNode - 1 total (0 active), Execution time: mean = 1.16ms, total = 1.16ms, Queueing time: mean = 0.00ms, max = -0.00ms, min = 9223372036854.78ms, total = 0.00ms
+    [state-dump] 	ray::rpc::NodeInfoGcsService.grpc_client.GetAllNodeAddressAndLiveness.OnReplyReceived - 1 total (0 active), Execution time: mean = 0.08ms, total = 0.08ms, Queueing time: mean = 0.01ms, max = 0.01ms, min = 0.01ms, total = 0.01ms
+    [state-dump] 	ray::rpc::NodeInfoGcsService.grpc_client.RegisterNode.OnReplyReceived - 1 total (0 active), Execution time: mean = 0.18ms, total = 0.18ms, Queueing time: mean = 0.01ms, max = 0.01ms, min = 0.01ms, total = 0.01ms
+    [state-dump] 	ray::rpc::NodeInfoGcsService.grpc_client.GetAllNodeAddressAndLiveness - 1 total (0 active), Execution time: mean = 0.94ms, total = 0.94ms, Queueing time: mean = 0.00ms, max = -0.00ms, min = 9223372036854.78ms, total = 0.00ms
+    [state-dump] DebugString() time ms: 0
+    [state-dump] 
+    [state-dump] 
+    [2026-12-18 21:00:04,983 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:09,988 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:14,993 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:19,998 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:25,003 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:30,013 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:35,021 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:40,028 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:45,034 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:50,040 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:00:55,045 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+    [2026-12-18 21:01:00,050 W 1082773 1082773] (raylet) memory_monitor.cc:197: Got negative used memory for cgroup -1, setting it to zero
+
+=== STAGE B RESUME (1688..1707) START 2026-12-18T21:06:01+08:00 ===
+2026-12-18 21:06:09,472	INFO worker.py:2012 -- Started a local Ray instance.
+[36m(pid=gcs_server)[0m [2026-12-18 21:06:38,437 E 1009711 1009711] (gcs_server) gcs_server.cc:302: Failed to establish connection to the event+metrics exporter agent. Events and metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[33m(raylet)[0m [2026-12-18 21:06:39,402 E 1011361 1011361] (raylet) main.cc:975: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[2026-12-18 21:06:39,820 E 1008017 1011580] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[36m(FastRLRolloutWorker pid=1012276)[0m [2026-12-18 21:06:40,370 E 1012276 1012657] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14
+[Ep 1707/1707 | stage_b | 11521.2s] buf=7681 exp=0.995 host_exp=0.994 host99=0.950 prem=0.050 min_ind=0.968 rew=112.80 max_dist=3411.2 s95=43.5 p_loss=-42.0425 q_loss=6.6229 ent=0.446 alpha=0.0025
+[33m(raylet)[0m Task FastRLRolloutWorker.rollout failed. There are 1 retries remaining, so the task will be retried. Error: The actor is dead because it was killed by `ray.kill`.
+[33m(raylet)[0m Task FastRLRolloutWorker.rollout failed. There are 1 retries remaining, so the task will be retried. Error: The actor is dead because it was killed by `ray.kill`.[32m [repeated 6x across cluster] (Ray deduplicates logs by default. Set RAY_DEDUP_LOGS=0 to disable log deduplication, or see https://docs.ray.io/en/master/ray-observability/user-guides/configure-logging.html#log-deduplication for more options.)[0m
+[36m(FastRLRolloutWorker pid=1012295)[0m [2026-12-18 21:06:40,455 E 1012295 1013005] core_worker_process.cc:825: Failed to establish connection to the metrics exporter agent. Metrics will not be exported. Exporter agent status: RpcError: Running out of retries to initialize the metrics agent. rpc_code: 14[32m [repeated 7x across cluster][0m
+Training Summary: {'episodes': 20, 'wall_time_s': 249.48, 'init_explored_rate': 0.994501, 'final_explored_rate': 0.994501, 'init_host_explored_rate': 0.9943379999999999, 'final_host_explored_rate': 0.9943379999999999, 'final_host_99_success': 0.95, 'final_premature_closure': 0.05, 'init_min_ind_explored_rate': 0.9676609999999999, 'final_min_ind_explored_rate': 0.9676609999999999, 'init_reward': 112.80311999999999, 'final_reward': 112.80311999999999, 'init_max_travel_dist': 3411.2110000000007, 'final_max_travel_dist': 3411.2110000000007, 'checkpoint_path': 'model/fast_slow_v2/checkpoint.pth', 'log_csv_path': 'results_v2/rl_training_log.csv'}

@@ -10,7 +10,7 @@ Designed specifically for **bandwidth-limited and intermittently disconnected** 
   - *Long-range Narrowband Continuous Link*: Fixed **32-bit** strategic intent micro-packet (`robot_id` 3b | `mode` 2b [`EXPLORE`, `RENDEZVOUS`, `CLOSURE_RDV`] | `qx` 6b | `qy` 6b | `unsynced_gain_lvl` 4b | `eta_or_stall` 3b | `anomaly_flag` 3b | `known_free_lvl` 5b) with surprise-gated broadcast and DDCL stochastic-dithered quantized collaborative features $F^{co}$, resolving asynchronous community ID misalignment across robots.
 - **Cross-Scale Coupling & Fast Attention MARL (`env/graph_generator.py`, `model/attention_net.py`, `train_and_eval/reward_shaper.py`)**:
   - Extends local graph node features to **11D**: $\mathbf{h}_j = [\Delta x_j, \Delta y_j, \text{visited}_j, u_j, b_j, e_j, s_j, \mathbb{I}_{\text{RDV}}, \text{zone\_priority}_j, \text{fast\_behavior\_flag}, \text{rf\_risk}_j]$, combining macro-path guidance $b_j \in [0, 1]$, rendezvous/closure surplus utility $s_j$, local hazard/room priority and RF risk awareness, behavioral modulation, and permutation-invariant teammate features $F^{co}$.
-  - Warm-starts from the 8D Fast-Slow checkpoint (`model/fast_slow/checkpoint.pth`, itself warm-started from the pretrained 6D IR2 backbone `model/stage2/checkpoint.pth`) and lifts/trains the 11D encoder, semantic channels, and $F^{co}$ cooperative head into `model/fast_slow_v2/checkpoint_best.pth` over **1,700 episodes** (`stage_a` + `stage_b` on `ProcTHOR-10K` houses with `MockSlowPlanner` and zero LLM calls).
+  - Warm-starts from the 8D Fast-Slow checkpoint (`model/fast_slow/checkpoint.pth`, itself warm-started from the pretrained 6D IR2 backbone `model/stage2/checkpoint.pth`) and lifts/trains the 11D encoder, semantic channels, and $F^{co}$ cooperative head into `model/fast_slow_v2/checkpoint_best.pth` over **1,707 episodes** (`stage_a` + `stage_b` on `ProcTHOR-10K` houses with `MockSlowPlanner` and zero LLM calls; terminal 20-episode window `host_99_success = 0.95`, `premature_closure = 0.05`, `host_explored = 99.43%`).
 - **Distributed Asynchronous LLM Slow System & Dual-Event Reflection (`planner/llm_slow_planner.py`, `planner/reflection_manager.py`)**:
   - Supports both local `vLLM` (`Qwen2.5-7B-Instruct-AWQ` with `guided_json`) and OpenAI/DeepSeek-compatible API endpoints (`deepseek-chat` with strict `response_format={"type": "json_object"}`), `Pydantic` validation (`SlowPlanSchema` with branch forecasting, divergence diagnosis, `fast_behavior` modulation, `guidance_confidence`, and `CLOSURE_RDV`), structured Graph-to-Text JSON prompts strictly bounded within **700–1,200 tokens**, decentralized non-blocking async execution (`blocking_wait_ratio = 0.0`), and OR-Tools open-path TSP macro guidance.
   - *Event A*: $W=10$ sliding-window mutual-information proxy $\hat{I}_l \le 0.35$, target community clearance, heavy-only blockage discovery, RF blackout entry, or residual-frontier closure conditions trigger replanning.
@@ -43,7 +43,7 @@ Bandlimit_fast_slow/
 ├── train_and_eval/
 │   ├── reward_shaper.py               # Greedy NN + 2-opt expert w_t*, r_t^dev, Lipschitz rho>1.8 portal
 │   ├── train_fast_rl.py               # Ray-parallel fast-system SAC/attention MARL trainer (11D ProcTHOR)
-│   ├── eval_comm_stress.py            # 7-config x 4-regime multi-seed ProcTHOR benchmark (results_v2/)
+│   ├── eval_comm_stress.py            # 8-config (incl. dual IR2 baselines) x 4-regime ProcTHOR benchmark (results_v2/)
 │   └── visualize_results.py           # 300-DPI paper figure generator (Figs 1-4)
 ├── scripts/
 │   ├── download_procthor.py           # Dependency-free ProcTHOR-10K dataset fetcher
@@ -57,14 +57,14 @@ Bandlimit_fast_slow/
 │   ├── test_r3_llm_reflection.py      # Stage 3 live LLM, token budget [700,1200], Event A/B trace tests
 │   └── test_challenger_probes.py      # Adversarial decentralization, ProcTHOR physics, differential audit probes
 └── results_v2/
-    ├── rl_training_log.csv            # 1,700-episode zero-LLM Stage A+B ProcTHOR RL convergence log
-    ├── eval_episodes.csv              # All 840 real episodes (7 configs x 4 regimes x 30 seeds)
+    ├── rl_training_log.csv            # 1,707-episode zero-LLM Stage A+B ProcTHOR RL convergence log
+    ├── eval_episodes.csv              # All 960 real episodes (8 configs x 4 regimes x 30 seeds)
     ├── eval_summary.csv / .json       # Aggregated mean ± std, counts (X/30) & degradation rates
     ├── fig1_rl_convergence.png        # Fig 1: Fast-system 11D RL convergence & closure curves
     ├── fig2_comm_degradation.png      # Fig 2: Communication stress degradation across RF regimes
     ├── fig3_ablation_metrics.png      # Fig 3: Ablation comparison (target overlap, MB, sync pairs, dist, LLM)
-    ├── fig4_trajectories.png          # Fig 4: ProcTHOR room structure, hubs & RDV events
-    └── eval_comm_stress.log           # ProcTHOR 7 x 4 (N=30) benchmark execution log
+    ├── fig4_trajectories.png          # Fig 4: ProcTHOR room structure, hubs & RDV/closure events
+    └── eval_comm_stress.log           # ProcTHOR 8 x 4 (N=30) benchmark execution log
 ```
 
 ---
@@ -79,76 +79,84 @@ conda activate ex
 VLLM_BASE_URL=http://127.0.0.1:8000/v1 VLLM_MODEL_NAME=Qwen/Qwen2.5-7B-Instruct VLLM_GUIDED_JSON=1 pytest -v tests/
 ```
 
-### 2. Run Full 7 × 4 × 30 ProcTHOR Benchmark & Plot Figures (Local vLLM)
+### 2. Run Full 8 × 4 × 30 ProcTHOR Benchmark & Plot Figures (Local vLLM)
 ```bash
 conda activate ex
 bash scripts/start_vllm.sh
 python -m train_and_eval.eval_comm_stress \
-  --seeds 30 --done-thresh 0.99 --workers-fast 24 --workers-llm 8 \
+  --seeds 30 --base-seed 4200 --done-thresh 0.99 --workers-fast 16 --workers-llm 12 \
   --vllm-url http://127.0.0.1:8000/v1 --vllm-model Qwen/Qwen2.5-7B-Instruct \
-  --checkpoint model/fast_slow_v2/checkpoint_best.pth --output-dir results_v2
+  --checkpoint model/fast_slow_v2/checkpoint_best.pth \
+  --ir2-checkpoint model/stage2/checkpoint.pth \
+  --output-dir results_v2
 
 python -m train_and_eval.visualize_results --results-dir results_v2 --figs 1 2 3 4
 ```
 
 ---
 
-## Experimental Results (840 Real Episodes: 7 Configs × 4 Regimes × 30 Held-Out ProcTHOR-10K Houses)
+## Experimental Results (960 Real Episodes: 8 Configs × 4 Regimes × 30 Held-Out ProcTHOR-10K Houses)
 
-All metrics below are directly computed from real multi-seed execution (`greedy=True`; hard closure threshold `min_ind_explored_rate >= 0.99` with **zero RL checkpoint retraining**, i.e., `model/fast_slow_v2/checkpoint_best.pth` trained at `0.95`) using local **`vLLM` (`Qwen/Qwen2.5-7B-Instruct-AWQ`, `guided_json`)** (**`13,923 / 13,928` (`99.96%`) schema-valid live LLM calls; `2,735 / 2,737` (`99.93%`) in `Ours`; `blocking_wait_ratio = 0.00 ± 0.00` throughout**) across **30 distinct** held-out multi-room `ProcTHOR-10K` houses (`val` + `test`, `min_rooms >= 6`: fifteen `800×800` 5-robot `RELAY,SCOUT,SCOUT,HEAVY,HEAVY` houses with `max_steps=360` and fifteen `500×500` 4-robot `RELAY,SCOUT,SCOUT,HEAVY` houses with `max_steps=260`, paired 10 each with Directives A/B/C; verified to `< 1e-9` summary and `< 1e-6` showcase parity by independent differential recomputation in `tests/test_challenger_probes.py`).
+All metrics below are directly computed from real multi-seed execution (`greedy=True`; **100% Zero-GT Decentralized Host Frontier-Closure + 32-bit `RECALL`/`ACK` Termination Protocol** at target coverage threshold `0.99`, alongside non-decentralized reference `IR2 (Native)`) using local **`vLLM` (`Qwen/Qwen2.5-7B-Instruct-AWQ`, `guided_json`)** (**`29,325 / 29,333` (`99.97%`) schema-valid live LLM calls overall; `5,770 / 5,774` (`99.93%`) in `Ours`; `blocking_wait_ratio = 0.00 ± 0.00` across all 960 episodes**) across **30 distinct** held-out multi-room `ProcTHOR-10K` houses (`base_seed=4200`, `val` + `test`, `min_rooms >= 6`: fifteen `800×800` 5-robot `RELAY,SCOUT,SCOUT,HEAVY,HEAVY` houses with `max_steps=360` and fifteen `500×500` 4-robot `RELAY,SCOUT,SCOUT,HEAVY` houses with `max_steps=260`, paired 10 each with Directives A/B/C; verified to `< 1e-9` summary and `< 1e-6` showcase parity by independent differential recomputation in `tests/test_challenger_probes.py`).
 
 ### Overall Pooled 4-Regime Averages (120 Episodes per Config; 30 Houses / Regime)
 
-| 方法组 (Config) | 全员 ≥99% 达成 | 单机最低覆盖 | 任务合规率 | 最大单机路程 (px) ↓ | 团队总路程 (px) ↓ | 步数 ↓ | LLM 次数 (回退) | 目标重合率 (%) ↓ | 总通信量 (MB) ↓ | Bits / Step | 高带宽同步对步数 ↓ |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **IR2** (Physics-Matched Baseline) | 116/120 (96.7%) | 99.20% | **100.00%** | **5815.7 ± 4296.1** | **23249.3** | **74.0 ± 59.1** *(~99px步距)* | 0.0 (0) | N/A | **1.99 MB** | 319,441 | **157.5** |
-| **Heuristic-FS** (纯规则分层 + 32b 微包) | 115/120 (95.8%) | 99.19% | 99.97% | 7323.9 ± 4276.8 | 29483.1 | 158.2 ± 73.6 | 0.0 (0) | **83.1%** | 2.56 MB | **149,075** | 432.2 |
-| **Fixed-30 LLM** (固定 30 步 LLM) | 118/120 (98.3%) | 99.11% | 99.99% | 6078.6 ± 3774.3 | 24599.5 | 126.0 ± 61.6 | 22.3 (0) | 87.4% | 2.58 MB | 189,843 | 339.5 |
-| **Passive-Sync** (无主动会合 RDV) | **120/120 (100.0%)** | **99.27%** | 99.96% | 5920.3 ± 3390.2 | 24001.7 | 123.9 ± 55.8 | 23.1 (2) | 87.1% | 2.51 MB | 184,157 | 337.2 |
-| **w/o MI (Event A)** (去掉 MI 触发器) | 117/120 (97.5%) | 99.16% | 99.95% | 6029.7 ± 3460.4 | 24204.2 | 125.8 ± 57.3 | 23.2 (1) | 83.8% | **2.50 MB** | 187,621 | 334.8 |
-| **w/o Reflection (m)** (去掉反思记忆 `m`) | **120/120 (100.0%)** | 99.26% | 99.98% | 5993.4 ± 3342.6 | 24040.8 | **123.4 ± 51.5** | 24.6 (0) | 86.1% | 2.56 MB | 186,040 | 348.6 |
-| **Ours** (完整方案：MI + `m` + RDV) | 119/120 (99.2%) | 99.16% | 99.98% | 5958.8 ± 3428.1 | **23859.3** *(分层最低)* | 123.5 ± 55.5 | 22.8 (2) | **83.3%** *(LLM组最低)* | 2.51 MB | 189,128 | **326.1** *(分层最低)* |
+| 方法组 (Config) | 去中心化收敛 (`host99`) | 过早停机 (`prem`) | `HEAVY` 宿主覆盖 | 全员 ≥99% (参考) | 最大单机路程 (px) ↓ | 团队总路程 (px) ↓ | 总步数 ↓ | LLM 次数 (回退) | 目标重合率 (%) ↓ | 总通信量 (MB) | Bits / Step | 高带宽对步数 ↓ |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *`IR2 (Native)`* *(全局上帝停机参考，无自主召回)* | *0/120 (0.0%)* | *0/120* | *99.30%* | *116/120* | *5815.7 ± 4296.1* | *23249.3* | *74.0 ± 59.1* | *0.0 (0)* | *N/A* | *1.99 MB* | *319,441* | *157.5* |
+| **`IR2` (Same Recall Stop)** *(同协议去中心化召回基线)* | 39/120 (32.5%) | 4/120 | 99.54% | 113/120 | 17480.9 ± 11197.1 | 66814.1 | 231.3 ± 129.3 | 0.0 (0) | N/A | **2.02 MB** | 118,234 *(低频步拉长)* | 706.9 |
+| **`Heuristic-FS`** *(纯规则分层 + 32b 微包)* | 79/120 (65.8%) | **3/120** | 99.57% | 106/120 | 9184.4 ± 5877.1 | 38083.9 | 210.5 ± 111.4 | 0.0 (0) | **85.6%** | 2.57 MB | **115,093** | 576.8 |
+| **`Fixed-30 LLM`** *(固定 30 步 LLM)* | 99/120 (82.5%) | 4/120 | 99.64% | 91/120 | 7253.8 ± 4386.1 | 29192.9 | 170.8 ± 90.6 | **44.4 (0)** | 88.7% | 2.44 MB | 140,953 | 433.4 |
+| **`Passive-Sync`** *(无主动会合 RDV)* | 100/120 (83.3%) | 6/120 | 99.64% | 100/120 | 7189.4 ± 4688.5 | 28870.4 | 167.1 ± 93.4 | 48.1 (1) | 90.3% | 2.54 MB | 149,790 | 416.3 |
+| **`w/o MI (Event A)`** *(去掉 MI 触发器)* | 98/120 (81.7%) | 5/120 | **99.65%** | 98/120 | 7732.4 ± 5061.5 | 31357.1 | 178.3 ± 98.7 | 52.4 (3) | 88.3% | 2.51 MB | 137,544 | 472.6 |
+| **`w/o Reflection (m)`** *(去掉反思记忆 `m`)* | 101/120 (84.2%) | **3/120** | 99.64% | 102/120 | **7051.6 ± 4567.8** | **28489.9** | **165.2 ± 92.8** | 51.4 (0) | 88.3% | 2.54 MB | 150,301 | **407.8** |
+| **`Ours` (完整方案：MI + `m` + RDV)** | **103/120 (85.8%)** | 4/120 | **99.65%** | 104/120 | 7262.7 ± 4428.4 | 29282.8 | 167.3 ± 86.5 | 48.1 (4) | 89.5% | 2.55 MB | 144,188 | 422.0 |
 
-> Key empirical observations on **840** real episodes (`30` distinct held-out `ProcTHOR-10K` houses, `done_thresh = 0.99`, local `Qwen2.5-7B-Instruct-AWQ`):
-> - **全分层组最低团队总路程（`23,859.3 px`）、最少高带宽同步对步数（`326.1`）与最低 LLM 组目标重合率（`83.3%`）**：在未重训 `0.95` 权重的情况下直接拔高收口阈值至 `0.99`，**Ours** 在 `ideal` / `range_25m` / `range_12m_drop50` 均取得 **`30/30 (100.0%)`** 全员 ≥99% 达成，总达成 **`119/120 (99.2%)`**（`range_8m_blackout30` 仅 1 回合因局部策略方差超时 `max_steps`），并在所有 6 个分层组中取得最低的 **团队总路程（`23,859.3 px`）**、最少 **高带宽同步对步数（`326.1`）**、最小自适应 **LLM 调用开销（`22.8` 次/回合）** 以及所有 LLM 组中最低的 **目标重合率（`83.3%`）**。
-> - **极端间歇黑障（`range_8m_blackout30`, `N=30`）反超 `IR2` 与 `w/o MI`**：`IR2` 成功率跌至 **`27/30 (90.0%)`**、最大路程升至 `8480.2 ± 6181.2 px`（团队总路程 `35018.5 px`）；`w/o MI (Event A)` 跌至 **`28/30 (93.3%)`**（`8106.0 px` / `32367.7 px`）；而 **Ours** 维持 **`29/30 (96.7%)`** 合图，并将最大单机路程较 `IR2` 缩短 **`-8.2%`**（`7785.1` vs `8480.2 px`）、团队总路程缩短 **`-10.7%`**（`31286.5` vs `35018.5 px`），全程单步带宽较 `IR2` 降低 **`-40.8%`**（`189,128` vs `319,441 bits/step`）。
-> - **vs. `Heuristic-FS`**：**Ours** 将总达成率从 `95.8% (115/120)` 提升至 **`99.2% (119/120)`**，最大单机路程减少 **`-18.6%`**（`5958.8` vs `7323.9 px`）、团队总路程减少 **`-19.1%`**（`23859.3` vs `29483.1 px`）、步数减少 **`-21.9%`**（`123.5` vs `158.2`）、高带宽同步对步数减少 **`-24.5%`**（`326.1` vs `432.2`）。
-> - **vs. `Fixed-30 LLM` 与 `Passive-Sync`**：相比固定 30 步触发，**Ours** 将 `target_overlap_rate_pct` 从 `87.4%` 降至 **`83.3%`**（`-4.1` 个百分点）、总达成率从 `118/120` 升至 **`119/120`**、团队总路程缩短 `740.2 px`、高带宽同步对减少 `13.4`；相比去掉主动会合的 `Passive-Sync`（`120/120`），**Ours** 目标重合率更低（**`83.3%`** vs `87.1%`）、团队总路程更短（**`23859.3`** vs `24001.7 px`）、高带宽同步对更少（**`326.1`** vs `337.2`）且 LLM 调用更省（**`22.8`** vs `23.1`）。
-> - **vs. `w/o Reflection (m)`**：引入反思记忆队列 `m` 与 Event B 校准后（`w/o Reflection (m)` 为 `120/120`），**Ours** 全均最大路程更短（**`5958.8`** vs `5993.4 px`）、团队总路程更短（**`23859.3`** vs `24040.8 px`）、目标重合率更低（**`83.3%`** vs `86.1%`）、总通信量更低（**`2.51 MB`** vs `2.56 MB`）、高带宽同步对更少（**`326.1`** vs `348.6`）且 LLM 调用更省（**`22.8`** vs `24.6`）。
-> - **Fig 4 Showcase (`range_12m_drop50`, `procthor/val/val_00002`, Dir-B)**: **Ours** completes full closure (`100%` compliance, `99.5%` union / `99.2%` `min_ind`, `241` steps, `13,585 px`, `68.0%` target overlap, **`106,955` bits/step**, `3.09 MB`, `130` high-BW pair-steps, `42` LLM calls / `0` fallbacks, `21` RDV switches) vs **IR2** (`100%` compliance, `99.2%` union / `99.1%` `min_ind`, `95` steps, `8,249 px`, **`264,470` bits/step** [`-59.6%` higher bandwidth/step in Ours], `3.00 MB`, `147` high-BW pair-steps).
+> Key empirical observations on **960** real episodes (`30` distinct held-out `ProcTHOR-10K` houses, Zero-GT decentralized `0.99` host-closure + 32-bit `RECALL`/`ACK` recall, local `Qwen2.5-7B-Instruct-AWQ`):
+> - **去中心化自主收敛总榜第一（`103/120 = 85.8%`）**：在零上帝视角的真实去中心化召回协议下，**`Ours`** 取得全场最高的 `host_99_success`（**`103/120`**, `premature_closure = 4/120`, `host_explored = 99.65%`, `team_union = 99.66%`），并在全部 LLM 组中拥有最短的召回传播耗时（`recall_propagation_steps = 11.6 ± 22.5` vs `Fixed-30 LLM` `13.7` / `Passive-Sync` `13.8` / `w/o MI` `13.8` / `w/o Reflection` `12.4`）。
+> - **对比同协议基线 `IR2` (Same Recall Stop)**：当剥离上帝视角全局合图判定后，`IR2` 即使启用相同召回通信与枢纽巡逻逻辑，其去中心化收敛率也骤降至 **`39/120 (32.5%)`**、最大单机路程暴涨至 **`17,480.9 px`**；**`Ours`** 将收敛率提升 **`+53.3` 个百分点**（**`103/120`** vs `39/120`）、将最大单机路程缩短 **`-58.5%`**（`7,262.7` vs `17,480.9 px`）、团队总路程缩短 **`-56.2%`**（`29,282.8` vs `66,814.1 px`）、回合总步数缩短 **`-27.7%`**（`167.3` vs `231.3`）。
+> - **极端间歇黑障（`range_8m_blackout30`, `N=30`）全面领跑全组**：在通信退化最严酷的 8m + 30步黑障档位下，其余方案收敛率与路程明显劣化，而 **`Ours`** 保持零掉点 **`26/30 (86.7%)`**（同组 `ideal` 也为 `26/30`），显著优于 `w/o MI`（`24/30`, `80.0%`）、`Passive-Sync`（`23/30`, `76.7%`）、`w/o Reflection`（`23/30`, `76.7%`）、`Fixed-30 LLM`（`20/30`, `66.7%`）、`Heuristic-FS`（`17/30`, `56.7%`）与 `IR2`（`11/30`, `36.7%`），并在所有去中心化配置中取得**最短最大单机路程（`8,282.4 px`）**、**最少步数（`197.2`）**、**最少高带宽对步数（`107.4`）**及 LLM 组中**最少调用次数（`55.3` 次，比 `w/o Reflection` 节省 `17.1%`）**。
+> - **vs. `Heuristic-FS`**：**`Ours`** 将去中心化收敛率提升 **`+20.0` 个百分点**（`103/120` vs `79/120`），最大单机路程缩短 **`-20.9%`**（`7,262.7` vs `9,184.4 px`），团队总路程缩短 **`-23.1%`**（`29,282.8` vs `38,083.9 px`），高带宽同步对步数减少 **`-26.8%`**（`422.0` vs `576.8`）。
+> - **Fig 4 Showcase (`range_12m_drop50`, `procthor/test/test_00010 | Dir-A`)**：**`Ours`** 完成完整去中心化闭环与召回（`Union: 99.8%` / `Host: 99.8%` / `Comp: 100%`, `184 + 22 = 206` steps, **`9,850 px`** max dist, `41,428 px` team dist, `3.05` overlap, `1` RDV switch, `1` Closure RDV, `74` LLM calls / `0` fallbacks）vs **`IR2` (Same Recall)** 超时未收敛（`Union: 99.8%` / `Host: 99.8%`, timeout at `360` steps, `0` recall propagation, **`33,117 px`** max dist [`3.36x`], `129,764 px` team dist, `3.38` overlap）。
 
 ### Per-Regime Summary Table (Mean ± Std, `N=30` Houses per Cell)
 
-| Config | Comm Regime | 全员 ≥99% | Min Indiv. Rate | Max Travel Dist (px) | 团队总路程 (px) | Steps | LLM Calls | 目标重合率 | 总通信量 | 高带宽对步数 | Bits / Step |
+> Italicized `IR2 (Native)` serves as a non-decentralized global-stop reference; **bold** marks the best result among the 7 decentralized configurations within each regime.
+
+| Config | Comm Regime | `host99` (`prem`) | Min Indiv. Rate | Max Travel Dist (px) | 团队总路程 (px) | Steps | LLM Calls | Overlap Ratio | 总通信量 | 高带宽对步数 | Bits / Step |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **IR2** | `ideal` | 30/30 (100.0%) | 99.21 ± 0.18% | 3457.2 ± 1246.3 | 13333.6 | 36.4 ± 9.9 | 0.0 | N/A | 3.40 MB | 305.9 | 725,900 |
-| **IR2** | `range_25m` | 30/30 (100.0%) | 99.27 ± 0.17% | 4580.5 ± 1888.8 | 18006.9 | 50.2 ± 16.4 | 0.0 | N/A | 1.98 MB | 118.2 | 319,435 |
-| **IR2** | `range_12m_drop50` | 29/30 (96.7%) | 99.24 ± 0.21% | 6744.8 ± 4103.5 | 26638.2 | 86.8 ± 51.6 | 0.0 | N/A | 1.45 MB | 107.9 | 149,021 |
-| **IR2** | `range_8m_blackout30` | 27/30 (90.0%) | 99.10 ± 0.45% | 8480.2 ± 6181.2 | 35018.5 | 122.9 ± 81.4 | 0.0 | N/A | 1.13 MB | 97.9 | 83,409 |
-| **Heuristic-FS** | `ideal` | 29/30 (96.7%) | 99.11 ± 0.10% | 5819.1 ± 3960.4 | 23763.4 | 124.3 ± 67.8 | 0.0 | 85.4% | 3.54 MB | 1073.8 | 246,805 |
-| **Heuristic-FS** | `range_25m` | 30/30 (100.0%) | 99.21 ± 0.19% | 6496.6 ± 3561.4 | 26057.9 | 136.4 ± 57.3 | 0.0 | 82.3% | 2.67 MB | 308.1 | 165,663 |
-| **Heuristic-FS** | `range_12m_drop50` | 28/30 (93.3%) | 99.18 ± 0.27% | 7667.8 ± 4299.0 | 30717.8 | 167.0 ± 70.4 | 0.0 | 82.9% | 2.19 MB | 202.2 | 109,126 |
-| **Heuristic-FS** | `range_8m_blackout30` | 28/30 (93.3%) | 99.26 ± 0.30% | 9312.2 ± 4576.4 | 37393.3 | 205.3 ± 72.9 | 0.0 | 81.9% | 1.84 MB | 144.5 | 74,707 |
-| **Fixed-30 LLM** | `ideal` | 30/30 (100.0%) | 99.18 ± 0.17% | 4152.1 ± 1691.3 | 16655.4 | 88.3 ± 27.1 | 16.3 | 87.7% | 3.55 MB | 734.8 | 330,266 |
-| **Fixed-30 LLM** | `range_25m` | 30/30 (100.0%) | 99.29 ± 0.25% | 5480.6 ± 3107.5 | 22363.8 | 110.9 ± 46.2 | 19.5 | 85.3% | 2.88 MB | 305.1 | 210,725 |
-| **Fixed-30 LLM** | `range_12m_drop50` | 29/30 (96.7%) | 99.27 ± 0.42% | 6837.2 ± 4301.4 | 27421.6 | 137.7 ± 65.1 | 23.5 | 89.7% | 2.19 MB | 188.6 | 131,958 |
-| **Fixed-30 LLM** | `range_8m_blackout30` | 29/30 (96.7%) | 98.70 ± 3.49% | 7844.2 ± 4405.1 | 31957.2 | 167.0 ± 69.9 | 29.7 | 87.0% | 1.69 MB | 129.5 | 86,425 |
-| **Passive-Sync** | `ideal` | 30/30 (100.0%) | 99.14 ± 0.12% | 4293.1 ± 1866.5 | 17342.5 | 88.0 ± 24.3 | 20.4 | 86.6% | 3.53 MB | 743.3 | 315,807 |
-| **Passive-Sync** | `range_25m` | 30/30 (100.0%) | 99.27 ± 0.26% | 5388.4 ± 2728.4 | 21918.2 | 112.3 ± 45.1 | 20.0 | 88.7% | 2.71 MB | 291.8 | 205,521 |
-| **Passive-Sync** | `range_12m_drop50` | 30/30 (100.0%) | 99.31 ± 0.27% | 6316.3 ± 3193.7 | 25588.7 | 132.6 ± 45.9 | 22.4 | 84.6% | 2.20 MB | 184.1 | 132,938 |
-| **Passive-Sync** | `range_8m_blackout30` | 30/30 (100.0%) | 99.38 ± 0.28% | 7683.3 ± 4430.1 | 31157.3 | 162.7 ± 70.2 | 29.8 | 88.5% | 1.61 MB | 129.5 | 82,361 |
-| **w/o MI (Event A)** | `ideal` | 30/30 (100.0%) | 99.12 ± 0.13% | 4063.1 ± 1660.9 | 16136.7 | 83.6 ± 21.6 | 19.2 | 85.9% | 3.56 MB | 700.6 | 339,200 |
-| **w/o MI (Event A)** | `range_25m` | 29/30 (96.7%) | 99.24 ± 0.20% | 5599.4 ± 2935.3 | 22612.4 | 114.2 ± 49.2 | 19.2 | 86.8% | 2.69 MB | 305.6 | 200,056 |
-| **w/o MI (Event A)** | `range_12m_drop50` | 30/30 (100.0%) | 99.34 ± 0.24% | 6350.2 ± 3078.3 | 25700.3 | 134.1 ± 44.4 | 23.2 | 82.5% | 2.14 MB | 210.8 | 131,379 |
-| **w/o MI (Event A)** | `range_8m_blackout30` | 28/30 (93.3%) | 98.95 ± 2.02% | 8106.0 ± 4418.9 | 32367.7 | 171.5 ± 66.3 | 31.3 | 80.1% | 1.63 MB | 122.3 | 79,850 |
-| **w/o Reflection (m)** | `ideal` | 30/30 (100.0%) | 99.14 ± 0.13% | 4353.6 ± 1838.6 | 17217.5 | 90.3 ± 26.1 | 20.4 | 85.9% | 3.55 MB | 751.2 | 323,993 |
-| **w/o Reflection (m)** | `range_25m` | 30/30 (100.0%) | 99.34 ± 0.24% | 5648.7 ± 2490.5 | 22639.4 | 115.1 ± 37.9 | 21.1 | 88.2% | 2.82 MB | 327.8 | 202,231 |
-| **w/o Reflection (m)** | `range_12m_drop50` | 30/30 (100.0%) | 99.30 ± 0.28% | 7014.7 ± 4093.7 | 28334.5 | 142.0 ± 59.1 | 28.1 | 88.3% | 2.19 MB | 191.1 | 124,576 |
-| **w/o Reflection (m)** | `range_8m_blackout30` | 30/30 (100.0%) | 99.26 ± 0.21% | 6956.6 ± 3816.1 | 27971.6 | 146.1 ± 56.4 | 28.9 | 82.0% | 1.69 MB | 124.4 | 93,359 |
-| **Ours** | `ideal` | **30/30 (100.0%)** | 99.12 ± 0.11% | 4191.6 ± 1862.9 | 16461.4 | 84.7 ± 25.4 | 19.4 | 86.3% | 3.53 MB | 710.5 | 338,646 |
-| **Ours** | `range_25m` | **30/30 (100.0%)** | 99.21 ± 0.21% | **5182.3 ± 2401.7** | **20804.5** | **106.0 ± 35.0** | **18.6** | 84.6% | 2.79 MB | 296.5 | 212,854 |
-| **Ours** | `range_12m_drop50` | **30/30 (100.0%)** | 99.32 ± 0.24% | 6676.2 ± 3349.3 | 26884.7 | 139.6 ± 48.8 | 22.7 | **81.7%** | **2.06 MB** | **180.5** | 122,032 |
-| **Ours** | `range_8m_blackout30` | 29/30 (96.7%) | 98.98 ± 2.05% | 7785.1 ± 4464.4 | 31286.5 | 163.7 ± 67.7 | 30.5 | 80.8% | 1.64 MB | **116.9** | 82,981 |
+| *`IR2 (Native)`* | *`ideal`* | *0/30 (0)* | *99.21 ± 0.18%* | *3457.2 ± 1246.3* | *13333.6* | *36.4 ± 9.9* | *0.0* | *1.92 ± 0.32* | *3.40 MB* | *305.9* | *725,900* |
+| *`IR2 (Native)`* | *`range_25m`* | *0/30 (0)* | *99.27 ± 0.17%* | *4580.5 ± 1888.8* | *18006.9* | *50.2 ± 16.4* | *0.0* | *2.29 ± 0.30* | *1.98 MB* | *118.2* | *319,435* |
+| *`IR2 (Native)`* | *`range_12m_drop50`* | *0/30 (0)* | *99.24 ± 0.21%* | *6744.8 ± 4103.5* | *26638.2* | *86.8 ± 51.6* | *0.0* | *2.54 ± 0.30* | *1.45 MB* | *107.9* | *149,021* |
+| *`IR2 (Native)`* | *`range_8m_blackout30`* | *0/30 (0)* | *99.10 ± 0.45%* | *8480.2 ± 6181.2* | *35018.5* | *122.9 ± 81.4* | *0.0* | *2.74 ± 0.35* | *1.13 MB* | *97.9* | *83,409* |
+| **`IR2` (Recall)** | `ideal` | 12/30 (0) | 99.58 ± 0.23% | 16542.3 ± 12078.0 | 62455.6 | 209.2 ± 144.9 | 0.0 | 2.25 ± 0.30 | **3.46 MB** | 1815.0 | 249,305 |
+| **`IR2` (Recall)** | `range_25m` | 8/30 (2) | 99.32 ± 1.33% | 18003.1 ± 12263.3 | 69020.4 | 231.6 ± 140.6 | 0.0 | 2.52 ± 0.32 | **2.01 MB** | 596.5 | **116,660** |
+| **`IR2` (Recall)** | `range_12m_drop50` | 8/30 (1) | **99.51 ± 0.33%** | 18516.2 ± 10733.1 | 68998.1 | 243.9 ± 117.6 | 0.0 | 2.68 ± 0.32 | **1.47 MB** | 262.2 | **62,653** |
+| **`IR2` (Recall)** | `range_8m_blackout30` | 11/30 (1) | 99.23 ± 1.21% | 16862.1 ± 10015.2 | 66782.4 | 240.4 ± 115.3 | 0.0 | 2.83 ± 0.34 | **1.15 MB** | 153.9 | **44,317** |
+| **`Heuristic-FS`** | `ideal` | 23/30 (1) | 99.54 ± 0.32% | 7592.7 ± 5622.2 | 31925.5 | 171.2 ± 108.5 | 0.0 | 2.39 ± 0.37 | 3.58 MB | 1511.9 | **190,583** |
+| **`Heuristic-FS`** | `range_25m` | 20/30 (2) | 99.31 ± 0.51% | 8475.5 ± 5981.4 | 35564.4 | 187.3 ± 114.2 | 0.0 | **2.46 ± 0.43** | 2.81 MB | 367.3 | 134,402 |
+| **`Heuristic-FS`** | `range_12m_drop50` | 19/30 (0) | 98.05 ± 5.41% | 10134.2 ± 6098.4 | 41577.3 | 231.7 ± 109.7 | 0.0 | 2.69 ± 0.39 | 2.14 MB | 260.7 | 78,479 |
+| **`Heuristic-FS`** | `range_8m_blackout30` | 17/30 (0) | 97.69 ± 5.65% | 10535.1 ± 5585.6 | 43268.5 | 251.7 ± 98.4 | 0.0 | **2.77 ± 0.42** | 1.75 MB | 167.3 | 56,909 |
+| **`Fixed-30 LLM`** | `ideal` | 24/30 (2) | 99.57 ± 0.36% | 5645.0 ± 4458.5 | 23282.4 | 128.9 ± 92.8 | 41.2 | **2.15 ± 0.45** | 3.59 MB | 1115.1 | 265,051 |
+| **`Fixed-30 LLM`** | `range_25m` | **29/30 (1)** | 96.04 ± 8.05% | 6845.5 ± 3284.8 | 27550.4 | 152.8 ± 61.2 | **35.2** | 2.57 ± 0.44 | 2.68 MB | 330.9 | 146,108 |
+| **`Fixed-30 LLM`** | `range_12m_drop50` | **26/30 (1)** | 95.25 ± 7.81% | **7186.5 ± 3680.5** | **29079.7** | **176.4 ± 76.3** | **41.9** | 2.68 ± 0.40 | 1.99 MB | **162.6** | 96,986 |
+| **`Fixed-30 LLM`** | `range_8m_blackout30` | 20/30 (0) | 97.90 ± 4.83% | 9338.3 ± 5232.3 | 36859.3 | 225.1 ± 101.2 | 59.3 | 2.91 ± 0.42 | 1.49 MB | 125.2 | 55,668 |
+| **`Passive-Sync`** | `ideal` | 24/30 (3) | 99.56 ± 0.33% | 5572.9 ± 4073.3 | 22558.5 | 125.9 ± 82.7 | 41.2 | 2.18 ± 0.49 | 3.60 MB | 1069.9 | 269,414 |
+| **`Passive-Sync`** | `range_25m` | 28/30 (1) | 99.39 ± 0.57% | 6651.3 ± 4370.4 | 27199.9 | 146.4 ± 77.8 | 40.2 | 2.53 ± 0.42 | 2.87 MB | 319.2 | 165,217 |
+| **`Passive-Sync`** | `range_12m_drop50` | 25/30 (1) | 98.35 ± 4.43% | 7704.9 ± 4714.1 | 30643.8 | 181.8 ± 93.1 | 50.8 | 2.70 ± 0.38 | 2.14 MB | 163.8 | 105,053 |
+| **`Passive-Sync`** | `range_8m_blackout30` | 23/30 (1) | 98.53 ± 2.87% | 8828.5 ± 5121.4 | 35079.2 | 214.2 ± 97.8 | 60.2 | 2.89 ± 0.42 | 1.54 MB | 112.5 | 59,475 |
+| **`w/o MI (Event A)`** | `ideal` | 23/30 (3) | 99.57 ± 0.35% | 6505.4 ± 4956.5 | 26503.2 | 149.3 ± 103.6 | 49.8 | 2.22 ± 0.43 | 3.59 MB | 1291.1 | 239,122 |
+| **`w/o MI (Event A)`** | `range_25m` | 25/30 (1) | **99.51 ± 0.46%** | 7545.7 ± 5199.1 | 30818.0 | 165.1 ± 95.6 | 47.9 | 2.60 ± 0.47 | 2.82 MB | 317.7 | 156,280 |
+| **`w/o MI (Event A)`** | `range_12m_drop50` | **26/30 (1)** | 98.20 ± 3.68% | 7771.4 ± 4563.2 | 31564.9 | 182.8 ± 87.3 | 51.7 | 2.68 ± 0.43 | 2.00 MB | 166.4 | 93,879 |
+| **`w/o MI (Event A)`** | `range_8m_blackout30` | 24/30 (0) | 98.34 ± 3.42% | 9107.1 ± 5399.7 | 36542.4 | 215.9 ± 99.6 | 60.1 | 2.86 ± 0.51 | 1.61 MB | 115.2 | 60,896 |
+| **`w/o Reflection (m)`** | `ideal` | **27/30 (1)** | **99.64 ± 0.24%** | **5446.6 ± 3659.5** | **21944.1** | **123.2 ± 73.3** | **39.5** | 2.17 ± 0.37 | 3.62 MB | **1040.7** | 269,260 |
+| **`w/o Reflection (m)`** | `range_25m` | 26/30 (2) | 96.74 ± 5.73% | **6168.3 ± 4053.3** | **25744.6** | **139.6 ± 80.1** | 43.1 | 2.49 ± 0.45 | 2.74 MB | **291.5** | 162,562 |
+| **`w/o Reflection (m)`** | `range_12m_drop50` | 25/30 (0) | 98.80 ± 2.89% | 7768.5 ± 4528.1 | 31332.9 | 186.1 ± 91.5 | 56.4 | **2.66 ± 0.45** | 2.09 MB | 175.1 | 102,092 |
+| **`w/o Reflection (m)`** | `range_8m_blackout30` | 23/30 (0) | **99.36 ± 0.79%** | 8823.1 ± 5295.7 | 34938.0 | 211.7 ± 100.0 | 66.7 | 2.79 ± 0.42 | 1.71 MB | 123.7 | 67,292 |
+| **`Ours`** | `ideal` | 26/30 (1) | 99.62 ± 0.27% | 5755.8 ± 3005.7 | 22877.9 | 132.6 ± 68.4 | 41.0 | 2.21 ± 0.43 | 3.60 MB | 1085.1 | 251,262 |
+| **`Ours`** | `range_25m` | 26/30 (1) | 97.79 ± 6.30% | 7218.9 ± 5307.2 | 29900.1 | 156.5 ± 96.2 | 44.8 | 2.53 ± 0.52 | 2.76 MB | 319.3 | 158,109 |
+| **`Ours`** | `range_12m_drop50` | 25/30 (1) | 99.10 ± 1.74% | 7793.5 ± 4166.3 | 31387.8 | 183.0 ± 80.3 | 51.3 | 2.70 ± 0.40 | 2.19 MB | 176.1 | 101,054 |
+| **`Ours`** | `range_8m_blackout30` | **26/30 (1)** | 98.65 ± 3.04% | **8282.4 ± 4711.1** | **32965.4** | **197.2 ± 88.3** | **55.3** | 2.84 ± 0.38 | 1.64 MB | **107.4** | 66,327 |
 
 ### Figures
 
