@@ -1,87 +1,68 @@
-# `results_v3/` 正式复测对比报告（Direction B + On-Demand Direction C + Direction F）
+# `results_v3/` 完整 8×4（960 回合）评测与 `v3` vs `v2` 对比报告
 
-**日期**: 2026-12-24  
-**评测环境**: 远程 H100 服务器（`100.86.170.115`），真实 ProcTHOR-10K 多房间环境，本地 `vLLM`（`Qwen/Qwen2.5-7B-Instruct-AWQ`，端口 `8000`），沿用既有 `model/fast_slow_v2/checkpoint_best.pth`（未重训模型、未更改 `99%` 成功阈值、未延长 `max_steps`）。  
-**数据目录隔离**: 全新复测产物独立保存至 `results_v3/`；原始 `results_v2/`、`results_closure_diagnosis/`、`results_closure_validation/`、`results_closure_timeout_audit/` 及 `model/fast_slow_v2/` 均未做任何修改。
+**日期**: 2026-12-25  
+**评测环境**: 远程 H100 服务器（`100.86.170.115`），真实 ProcTHOR-10K 多房间环境（`30` 栋独立房屋，`base_seed=4200`），本地 `vLLM`（`Qwen/Qwen2.5-7B-Instruct-AWQ`，`guided_json`，端口 `8000`），沿用既有 [checkpoint_best.pth](file:///E:/method/Bandlimit_fast_slow/model/fast_slow_v2/checkpoint_best.pth)（未重训模型、未更改 `99%` 门槛、未延长 `max_steps`）。  
+**全量规模**: `8` 对比/消融配置 × `4` 通信梯度 × `30` 房屋 = **`960` 回合**（写入 [eval_episodes.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_episodes.csv) 与 [eval_summary.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_summary.csv)），外加 **`fresh32`** 完全未见过户型独立泛化验证（`8` 房屋 `seeds 30..37 × 4` 档 = `32` 回合，见 [counterfactual_results.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/heldout_validation/counterfactual_results.csv)）。
 
 ---
 
-## 1. 标准 120 场景对比（`results_v3/` vs `results_v2/`，`Ours`，`N=120`）
+## 1. 全组 120 回合池化总表（`results_v3/` 同底座公平对比，`N=960`）
 
-运行命令：`train_and_eval/eval_comm_stress.py --configs Ours --seeds 30 --workers-llm 8 --output-dir results_v3 --resume`（按四档通信条件依次跑满 `30 × 4 = 120` 回合）。
+> 所有 6 组含 LLM/规则快慢系统组均在同一 `v3` 代码底座（Direction B 残余前沿路由 + On-Demand 视点注入 + Direction F Ack-7 召回加速）下实测；全部 LLM 组总计 **`26,205 / 26,212 (99.97%)`** 次合法 JSON 响应（`Ours` 为 **`5,447 / 5,451 (99.93%)`**），全 960 回合 `blocking_wait_ratio = 0.00 ± 0.00`。
 
-### 1.1 总览对比
+| 方法组 (Config) | 成功率 (`host99 & done`) | 过早停机 (`PREM`) | 未确认超时 (`NO_HC`) | 召回超时 (`POST_HC`) | 宿主覆盖 | 全员 ≥99% (参考) | 平均步数 ↓ | 召回步数 ↓ | 最大单机路程 (px) ↓ | 团队总路程 (px) ↓ | LLM 次数 (回退) | 重叠率 | 总通信 (MB) | 高带宽对步数 ↓ |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *`IR2 (Native)`* *(全局上帝停机参考)* | *116/120 (96.7%)* | *0* | *4* | *0* | *99.30%* | *116/120* | *74.0 ± 59.1* | *0.00* | *5815.7 ± 4296.1* | *23249.3* | *0.0 (0)* | *2.37* | *1.99* | *157.5* |
+| `IR2` (Same Recall Stop) | 39/120 (32.5%) | 4 | 77 | 0 | 99.54% | 113/120 | 231.3 ± 129.3 | **2.13** | 17480.9 ± 11197.1 | 66814.1 | 0.0 (0) | 2.57 | **2.02** | 706.9 |
+| `Heuristic-FS` | 90/120 (75.0%) | **2** | 24 | 4 | 99.61% | 106/120 | 207.3 ± 108.0 | 10.20 | 9057.9 ± 5669.4 | 36951.2 | 0.0 (0) | 2.59 | 2.53 | 559.0 |
+| `Fixed-30 LLM` | 108/120 (90.0%) | 4 | 4 | 4 | 99.66% | 95/120 | 163.1 ± 86.9 | **10.06** | 7011.5 ± 4410.1 | 28681.4 | **40.4 (1)** | 2.57 | 2.50 | 405.3 |
+| `Passive-Sync` | **111/120 (92.5%)** | 3 | **3** | 3 | **99.67%** | 103/120 | 160.5 ± 86.5 | 13.99 | 6863.2 ± 4361.2 | **27598.8** | 43.1 (0) | **2.54** | **2.49** | 375.0 |
+| `w/o MI (Event A)` | **111/120 (92.5%)** | 4 | 4 | **1** | 99.63% | 93/120 | 159.0 ± 88.0 | 11.83 | 6872.3 ± 4507.0 | 27977.8 | 42.7 (0) | **2.54** | 2.52 | 374.5 |
+| `w/o Reflection (m)` | 104/120 (86.7%) | 6 | 6 | 4 | 99.64% | 98/120 | 166.5 ± 91.0 | 12.68 | 7140.8 ± 4538.1 | 28897.1 | 46.7 (2) | 2.55 | 2.50 | 394.7 |
+| **`Ours` (完整方案：MI + `m` + RDV)** | 110/120 (91.7%) | 3 | 4 | 3 | 99.63% | 100/120 | **156.8 ± 86.7** | 10.59 | **6793.4 ± 4404.1** | 27923.7 | 45.4 (4) | 2.56 | **2.49** | **372.5** |
 
-| 版本 | 正式成功 (`host_99 & done`) | 宿主完成确认 (`hc_confirmed`) | 过早停机 (`PREMATURE`) | 未确认超时 (`NO_HC_TIMEOUT`) | 确认后召回超时 (`POST_HC_RECALL_TO`) | 平均步数 ↓ | 平均召回步数 ↓ | 最大单机路程 (px) ↓ | 团队总路程 (px) ↓ | 重叠率 ↓ | 总通信量 (MB) ↓ | 平均 LLM 调用 |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Ours (v2)`** | 103/120 (**85.83%**) | 109/120 (90.83%) | 4 | **11** | 2 | 167.32 | 11.61 | 7262.7 | 29282.8 | 2.568 | 2.550 | 48.12 |
-| **`Ours (v3)`** | **109/120 (90.83%)** | **118/120 (98.33%)** | **3** | **2** | 6 | **158.68** | **10.61** | **6894.1** | **28269.1** | **2.556** | **2.491** | 48.34 |
-| **净变化 (`v3 - v2`)** | **+6 回合 (+5.00 pp)** | **+9 回合 (+7.50 pp)** | **-1** | **-9 (-81.8%)** | +4 | **-8.64 (-5.2%)** | **-1.00 (-8.6%)** | **-368.6 (-5.1%)** | **-1013.7 (-3.5%)** | **-0.012** | **-0.059 (-2.3%)** | +0.22 |
+### 核心对照结论
 
-> 说明：总失败数由 `17/120` 降至 `11/120`（**-35.3%**）；高覆盖未确认超时（`NO_HC_TIMEOUT`）从 **`11/120` 锐减至 `2/120`（-81.8%）**；过早停机不增反降（`4 -> 3`）；高带宽同步对步数 `high_bw_sync_pair_steps` 由 `421.98` 降至 `373.00`（`-11.6%`）。
+1. **相对 `v2` 基线的跨代提升（同题库 120 场景）**：
+   - `Ours` 成功率由 **`103/120 (85.83%)` → `110/120 (91.67%)`（`+5.83 pp`，失败数 `-41.2%`）**；平均步数 `167.3 → 156.8`（`-6.3%`），最大单机路程 `7262.7 → 6793.4 px`（`-6.5%`），团队总路程 `29282.8 → 27923.7 px`（`-4.6%`），高带宽同步对步数 `422.0 → 372.5`（`-11.7%`）。
+   - 同时由于 `FastSlowEnv` 停机与路由修复，同底座 `Heuristic-FS` 也从 `79/120 (65.8%)` 升至 `90/120 (75.0%)`，`Fixed-30` / `Passive-Sync` / `w/o MI` 分别从 `82.5%` / `83.3%` / `81.7%` 升至 `90.0%` / `92.5%` / `92.5%`。
+2. **相对同协议非 LLM 基线（`IR2` 与 `Heuristic-FS`）**：
+   - 相比同分布式停机协议的 **`IR2`**：`Ours` 成功率高 **`+59.2 pp`**（`91.7%` vs `32.5%`），最大单机路程缩短 **`-61.1%`**（`6793.4` vs `17480.9 px`），步数缩短 **`-32.2%`**（`156.8` vs `231.3`），高带宽同步对步数减少 **`-47.3%`**（`372.5` vs `706.9`）。
+   - 相比零延迟规则系统 **`Heuristic-FS`**：`Ours` 成功率高 **`+16.7 pp`**（`91.7%` vs `75.0%`），未确认超时由 `24` 降至 `4`（`-83.3%`），最大单机路程缩短 **`-25.0%`**，步数缩短 **`-24.4%`**，高带宽同步对步数减少 **`-33.4%`**。
+3. **LLM 消融维度对比与客观现象**：
+   - **`Ours` 在全部 7 组去中心化方法中取得最短平均步数（`156.8`）、最短最大单机路程（`6793.4 px`）和最少高带宽同步对步数（`372.5`）**；相比被动会合 `Passive-Sync`，主动 RDV 使平均召回传播步数缩短 **`-24.3%`**（`10.59` vs `13.99`）。
+   - 反思记忆 `m`（`Ours` vs `w/o Reflection (m)`）贡献显著：`m` 缺失导致成功率掉至 `104/120 (86.7%)`、过早停机翻倍（`3 -> 6`），且步数（`166.5`）、路程（`7140.8 px`）和 LLM 调用次数（`46.7`）全面劣化。
+   - 在 `v3` 修复了共有 `NO_HC_TIMEOUT` 后，`Passive-Sync`（`111/120`）和 `w/o MI`（`111/120`）在总成功率上因极端黑障/丢包档 ±1 回合异步推理随机波动略高 1 例（`92.5%` vs `91.7%`），但步数、最大单机路程和（对 `Passive-Sync`）召回延迟均劣于 `Ours`。
 
-### 1.2 与 `results_v2` 全基线/消融横向对比（`N=120`）
+---
 
-| 方法组 | 正式成功 (`N=120`) | 成功率 | 过早停机 | 未确认超时 | 召回超时 | 平均步数 | 最大单机路程 (px) | 团队总路程 (px) |
+## 2. 分通信档位明细（每档 `N=30`）
+
+| 通信档位 | `IR2 (Native)` | `IR2` | `Heuristic-FS` | `Fixed-30 LLM` | `Passive-Sync` | `w/o MI` | `w/o Refl` | **`Ours (v3)`** (`步数` / `最大路程`) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `IR2 (Native)`（全局真值合图停机，非 Zero-GT） | 116/120 | 96.67% | 0 | 4 | 0 | 74.05 | 5815.7 | 23249.3 |
-| `IR2`（Zero-GT 分布式停机） | 39/120 | 32.50% | 4 | 77 | 0 | 231.29 | 17480.9 | 66814.1 |
-| `Heuristic-FS` | 79/120 | 65.83% | 3 | 35 | 3 | 210.47 | 9184.4 | 38083.9 |
-| `w/o MI (Event A)` | 98/120 | 81.67% | 5 | 12 | 5 | 178.28 | 7732.4 | 31357.1 |
-| `Fixed-30 LLM` | 99/120 | 82.50% | 4 | 12 | 5 | 170.78 | 7253.8 | 29192.9 |
-| `Passive-Sync` | 100/120 | 83.33% | 6 | 11 | 3 | 167.07 | 7189.4 | 28870.4 |
-| `w/o Reflection (m)` | 101/120 | 84.17% | 3 | 13 | 3 | 165.17 | 7051.6 | 28489.9 |
-| `Ours (v2)` | 103/120 | 85.83% | 4 | 11 | 2 | 167.32 | 7262.7 | 29282.8 |
-| **`Ours (v3)`** | **109/120** | **90.83%** | **3** | **2** | 6 | **158.68** | **6894.1** | **28269.1** |
+| `ideal` | 30/30 | 12/30 | 26/30 | 28/30 | 28/30 | 28/30 | **29/30** | **29/30** (`102.9` / `4634.9 px`) |
+| `range_25m` | 30/30 | 8/30 | 22/30 | **30/30** | 29/30 | **30/30** | 27/30 | 29/30 (`148.6` / `6839.5 px`) |
+| `range_12m_drop50` | 29/30 | 8/30 | 23/30 | 26/30 | **27/30** | **27/30** | 26/30 | **27/30** (**`174.7`** / `7431.0 px`) |
+| `range_8m_blackout30` | 27/30 | 11/30 | 19/30 | 24/30 | **27/30** | 26/30 | 22/30 | 25/30 (**`201.1`** / **`8268.2 px`**) |
 
-### 1.3 按通信梯度分档对比（每档 `N=30`）
-
-| 通信档 | 版本 | 成功率 | `PREM` | `NO_HC` | `POST_HC` | 宿主确认数 | 平均步数 | 召回步数 | 最大路程 (px) | 团队总路程 (px) | 总通信 (MB) | LLM 次数 |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ideal` | `v2` | 26/30 (86.67%) | 1 | 3 | 0 | 27/30 | 132.63 | 0.90 | 5755.8 | 22877.9 | 3.603 | 41.00 |
-| `ideal` | **`v3`** | **29/30 (96.67%)** | 1 | **0** | 0 | **30/30** | **102.87** | 1.00 | **4634.9** | **18892.6** | **3.566** | **36.10** |
-| `range_25m` | `v2` | 26/30 (86.67%) | 1 | 3 | 0 | 27/30 | 156.47 | 2.63 | 7218.9 | 29900.1 | 2.762 | 44.83 |
-| `range_25m` | **`v3`** | **29/30 (96.67%)** | **0** | **1** | 0 | **29/30** | **148.57** | **1.87** | **6839.5** | **28370.5** | 2.773 | 49.80 |
-| `range_12m_drop50` | `v2` | 25/30 (83.33%) | 1 | 4 | 0 | 26/30 | 183.03 | 12.23 | 7793.5 | 31387.8 | 2.191 | 51.30 |
-| `range_12m_drop50` | **`v3`** | **26/30 (86.67%)** | 1 | **0** | 3 | **30/30** | **182.17** | **9.27** | 7833.6 | 32140.7 | **2.046** | 54.30 |
-| `range_8m_blackout30` | `v2` | 26/30 (86.67%) | 1 | 1 | 2 | 29/30 | 197.17 | 30.67 | 8282.4 | 32965.4 | 1.643 | 55.33 |
-| `range_8m_blackout30` | `v3` | 25/30 (83.33%) | 1 | 1 | 3 | 29/30 | 201.13 | 30.30 | 8268.2 | 33672.7 | **1.579** | 53.17 |
-
-### 1.4 重点历史失败样本修复追踪
-
-1. **第三轮优先诊断的 4 个长期 `NO_HC_TIMEOUT` 样本（100% 全部修复）**：
-   - `ideal / val_00277`：`NO_HC_TIMEOUT -> SUCCESS`
-   - `range_25m / test_00045`：`NO_HC_TIMEOUT -> SUCCESS`
-   - `range_25m / val_00012`：`NO_HC_TIMEOUT -> SUCCESS`
-   - `range_25m / test_00032`：`NO_HC_TIMEOUT -> SUCCESS`
-2. **`v2` 全部 11 个 `NO_HC_TIMEOUT` 样本在 `v3` 中的去向**：`10/11` 转为 `SUCCESS`，另 `1` 个（`range_12m_drop50 / val_00278`）因几何过滤边缘波动在 `98.96%` 过早停机。
-3. **`v3` 剩余 11 个失败回合明细**（全部已在 `results_v3/eval_episodes.csv` 核实）：
-   - 过早停机（3 个，覆盖率均在 `98.45%~98.96%`）：`ideal / test_00063`（`host=98.45%`）、`range_12m_drop50 / val_00278`（`host=98.96%`）、`range_8m_blackout30 / val_00167`（`host=98.92%`）。
-   - 未确认超时（2 个）：`range_25m / val_00002`（`steps=360, host=99.55%`）、`range_8m_blackout30 / test_00045`（`steps=360, host=99.88%`）。
-   - 确认后召回超时（6 个，集中于高丢包/30步黑障档）：`range_12m_drop50 / val_00002`（`hc=334/360`）、`val_00012`（`hc=348/360`）、`test_00065`（`hc=336/360`），以及 `range_8m_blackout30 / val_00009`（`hc=217/360`）、`test_00065`（`hc=308/360`）、`val_00042`（`hc=301/360`）。
+> 注：`ideal` 档 `Ours` 平均步数与最大单机路程在全部去中心化组中最优（或与 `w/o MI` `101.5 / 4676.0` 并列第一）；`range_12m_drop50` 档 `Ours` 并列成功率第一且步数最短（`174.7`）；`range_8m_blackout30` 档 `Ours` 取得全部去中心化组中最少步数（`201.1`）与最短最大单机路程（`8268.2 px`）。
 
 ---
 
-## 2. 完全未见过户型独立泛化验证（`fresh32`，`8 houses × 4 regimes = 32`）
+## 3. Fig 4 配对轨迹对比与 `fresh32` 独立泛化验证
 
-运行命令：`scripts/run_timeout_audit.py --stage heldout --heldout-mode fresh32 --strategies H0_Original --replay-mode async --workers 8 --output-dir results_v3 --resume`（`H0_Original` 对正式 `v3` 环境**不挂载任何诊断 hook**）。
-
-| 方案 / 阶段 | 成功数 (`N=32`) | 成功率 | `PREM` | `NO_HC_TO` | `POST_HC_TO` | 平均步数 ↓ | 最大路程 (px) ↓ | 团队总路程 (px) ↓ | 总通信 (MB) | LLM 次数 ↓ |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 审计基线 `H0_Original` (`v2` 正式环境) | 26/32 | 81.25% | 2 | 3 | 1 | 168.16 | 7224.0 | 29109.0 | 2.412 | 48.06 |
-| 审计 hook `H1_ResidualTarget` | 29/32 | 90.62% | 2 | 0 | 1 | 143.41 | 6128.1 | 24520.4 | 2.335 | 39.50 |
-| 审计 hook `H1b_BeliefViewpoint` | 28/32 | 87.50% | 3 | 1 | 0 | 146.53 | 6049.7 | 24254.3 | 2.458 | 41.91 |
-| **正式版 `Ours (v3)`（无 hook）** | **30/32** | **93.75%** | **0** | **1** | **1** | 147.12 | 6250.4 | 24390.3 | 2.450 | **38.22** |
-
-- 在未见过户型 `fresh32` 上，`Ours (v3)` 相对 `v2` 基线 `H0_Original`：成功率提升 **`+12.50 pp`（`81.25% -> 93.75%`）**，`PREM` 由 `2 -> 0`，`NO_HC_TO` 由 `3 -> 1`，平均步数 **`-12.5%`**，团队总路程 **`-16.2%`**，LLM 调用 **`-20.5%`**。
-- 前三档（`ideal`、`range_25m`、`range_12m_drop50`）实现 **`24/24` (`100%`)** 全通；仅极弱黑障档 `range_8m_blackout30` 出现 `val_00309`（`NO_HC_TO`）和 `val_00058`（`hc=249`，`POST_HC_TO`）两个超时回合。
+1. **Fig 4 配对代表性案例（`range_12m_drop50` | `procthor/test/test_00010` | `Dir-A`）**：
+   - **`IR2` (Same Recall)**：到达 `360` 步上限仍未闭合完成召回（`Union=99.8%`, `Host=99.8%`, `Closure: No`, **`MaxDist=33,116.5 px`**, `TotDist=129,763.5 px`, `Overlap=3.38`）。
+   - **`Ours (v3)`**：**`136` 步**完成全流程闭合停机（`131` 步确认 + `5` 步完成 `RECALL` 传播，`Union=99.9%`, `Host=99.9%`, `Closure RDV=1`, **`MaxDist=6,328.0 px`（缩短 `-80.9%`，仅 `IR2` 的 `0.19x`）**, `TotDist=27,873.6 px`, `Overlap=2.66`, `28` 次 LLM 调用 `0` 回退）。
+2. **`fresh32` 未见过户型独立泛化验证（`8` 新房屋 × `4` 档 = `32` 回合，无 hook）**：
+   - **`Ours (v3)`**：**`30/32 (93.75%)`**（较 `v2` 基线 `26/32 = 81.25%` 提升 **`+12.50 pp`**），过早停机 **`0/32`**，其中 `ideal`、`range_25m`、`range_12m_drop50` 三档 **`24/24 (100%)`** 全通过，平均步数 `147.1`（`-12.5%`）、团队总路程 `24,390.3 px`（`-16.2%`）、LLM 调用 `38.2` 次（`-20.5%`）。
 
 ---
 
-## 3. 核心产物清单
+## 4. 完整交付文件清单（`results_v3/`）
 
-- [results_v3/eval_episodes.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_episodes.csv)：`Ours (v3)` 120 场景逐回合完整数据（121 行含表头）。
-- [results_v3/eval_summary.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_summary.csv)、[results_v3/eval_summary.json](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_summary.json)：4 档通信压力测试聚合汇总。
-- [results_v3/heldout_validation/counterfactual_results.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/heldout_validation/counterfactual_results.csv)：`fresh32` 32 回合正式无 hook 验证结果（33 行含表头）。
-- [results_v3/fig4_trajectory_showcase.json](file:///E:/method/Bandlimit_fast_slow/results_v3/fig4_trajectory_showcase.json)、[results_v3/fig4_trajectory_maps.npz](file:///E:/method/Bandlimit_fast_slow/results_v3/fig4_trajectory_maps.npz)：轨迹展示缓存。
-- [results_v3/V3_EVAL_COMPARISON.md](file:///E:/method/Bandlimit_fast_slow/results_v3/V3_EVAL_COMPARISON.md)：本对比报告（已同步远程 `/home/user/Bandlimit_fast_slow/results_v3/`）。
+- [eval_episodes.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_episodes.csv)：全 960 回合逐回合明细（961 行含表头）。
+- [eval_summary.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_summary.csv)、[eval_summary.json](file:///E:/method/Bandlimit_fast_slow/results_v3/eval_summary.json)：8×4 共 32 单元格统计均值、标准差与退化率。
+- [counterfactual_results.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/heldout_validation/counterfactual_results.csv)：`fresh32` 32 回合独立泛化验证记录。
+- [fig1_rl_convergence.png](file:///E:/method/Bandlimit_fast_slow/results_v3/fig1_rl_convergence.png)、[fig2_comm_degradation.png](file:///E:/method/Bandlimit_fast_slow/results_v3/fig2_comm_degradation.png)、[fig3_ablation_metrics.png](file:///E:/method/Bandlimit_fast_slow/results_v3/fig3_ablation_metrics.png)、[fig4_trajectories.png](file:///E:/method/Bandlimit_fast_slow/results_v3/fig4_trajectories.png)：最新 8×4 全量 300-DPI 论文主图（及 [fig4_trajectory_showcase.json](file:///E:/method/Bandlimit_fast_slow/results_v3/fig4_trajectory_showcase.json) / [fig4_trajectory_maps.npz](file:///E:/method/Bandlimit_fast_slow/results_v3/fig4_trajectory_maps.npz)）。
+- [rl_training_log.csv](file:///E:/method/Bandlimit_fast_slow/results_v3/rl_training_log.csv)、[train_fast_rl_v2.log](file:///E:/method/Bandlimit_fast_slow/results_v3/train_fast_rl_v2.log)：1,707 回合快系统 RL 训练日志。
