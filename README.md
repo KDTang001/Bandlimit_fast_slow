@@ -15,7 +15,8 @@ Designed specifically for **bandwidth-limited and intermittently disconnected** 
   - Strictly Zero-GT two-stage residual valid-frontier target router (`Stage I` unexhausted graph nodes -> `Stage II` on-demand free-belief LOS viewpoint when no valid unexhausted graph node exists) + `ANOMALY_RECALL_ACK(7)` micro-packet recall termination coupling, cutting unconfirmed high-coverage timeouts across all 4 regimes (`11/120 -> 2/120`, `-81.8%`).
 - **Distributed Asynchronous LLM Slow System & Dual-Event Reflection (`planner/llm_slow_planner.py`, `planner/reflection_manager.py`)**:
   - Supports both local `vLLM` (`Qwen2.5-7B-Instruct-AWQ` with `guided_json`) and OpenAI/DeepSeek-compatible API endpoints (`deepseek-chat` with strict `response_format={"type": "json_object"}`), `Pydantic` validation (`SlowPlanSchema` with branch forecasting, divergence diagnosis, `fast_behavior` modulation, `guidance_confidence`, and `CLOSURE_RDV`), structured Graph-to-Text JSON prompts strictly bounded within **700–1,200 tokens**, decentralized non-blocking async execution (`blocking_wait_ratio = 0.0`), and OR-Tools open-path TSP macro guidance.
-  - *Event A*: $W=10$ sliding-window mutual-information proxy $\hat{I}_l \le 0.35$, target community clearance, heavy-only blockage discovery, RF blackout entry, or residual-frontier closure conditions trigger replanning.
+  - *Unified Coarse Heartbeat & Cooldown-Gated RDV*: All LLM ablations share a unified 30-step coarse periodic fallback heartbeat (`plan_interval_max = 30`), with mid-episode `RENDEZVOUS` / `switch_to_rdv_after_first_comm` gated by a 50-step cooldown (`_rdv_cooldown_ok`) and high-unsynced thresholds (`CLOSURE_RDV` stays unrestricted whenever `valid_fr == 0`), while `Fixed-30 LLM` runs in strict `is_periodic_only` mode without Event A/B shortcuts.
+  - *Event A*: $W=10$ sliding-window mutual-information proxy $\hat{I}_l \le 0.35$, target community clearance, heavy-only blockage discovery, RF blackout entry, or residual-frontier closure conditions trigger replanning (with `min_gap_ok >= 10` and pending trigger latching when `in_flight` or cooling down; cleanly disabled in `w/o MI (Event A)`).
   - *Event B*: High-BW reconnection computes Jaccard ToM prediction error $\epsilon_{\text{ToM}}$ (and 15/20-step missed-RDV timeouts); when $\epsilon_{\text{ToM}} > 0.30$, tracks per-teammate speed bias and updates a $\le 30$-char FIFO memory queue ($|m| \le 5$).
 
 ---
@@ -59,17 +60,12 @@ Bandlimit_fast_slow/
 │   ├── test_r2_fast_rl.py             # Stage 2 fast RL, reward shaper, long-range decoy tests
 │   ├── test_r3_llm_reflection.py      # Stage 3 live LLM, token budget [700,1200], Event A/B trace tests
 │   ├── test_closure_hotfix.py         # Residual frontier router, belief viewpoint & Ack-7 recall closure tests
+│   ├── test_v4_fixes.py               # v4 RDV cooldown, Fixed-30 periodic isolation, Event A & overlap probes
 │   └── test_challenger_probes.py      # Adversarial decentralization, ProcTHOR physics, differential audit probes
 └── results_v3/
     ├── rl_training_log.csv            # 1,707-episode zero-LLM Stage A+B ProcTHOR RL convergence log
-    ├── eval_episodes.csv              # All 960 real v3 episodes (8 configs x 4 regimes x 30 seeds)
-    ├── eval_summary.csv / .json       # Aggregated mean ± std, counts (X/30) & degradation rates
-    ├── heldout_validation/            # Out-of-sample fresh32 (8 unseen houses x 4 regimes = 32 eps)
-    ├── V3_EVAL_COMPARISON.md          # Complete 8x4 benchmark & v3 vs v2 paired evaluation report
-    ├── fig1_rl_convergence.png        # Fig 1: Fast-system 11D RL convergence & closure curves
-    ├── fig2_comm_degradation.png      # Fig 2: Communication stress degradation across all 8 configs
-    ├── fig3_ablation_metrics.png      # Fig 3: Ablation comparison (target overlap, MB, sync pairs, dist, LLM)
-    └── fig4_trajectories.png          # Fig 4: ProcTHOR IR2 vs Ours trajectories, hubs & RDV/closure events
+    ├── train_fast_rl_v2.log           # Full fast-system 11D RL training stdout log
+    └── fig1_rl_convergence.png        # Fig 1: Fast-system 11D RL convergence & closure curves
 ```
 
 ---
@@ -100,43 +96,9 @@ python -m train_and_eval.visualize_results --results-dir results_v3 --figs 1 2 3
 
 ---
 
-## Experimental Results (`results_v3/`: 960 Real Episodes Across All 8 Configs + `fresh32`)
+## Experimental Status
 
-All metrics below are directly computed from real multi-seed execution on the unified **`v3` codebase** (`greedy=True`; **100% Zero-GT Decentralized Host Frontier-Closure + 32-bit `RECALL`/`ACK` Termination Protocol** at target coverage threshold `0.99`, alongside non-decentralized reference `IR2 (Native)`) using local **`vLLM` (`Qwen/Qwen2.5-7B-Instruct-AWQ`, `guided_json`)** (**`26,205 / 26,212` (`99.97%`) schema-valid live LLM calls overall; `5,447 / 5,451` (`99.93%`) in `Ours`; `blocking_wait_ratio = 0.00 ± 0.00` across all 960 episodes**) across **30 distinct** held-out multi-room `ProcTHOR-10K` houses (`base_seed=4200`, `val` + `test`, `min_rooms >= 6`; verified to `< 1e-9` summary and `< 1e-6` showcase parity in `tests/test_challenger_probes.py`), plus an additional **`fresh32`** untouched out-of-sample evaluation (`8` unseen houses `seeds 30..37 × 4 regimes = 32` episodes in `results_v3/heldout_validation/counterfactual_results.csv`: **`30/32 (93.75%)`**, `0` premature closures).
-
-### Overall Pooled 4-Regime Averages (`N=120` Episodes per Config; `30` Houses / Regime)
-
-| 方法组 (Config) | 去中心化收敛 (`host99`) | 过早停机 (`prem`) | `NO_HC` / `POST_HC` | 宿主覆盖 | 全员 ≥99% (参考) | 最大单机路程 (px) ↓ | 团队总路程 (px) ↓ | 总步数 ↓ | 召回步数 | LLM 次数 (回退) | 目标重合率 (%) ↓ | 总通信量 (MB) | Bits / Step | 高带宽对步数 ↓ |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| *`IR2 (Native)`* *(全局上帝停机参考)* | *0/120 (0.0%)* | *0/120* | *4 / 0* | *99.30%* | *116/120* | *5815.7 ± 4296.1* | *23249.3* | *74.0 ± 59.1* | *0.0* | *0.0 (0)* | *N/A* | *1.99 MB* | *319,441* | *157.5* |
-| **`IR2` (Same Recall Stop)** | 39/120 (32.5%) | 4/120 | 77 / 0 | 99.54% | 113/120 | 17480.9 ± 11197.1 | 66814.1 | 231.3 ± 129.3 | **2.13** | 0.0 (0) | N/A | **2.02 MB** | 118,234 | 706.9 |
-| **`Heuristic-FS`** | 90/120 (75.0%) | **2/120** | 24 / 4 | 99.61% | 106/120 | 9057.9 ± 5669.4 | 36951.2 | 207.3 ± 108.0 | 10.20 | 0.0 (0) | **85.4%** | 2.53 MB | **113,120** | 559.0 |
-| **`Fixed-30 LLM`** | 108/120 (90.0%) | 4/120 | 4 / 4 | 99.66% | 95/120 | 7011.5 ± 4410.1 | 28681.4 | 163.1 ± 86.9 | **10.06** | **40.4 (1)** | 88.2% | 2.50 MB | 143,929 | 405.3 |
-| **`Passive-Sync`** | **111/120 (92.5%)** | 3/120 | **3** / 3 | **99.67%** | 103/120 | 6863.2 ± 4361.2 | **27598.8** | 160.5 ± 86.5 | 13.99 | 43.1 (0) | 91.2% | **2.49 MB** | 151,033 | 375.0 |
-| **`w/o MI (Event A)`** | **111/120 (92.5%)** | 4/120 | 4 / **1** | 99.63% | 93/120 | 6872.3 ± 4507.0 | 27977.8 | 159.0 ± 88.0 | 11.83 | 42.7 (0) | 89.8% | 2.52 MB | 151,101 | 374.5 |
-| **`w/o Reflection (m)`** | 104/120 (86.7%) | 6/120 | 6 / 4 | 99.64% | 98/120 | 7140.8 ± 4538.1 | 28897.1 | 166.5 ± 91.0 | 12.68 | 46.7 (2) | 88.7% | 2.50 MB | 145,110 | 394.7 |
-| **`Ours` (完整方案：MI + `m` + RDV)** | 110/120 (91.7%) | 3/120 | 4 / 3 | 99.63% | 100/120 | **6793.4 ± 4404.1** | 27923.7 | **156.8 ± 86.7** | 10.59 | 45.4 (4) | 88.9% | **2.49 MB** | 150,337 | **372.5** |
-
-### Per-Regime Summary (`host99`, Steps, Max Travel Dist) & `fresh32` Validation
-
-| Comm Regime | `IR2 (Native)` | `IR2` (Recall) | `Heuristic-FS` | `Fixed-30 LLM` | `Passive-Sync` | `w/o MI` | `w/o Refl` | **`Ours (v3)`** (`host99` | Steps | MaxDist) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ideal` (`N=30`) | 30/30 | 12/30 | 26/30 | 28/30 | 28/30 | 28/30 | **29/30** | **29/30** (`102.9` | **`4634.9 px`**) |
-| `range_25m` (`N=30`) | 30/30 | 8/30 | 22/30 | **30/30** | 29/30 | **30/30** | 27/30 | 29/30 (`148.6` | `6839.5 px`) |
-| `range_12m_drop50` (`N=30`) | 29/30 | 8/30 | 23/30 | 26/30 | **27/30** | **27/30** | 26/30 | **27/30** (**`174.7`** | `7431.0 px`) |
-| `range_8m_blackout30` (`N=30`) | 27/30 | 11/30 | 19/30 | 24/30 | **27/30** | 26/30 | 22/30 | 25/30 (**`201.1`** | **`8268.2 px`**) |
-| **`fresh32` Held-Out (`N=32`)** | — | — | — | — | — | — | — | **30/32 (93.8%)** (`147.1` | `6250.4 px`, `0` prem) |
-
-> - **Shortest Trajectory & Lowest Sync Overhead (`Ours`)**: Across all 7 decentralized methods, **`Ours`** achieves the lowest mean episode steps (**`156.8`**), shortest maximum single-robot distance (**`6793.4 px`**), and fewest high-BW sync pair-steps (**`372.5`**), cutting recall propagation latency by **`-24.3%`** vs `Passive-Sync` (`10.59` vs `13.99` steps), improving `+59.2 pp` / `-61.1%` max distance vs `IR2`, and `+16.7 pp` / `-25.0%` max distance vs `Heuristic-FS`.
-> - **Fig 4 Showcase (`range_12m_drop50`, `procthor/test/test_00010 | Dir-A`)**: **`Ours`** closes and recalls in **`136` steps** (`131 + 5`, `Union: 99.9%`, **`6,328 px`** max dist, `27,874 px` team dist, `2.66` overlap, `28` LLM calls / `0` fallbacks) vs **`IR2` (Same Recall)** timing out at **`360` steps** (`33,117 px` max dist [`5.23x`], `129,764 px` team dist, `3.38` overlap).
-> - Full detailed comparison (`v3` 960 episodes, `v3` vs `v2`, and `fresh32`) is in [`results_v3/V3_EVAL_COMPARISON.md`](results_v3/V3_EVAL_COMPARISON.md).
-
-### Figures
-
-- **Fig 1 — Fast-System 11D Attention MARL Convergence**: [`results_v3/fig1_rl_convergence.png`](results_v3/fig1_rl_convergence.png)
-- **Fig 2 — Communication Stress Degradation Curves**: [`results_v3/fig2_comm_degradation.png`](results_v3/fig2_comm_degradation.png)
-- **Fig 3 — Ablation Metrics Comparison (Target Overlap, MB, Sync Pairs, Dist & Async LLM)**: [`results_v3/fig3_ablation_metrics.png`](results_v3/fig3_ablation_metrics.png)
-- **Fig 4 — ProcTHOR Multi-Robot Trajectories, Room Topology & RDV/Closure Events**: [`results_v3/fig4_trajectories.png`](results_v3/fig4_trajectories.png)
+The 1,707-episode zero-LLM fast-system RL policy ([`model/fast_slow_v2/checkpoint_best.pth`](model/fast_slow_v2/checkpoint_best.pth)) and convergence log ([`results_v3/rl_training_log.csv`](results_v3/rl_training_log.csv), [`results_v3/fig1_rl_convergence.png`](results_v3/fig1_rl_convergence.png)) remain active. Legacy pre-fix evaluation artifacts in `results_v3/` have been cleared across Local, Remote, and GitHub following the four benchmark & coordinator fixes (50-step mid-RDV cooldown & prompt tightening, `Fixed-30 LLM` `is_periodic_only` wiring, unified `plan_interval_max = 30` Event-A heartbeat isolation, and active-phase pairwise `target_overlap_rate_pct`). Re-run `python -m train_and_eval.eval_comm_stress ... --output-dir results_v3` and `python -m train_and_eval.visualize_results --results-dir results_v3 --figs 1 2 3 4` above to generate fresh benchmark tables and figures.
 
 ---
 

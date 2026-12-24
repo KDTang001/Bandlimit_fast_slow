@@ -171,6 +171,7 @@ class ReflectionManager:
         self.enabled_event_a = bool(enabled_event_a)
         self.enabled_event_b = bool(enabled_event_b)
         self.enable_memory = bool(enable_memory)
+        self.is_periodic_only: bool = (not self.enabled_event_a) and (not self.enabled_event_b)
         self.event_a_triggers: int = 0
         self.event_b_triggers: int = 0
 

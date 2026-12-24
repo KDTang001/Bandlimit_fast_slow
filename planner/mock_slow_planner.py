@@ -1026,6 +1026,7 @@ class HeuristicSlowPlanner:
         local_frontier_cnt: Optional[int] = None,
         valid_fr: Optional[int] = None,
         stale_lag: Optional[int] = None,
+        allow_mid_rdv: bool = True,
     ) -> SlowPlan:
         """Return cached geometric/TSP plan unless cadence elapsed, target cleared, or forced."""
         if force_replan or self.should_replan(
@@ -1048,6 +1049,7 @@ class HeuristicSlowPlanner:
                 local_frontier_cnt=local_frontier_cnt,
                 valid_fr=valid_fr,
                 stale_lag=stale_lag,
+                allow_mid_rdv=allow_mid_rdv,
             )
         return self._robot_state[robot_id]["plan"]
 
@@ -1069,6 +1071,7 @@ class HeuristicSlowPlanner:
         local_frontier_cnt: Optional[int] = None,
         valid_fr: Optional[int] = None,
         stale_lag: Optional[int] = None,
+        allow_mid_rdv: bool = True,
     ) -> SlowPlan:
         """Fair zero-NLP planner using 32-bit packets, clearance safety, and geometric RDV/Closure."""
         communities, adj = _extract_communities_and_adj(community_graph)
@@ -1163,7 +1166,7 @@ class HeuristicSlowPlanner:
             rendezvous_hub = int(hub_cid)
             selected_cids = [rendezvous_hub]
             reason_summary = f"heuristic_closure_rdv: hub={rendezvous_hub} peer=r{best_tm.get('robot_id', '?')}"
-        elif rdv_allowed and best_tm is not None:
+        elif rdv_allowed and allow_mid_rdv and best_tm is not None:
             local_gain_hit = (local_unsynced_gain_lvl is not None and int(local_unsynced_gain_lvl) >= 6)
             local_ratio_hit = (local_unsynced_area_ratio is not None and float(local_unsynced_area_ratio) >= 0.10)
             stale_sync_hit = (eff_sync_lag >= 28 and int(best_tm.get("unsynced_gain_lvl", 0)) >= 3)

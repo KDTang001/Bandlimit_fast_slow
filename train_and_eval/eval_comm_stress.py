@@ -127,7 +127,7 @@ LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
         "enable_reconnect_refl": False,
     },
     "Passive-Sync": {
-        "plan_interval_max": 18,
+        "plan_interval_max": 30,
         "enable_event_a": True,
         "enable_event_b": True,
         "enable_memory": True,
@@ -137,7 +137,7 @@ LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
         "enable_reconnect_refl": True,
     },
     "w/o MI (Event A)": {
-        "plan_interval_max": 18,
+        "plan_interval_max": 30,
         "enable_event_a": False,
         "enable_event_b": True,
         "enable_memory": True,
@@ -147,7 +147,7 @@ LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
         "enable_reconnect_refl": True,
     },
     "w/o Reflection (m)": {
-        "plan_interval_max": 18,
+        "plan_interval_max": 30,
         "enable_event_a": True,
         "enable_event_b": False,
         "enable_memory": False,
@@ -157,7 +157,7 @@ LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
         "enable_reconnect_refl": False,
     },
     "w/o Forecast & Mode-Mod": {
-        "plan_interval_max": 18,
+        "plan_interval_max": 30,
         "enable_event_a": True,
         "enable_event_b": False,
         "enable_memory": True,
@@ -167,7 +167,7 @@ LLM_ABLATION_SPECS: Dict[str, Dict[str, Any]] = {
         "enable_reconnect_refl": True,
     },
     "Ours": {
-        "plan_interval_max": 18,
+        "plan_interval_max": 30,
         "enable_event_a": True,
         "enable_event_b": True,
         "enable_memory": True,
@@ -782,6 +782,8 @@ class LLMSlowPlannerEnvAdapter:
             "fast_behavior": "BALANCED_SWEEP",
             "teammate_speed_bias": {},
             "allow_closure_rdv": bool(self.allow_closure_rdv),
+            "allow_mid_rdv": bool(self.allow_rendezvous),
+            "rdv_cooldown_rem": 0,
         }
         if self.reflection_adapter is not None:
             div_log = _extract_divergence_log(self.reflection_adapter, rid, limit=3)

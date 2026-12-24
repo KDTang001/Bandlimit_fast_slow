@@ -246,9 +246,9 @@ _SYSTEM_PROMPT = (
     "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] [b<bias>] a<age>.\n"
     "1.Forecast<=3 fr cids->SHALLOW_DEADEND|DEEP_WING|CORRIDOR_SPINE.\n"
     "2.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
-    "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end), set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
-    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or stale_lag>=25 or mate RDV/CLS); "
-    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
+    "3.EXPLORE=1..3 unclaimed fr cids(BACKBONE_FAST=corr,BALANCED_SWEEP=mix,THOROUGH_CLOSURE=end), set switch_to_rdv_after_first_comm=true if mid_rdv&unsync>=3*d_min; "
+    "RENDEZVOUS=sync@hub if mid_rdv&unsync>=4*d_min&hbw_ago>=35; "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=90&stale_p>=2&unsync>=2*d_min)).\n"
     "4.conf[0.2,1]; predicted_teammate_cleared=[int](never 'unclr').\n"
     "JSON:{\"unseen_branch_forecast\":{\"C0\":\"CORRIDOR_SPINE\"},\"predicted_teammate_cleared\":[int],"
     "\"divergence_diagnosis\":\"none|teammate_faster_than_expected|teammate_stalled_or_blocked|missed_rdv_timeout|overlap_risk\","
@@ -262,9 +262,9 @@ _ABLATED_SYSTEM_PROMPT = (
     "Comms: cid+R(C/L/B/K/T/O/U/?=CORR/LIV/BED/KIT/BATH/OFF/UTIL/UNK) d(10px) f(fr/cfr) e(exits) r(rf>=4) v(vis) HVY DEB c(clm) >adj.\n"
     "Mates: R<id>:role mode C<cid> g<gain> k<free> e<eta> [anom] a<age>.\n"
     "1.Obey dir; clr=light SCOUT avoids HVY&bridges; mind r.\n"
-    "2.EXPLORE=1..3 unclaimed fr cids, set switch_to_rdv_after_first_comm=true if allow_rdv&unsync>=d_min; "
-    "RENDEZVOUS=sync@hub if allow_rdv&(unsync>=2*d_min or hbw_ago>=20 or stale_lag>=25 or mate RDV/CLS); "
-    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=55&stale_p>=2&unsync>=d_min)).\n"
+    "2.EXPLORE=1..3 unclaimed fr cids, set switch_to_rdv_after_first_comm=true if mid_rdv&unsync>=3*d_min; "
+    "RENDEZVOUS=sync@hub if mid_rdv&unsync>=4*d_min&hbw_ago>=35; "
+    "CLOSURE_RDV=merge@hub if allow_rdv&stale_p>0&(valid_fr==0 or (step>=90&stale_p>=2&unsync>=2*d_min)).\n"
     "3.predicted_teammate_cleared=[int](never 'unclr').\n"
     "JSON:{\"predicted_teammate_cleared\":[int],"
     "\"mode\":\"EXPLORE|RENDEZVOUS|CLOSURE_RDV\","
@@ -1164,11 +1164,14 @@ class LLMSlowPlanner:
         )
         rssi_summary = self_state.get("rssi_summary", {})
 
+        allow_mid_rdv = bool(self.allow_rendezvous and (not is_ideal_comm) and bool(self_state.get("allow_mid_rdv", True)))
+        rdv_cooldown_rem = max(0, int(self_state.get("rdv_cooldown_rem", 0)))
         compact_mission = {
             "dir": mission_directive,
             "role": role_str,
             "clr": clearance_str,
             "allow_rdv": bool(self.allow_rendezvous and (not is_ideal_comm)),
+            "mid_rdv": allow_mid_rdv,
         }
         delta_m_min_val = int(self_state.get("delta_m_min", 1500))
         compact_self = {
@@ -1186,6 +1189,8 @@ class LLMSlowPlanner:
             "mode": curr_mode,
             "step": step_val,
         }
+        if rdv_cooldown_rem > 0:
+            compact_self["rdv_cd"] = rdv_cooldown_rem
 
         room_abbr = {
             "CORRIDOR": "C",
@@ -1396,6 +1401,7 @@ class LLMSlowPlanner:
         reflection_memories: Optional[Sequence[str]] = None,
         robot_clearance: str = "heavy",
         allow_closure_rdv: bool = True,
+        allow_mid_rdv: bool = True,
     ) -> Tuple[SlowPlanSchema, bool]:
         del reflection_memories
         comms, adj = _extract_graph_structures(community_graph)
@@ -1406,12 +1412,24 @@ class LLMSlowPlanner:
         rdv_hub = raw_plan.rendezvous_hub
 
         eff_allow_closure = bool(allow_closure_rdv) and bool(self.allow_closure_rdv)
+        eff_allow_mid_rdv = bool(allow_mid_rdv) and (not disallow_rdv)
         if disallow_rdv:
             mode = "EXPLORE"
             switch_rdv = False
             rdv_hub = None
         elif mode == "CLOSURE_RDV" and not eff_allow_closure:
-            mode = "RENDEZVOUS"
+            if eff_allow_mid_rdv:
+                mode = "RENDEZVOUS"
+            else:
+                mode = "EXPLORE"
+                switch_rdv = False
+                rdv_hub = None
+        elif mode == "RENDEZVOUS" and not eff_allow_mid_rdv:
+            mode = "EXPLORE"
+            switch_rdv = False
+            rdv_hub = None
+        elif mode == "EXPLORE" and switch_rdv and not eff_allow_mid_rdv:
+            switch_rdv = False
 
         forecast_out = dict(raw_plan.unseen_branch_forecast) if self.use_forecast_mode_mod else {}
         diag_out = raw_plan.divergence_diagnosis if self.use_forecast_mode_mod else "none"
@@ -2056,6 +2074,7 @@ class LLMSlowPlanner:
             reflection_memories=entry.get("reflection_memories"),
             robot_clearance=clearance_str,
             allow_closure_rdv=bool(self_state.get("allow_closure_rdv", self.allow_closure_rdv)),
+            allow_mid_rdv=bool(self_state.get("allow_mid_rdv", True)) and int(self_state.get("rdv_cooldown_rem", 0)) <= 0,
         )
         ordered_cids, macro_path = self.solve_tsp_macro_path(
             own_pos=own_pos,

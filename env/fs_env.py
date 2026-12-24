@@ -776,6 +776,7 @@ class FastSlowEnv:
         self._pending_rf_blackout_entry: List[bool] = [False for _ in range(self.n_agent)]
         self._recent_blockage_step: List[int] = [-999 for _ in range(self.n_agent)]
         self._recent_stall_step: List[int] = [-999 for _ in range(self.n_agent)]
+        self._pending_event_a_replan: List[bool] = [False for _ in range(self.n_agent)]
 
         self.robot_positions: List[np.ndarray] = []
         for i in range(self.n_agent):
@@ -996,7 +997,26 @@ class FastSlowEnv:
         )
 
     def _rdv_cooldown_ok(self, robot_id: int) -> bool:
-        return (self.step_count - self.last_rdv_step[robot_id]) >= 50
+        return (self.step_count - self.last_rdv_step[robot_id]) >= 60
+
+    def _allow_mid_rdv(self, robot_id: int) -> bool:
+        """Gate mid-episode RENDEZVOUS by cooldown, post-sync disconnection, and >=2% surplus."""
+        if (
+            not self.enable_slow_rdv
+            or self._is_ideal_comm()
+            or not self._rdv_cooldown_ok(robot_id)
+        ):
+            return False
+        last_sync = int(self.last_highbw_sync_step[robot_id])
+        if last_sync > 0 and (int(self.step_count) - last_sync) < 25:
+            return False
+        return bool(
+            self.unsynced_cells[robot_id] >= (self.map_area * DELTA_M_MIN_RATIO * 2.0)
+            or any(
+                int(d.get("unsynced_gain_lvl", 0)) >= 6
+                for d in self.teammate_intent_beliefs[robot_id].values()
+            )
+        )
 
     def _has_rdv_surplus(self, robot_id: int) -> bool:
         delta_m_min = self.map_area * DELTA_M_MIN_RATIO
@@ -1953,12 +1973,16 @@ class FastSlowEnv:
         self._closure_last_sync_step[robot_id] = -1
         self.awaiting_first_comm_switch[robot_id] = False
         self.anchor_b_from_first[robot_id] = False
+        periodic_only_rm = bool(
+            self.reflection_manager is not None
+            and getattr(self.reflection_manager, "is_periodic_only", False)
+        )
         allow_immediate = (
             reason in ("highbw_sync_complete", "merge_revealed_frontiers", "closure_all_peers_synced")
             if immediate_replan is None
             else bool(immediate_replan)
         )
-        if allow_immediate:
+        if allow_immediate and (not periodic_only_rm):
             self.last_replan_step[robot_id] = int(self.step_count) - int(self.fs_config.llm.plan_interval_max)
         if hasattr(self.slow_planner, "_robot_state") and isinstance(self.slow_planner._robot_state, dict):
             prev_st = self.slow_planner._robot_state.get(robot_id, {})
@@ -2000,6 +2024,7 @@ class FastSlowEnv:
             or self._is_ideal_comm()
             or just_highbw_synced
             or not self.awaiting_first_comm_switch[robot_id]
+            or not self._rdv_cooldown_ok(robot_id)
         ):
             return False
         plan = self.current_plans[robot_id]
@@ -2112,6 +2137,8 @@ class FastSlowEnv:
                 }
 
         rs = self.role_specs[robot_id]
+        mid_rdv_cd_rem = max(0, 60 - (int(self.step_count) - int(self.last_rdv_step[robot_id])))
+        allow_mid_rdv = self._allow_mid_rdv(robot_id)
         self_state = {
             "robot_id": int(robot_id),
             "curr_cid": curr_cid,
@@ -2146,6 +2173,8 @@ class FastSlowEnv:
                 and (not self._is_ideal_comm())
                 and getattr(self.slow_planner, "allow_closure_rdv", True)
             ),
+            "allow_mid_rdv": allow_mid_rdv,
+            "rdv_cooldown_rem": mid_rdv_cd_rem,
         }
         divergence_log = self._get_divergence_log(robot_id)
         if divergence_log:
@@ -2210,6 +2239,7 @@ class FastSlowEnv:
             "known_teammate_positions": self.teammate_known_positions[robot_id],
             "robot_clearance": self.role_specs[robot_id].clearance,
             "allow_rendezvous": self.enable_slow_rdv,
+            "allow_mid_rdv": self._allow_mid_rdv(robot_id),
             "is_ideal_comm": self._is_ideal_comm(),
             "local_frontier_cnt": int(len(self.frontiers[robot_id])),
             "valid_fr": valid_fr,
@@ -2345,6 +2375,7 @@ class FastSlowEnv:
         if req_id is not None and int(req_id) >= 0:
             self.llm_calls += 1
             self.last_replan_step[rid] = self.step_count
+            self._pending_event_a_replan[rid] = False
             return int(req_id)
         return -1
 
@@ -2445,6 +2476,7 @@ class FastSlowEnv:
             if deferred_cnt > 0:
                 self.llm_calls += deferred_cnt
                 self.last_replan_step[rid] = self.step_count
+                self._pending_event_a_replan[rid] = False
 
     def _record_event_a_stall(self, robot_id: int, res: Any, default_triggered: bool = False) -> bool:
         force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", default_triggered)))
@@ -2836,6 +2868,22 @@ class FastSlowEnv:
                     b_plan = self._build_bootstrap_plan(i, cg, pos_xy)
                     self.adopt_plan(i, b_plan, step=self.step_count)
 
+                event_a_enabled = bool(
+                    self.reflection_manager is None
+                    or getattr(self.reflection_manager, "enabled_event_a", True)
+                )
+                plan_exhausted = (
+                    self.current_plans[i] is None
+                    or not self.current_plans[i].target_sequence
+                    or (
+                        self.current_plans[i].mode == "EXPLORE"
+                        and all(
+                            (int(c) not in getattr(cg, "nodes", {}))
+                            or self._node_effective_frontiers(i, cg.nodes[int(c)], cg.nodes) == 0
+                            for c in self.current_plans[i].target_sequence
+                        )
+                    )
+                )
                 if periodic_only:
                     if not has_submitted_llm:
                         should_submit = self.step_count >= init_phase
@@ -2849,19 +2897,9 @@ class FastSlowEnv:
                     if not has_submitted_llm:
                         should_submit = self.step_count >= init_phase
                     else:
-                        min_gap_ok = (self.step_count - self.last_replan_step[i]) >= 14
-                        plan_exhausted = (
-                            self.current_plans[i] is None
-                            or not self.current_plans[i].target_sequence
-                            or (
-                                self.current_plans[i].mode == "EXPLORE"
-                                and all(
-                                    (int(c) not in getattr(cg, "nodes", {}))
-                                    or self._node_effective_frontiers(i, cg.nodes[int(c)], cg.nodes) == 0
-                                    for c in self.current_plans[i].target_sequence
-                                )
-                            )
-                        )
+                        min_gap_ok = (self.step_count - self.last_replan_step[i]) >= 10
+                        if event_a_trigger and event_a_enabled:
+                            self._pending_event_a_replan[i] = True
                         periodic_due = (
                             self.current_plans[i] is None
                             or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 2)
@@ -2871,12 +2909,31 @@ class FastSlowEnv:
                             and (self.current_plans[i] is None or self.current_plans[i].mode == "EXPLORE")
                             and (self.step_count - self.last_replan_step[i]) >= 4
                         )
-                        should_submit = (
-                            periodic_due
-                            or fast_closure_due
-                            or (plan_exhausted and (self.step_count - self.last_replan_step[i]) >= 8)
-                            or (min_gap_ok and (event_a_trigger or target_cleared))
-                        )
+                        if event_a_enabled:
+                            should_submit = (
+                                periodic_due
+                                or fast_closure_due
+                                or (plan_exhausted and min_gap_ok)
+                                or (min_gap_ok and (self._pending_event_a_replan[i] or target_cleared))
+                            )
+                        else:
+                            should_submit = periodic_due or fast_closure_due
+                # Keep non-Event-A ablations (Fixed-30 / w/o MI) locally guided when target_sequence exhausts between ticks
+                if (
+                    (not should_submit)
+                    and (not in_flight_i)
+                    and plan_exhausted
+                    and (periodic_only or (not event_a_enabled))
+                    and self.current_plans[i] is not None
+                    and self.current_plans[i].mode == "EXPLORE"
+                    and getattr(cg, "nodes", None)
+                    and len(self.valid_frontiers[i]) > 0
+                ):
+                    fb_seq, fb_mp = self._pick_explore_fallback(i, cg, pos_xy)
+                    if fb_seq:
+                        self.current_plans[i].target_sequence = fb_seq
+                        self.current_plans[i].macro_path = fb_mp
+                        self.anchor_b_from_first[i] = True
                 if should_submit and not self._planner_is_in_flight(i):
                     memories = self._get_reflection_memories(i)
                     self._submit_async_plan_request(
@@ -3780,7 +3837,9 @@ class FastSlowEnv:
         return best_pos
 
     def _record_step_target_overlap(self) -> None:
-        """Record whether >=2 actively exploring robots target the same spatial region."""
+        """Record pairwise active-phase target collision rate (explored < 0.85, <= 36-48 px)."""
+        if float(self.explored_rate) >= 0.85:
+            return
         explore_pts: List[Tuple[float, float]] = []
         for i in range(self.n_agent):
             if self.stand_down[i]:
@@ -3801,17 +3860,20 @@ class FastSlowEnv:
                     pt = (float(mpath[-1][0]), float(mpath[-1][1]))
             if pt is not None:
                 explore_pts.append(pt)
-        if len(explore_pts) < 2:
+        n_active = len(explore_pts)
+        if n_active < 2:
             return
-        self.target_eval_steps += 1
-        overlap_radius = max(80.0, 0.16 * float(max(self.map_h, self.map_w)))
-        for idx_a in range(len(explore_pts)):
+        n_pairs = (n_active * (n_active - 1)) // 2
+        overlap_radius = max(36.0, min(48.0, 0.08 * float(max(self.map_h, self.map_w))))
+        overlap_pairs = 0
+        for idx_a in range(n_active):
             ax, ay = explore_pts[idx_a]
-            for idx_b in range(idx_a + 1, len(explore_pts)):
+            for idx_b in range(idx_a + 1, n_active):
                 bx, by = explore_pts[idx_b]
                 if math.hypot(ax - bx, ay - by) <= overlap_radius:
-                    self.target_overlap_steps += 1
-                    return
+                    overlap_pairs += 1
+        self.target_eval_steps += n_pairs
+        self.target_overlap_steps += overlap_pairs
 
     def step(
         self,

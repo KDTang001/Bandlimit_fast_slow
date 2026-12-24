@@ -335,7 +335,7 @@ class LLMConfig:
     event_a_progress_min_px: float = 8.0
     event_b_tom_thresh: float = 0.3
     plan_interval_min: int = 15
-    plan_interval_max: int = 25
+    plan_interval_max: int = 30
 
 
 @dataclass
