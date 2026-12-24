@@ -1235,13 +1235,10 @@ class LLMSlowPlanner:
                     f"{cid}{rt_str}",
                     f"d{int(round(_comm_dist(cid) / 10.0))}",
                 ]
-                raw_fr_val = int(c["frontier_count"])
                 if valid_fr_cnt == 0:
                     fr_val = 0
-                elif has_vfr:
-                    fr_val = min(raw_fr_val, int(c.get("valid_frontier_count") or 0))
                 else:
-                    fr_val = raw_fr_val
+                    fr_val = _effective_comm_frontiers(c, has_vfr)
                 cfr_val = int(c.get("corridor_open_frontiers", 0))
                 if fr_val > 0:
                     parts.append(f"f{fr_val}/{cfr_val}" if cfr_val > 0 else f"f{fr_val}")

@@ -984,7 +984,7 @@ def train_fast_rl(
     stage_a_frac: float = 0.50,
     seed: int = 2026,
     checkpoint_path: str = os.path.join(_PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth"),
-    log_csv_path: str = os.path.join(_PROJECT_ROOT, "results_v2", "rl_training_log.csv"),
+    log_csv_path: str = os.path.join(_PROJECT_ROOT, "results_v3", "rl_training_log.csv"),
     resume_checkpoint: Optional[str] = None,
     append_log: bool = False,
     distant_prob: float = 0.35,
@@ -1551,7 +1551,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-csv-path",
         type=str,
-        default=os.path.join(_PROJECT_ROOT, "results_v2", "rl_training_log.csv"),
+        default=os.path.join(_PROJECT_ROOT, "results_v3", "rl_training_log.csv"),
     )
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--append-log", action="store_true")

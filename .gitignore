@@ -23,7 +23,8 @@ models/
 *.bak
 results/vllm_server.log
 results/vllm_server.pid
-mar_inference/test_results/log/
+results/r3_stepwise_trace.log
+mar_inference/
 log/
 consolidated_data/
 OLD/

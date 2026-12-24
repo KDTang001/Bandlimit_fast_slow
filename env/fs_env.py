@@ -77,6 +77,10 @@ from env.graph_generator import (  # noqa: E402
     _check_collision_belief,
     _segment_heavy_only_info,
 )
+from env.residual_frontier_router import (  # noqa: E402
+    inject_belief_viewpoint_node,
+    select_residual_frontier_target,
+)
 from env.topo_community import (  # noqa: E402
     TopoCommunityManager,
     _extract_frontiers,
@@ -367,6 +371,9 @@ class FastSlowEnv:
         enable_surprise_comm: Optional[bool] = None,
         packet_bits: int = 32,
         fast_rl_mode: bool = False,
+        enable_residual_router: Optional[bool] = None,
+        enable_residual_belief_viewpoint: bool = True,
+        enable_ack7_recall_closure: bool = True,
     ) -> None:
         self.n_agent = int(n_agent)
         self.fs_config = fs_config if fs_config is not None else FSConfig()
@@ -382,6 +389,13 @@ class FastSlowEnv:
         self.enable_lipschitz_portal = bool(enable_lipschitz_portal)
         self.enable_reward_shaping = bool(enable_reward_shaping)
         self.fast_rl_mode = bool(fast_rl_mode)
+        self.enable_residual_router = (
+            (not self.fast_rl_mode)
+            if enable_residual_router is None
+            else bool(enable_residual_router)
+        )
+        self.enable_residual_belief_viewpoint = bool(enable_residual_belief_viewpoint)
+        self.enable_ack7_recall_closure = bool(enable_ack7_recall_closure)
         self.done_explored_thresh = float(done_explored_thresh)
         self.topo_update_interval = max(1, int(topo_update_interval))
         self.record_history = bool(record_history)
@@ -872,6 +886,21 @@ class FastSlowEnv:
             for i in range(self.n_agent)
         }
         self._rm_last_sync_step: Dict[Tuple[int, int], int] = {}
+        self._residual_self_belief_px: List[int] = [
+            int(np.count_nonzero(self.robot_beliefs[i] == 255)) for i in range(self.n_agent)
+        ]
+        self._residual_zero_gain_streak: List[int] = [0 for _ in range(self.n_agent)]
+        self._residual_active_target_xy: List[Optional[Tuple[float, float]]] = [
+            None for _ in range(self.n_agent)
+        ]
+        self._residual_active_path: List[List[Tuple[float, float]]] = [
+            [] for _ in range(self.n_agent)
+        ]
+        self._residual_target_set_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self._residual_visited_vp_memory: List[Dict[Tuple[int, int], int]] = [
+            {} for _ in range(self.n_agent)
+        ]
+        self._residual_uniform_copied: List[bool] = [False for _ in range(self.n_agent)]
 
         if hasattr(self.slow_planner, "reset"):
             try:
@@ -1026,19 +1055,23 @@ class FastSlowEnv:
         cg_nodes: Optional[Dict[int, Any]] = None,
     ) -> int:
         """Return community frontier count honoring calibrated valid_frontier_count when populated."""
-        raw_fr = int(getattr(cn, "frontier_count", 0))
-        if raw_fr <= 0:
-            return 0
         self._sync_valid_frontiers(robot_id)
         if len(self.valid_frontiers[robot_id]) == 0:
+            return 0
+        raw_fr = int(getattr(cn, "frontier_count", 0))
+        if raw_fr <= 0 and float(getattr(cn, "total_utility", 0.0)) > 1e-6:
             return 0
         nodes = (
             cg_nodes
             if cg_nodes is not None
             else getattr(self.topo_managers[robot_id].community_graph, "nodes", {})
         )
-        if nodes and any(int(getattr(n, "valid_frontier_count", 0)) > 0 for n in nodes.values()):
-            return min(raw_fr, int(getattr(cn, "valid_frontier_count", 0)))
+        vfr_raw = getattr(cn, "valid_frontier_count", None)
+        has_vfr = bool(
+            nodes and any(int(getattr(n, "valid_frontier_count", 0) or 0) > 0 for n in nodes.values())
+        )
+        if has_vfr and vfr_raw is not None:
+            return int(vfr_raw)
         return raw_fr
 
     def _update_topo_for_robot(self, robot_id: int) -> None:
@@ -1435,6 +1468,23 @@ class FastSlowEnv:
                     )
         elif anom_k == ANOMALY_RECALL_ACK:
             self.peer_recall_confirmed[robot_id][sender_id] = True
+            if (
+                self.enable_ack7_recall_closure
+                and (not self.host_confirmed[robot_id])
+                and (not self.recall_received[robot_id])
+            ):
+                self.recall_received[robot_id] = True
+                self.stand_down[robot_id] = True
+                if self.recall_source_anchor[robot_id] is None:
+                    self.recall_source_anchor[robot_id] = (float(wx), float(wy))
+                self.events_log.append(
+                    {
+                        "step": int(self.step_count),
+                        "event": "recall_received_via_ack7",
+                        "robot_id": int(robot_id),
+                        "from_peer": int(sender_id),
+                    }
+                )
 
     def _retask_closure_hub(
         self,
@@ -1586,7 +1636,10 @@ class FastSlowEnv:
             if self._node_effective_frontiers(robot_id, cn, cg.nodes) > 0
         ]
         if not fr_cids and len(self.valid_frontiers[robot_id]) > 0:
-            fr_cids = [cid for cid, cn in cg.nodes.items() if cn.frontier_count > 0]
+            fr_cids = [
+                cid for cid, cn in cg.nodes.items()
+                if int(getattr(cn, "valid_frontier_count", 0) or 0) > 0 or cn.frontier_count > 0
+            ]
         if is_light:
             safe_fr = [cid for cid in fr_cids if not bool(getattr(cg.nodes[cid], "has_heavy_only", False))]
             if safe_fr:
@@ -2198,7 +2251,10 @@ class FastSlowEnv:
             if self._node_effective_frontiers(robot_id, cn, nodes) > 0
         ]
         if not fr_cids and len(self.valid_frontiers[robot_id]) > 0:
-            fr_cids = [int(cid) for cid, cn in nodes.items() if cn.frontier_count > 0]
+            fr_cids = [
+                int(cid) for cid, cn in nodes.items()
+                if int(getattr(cn, "valid_frontier_count", 0) or 0) > 0 or cn.frontier_count > 0
+            ]
         if not fr_cids:
             fr_cids = [int(curr_cid)]
         ranked = sorted(
@@ -2853,8 +2909,116 @@ class FastSlowEnv:
                     ):
                         self.adopt_plan(i, new_plan, step=self.step_count)
 
+            # Route stalled heavy explorers explicitly toward remaining valid frontiers (Direction B + on-demand C)
+            if self.enable_residual_router:
+                self._update_residual_frontier_router(i, cg, pos_xy)
+                cg = tm.community_graph
+
             # Lipschitz Geodesic Portal Check (rho > 1.8)
             self._maybe_insert_lipschitz_portal(i, pos_xy)
+
+    def _update_residual_frontier_router(
+        self,
+        robot_id: int,
+        cg: Any,
+        pos_xy: Tuple[float, float],
+    ) -> Any:
+        """Route stalled heavy explorers to Zero-GT valid frontier viewpoints before closure."""
+        r = int(robot_id)
+        if self.role_specs[r].clearance != "heavy":
+            return cg
+        if self.host_confirmed[r] or self.recall_received[r] or self.stand_down[r]:
+            self._residual_active_target_xy[r] = None
+            return cg
+
+        self._sync_valid_frontiers(r)
+        vf = self.valid_frontiers[r]
+        if vf is None or len(vf) == 0:
+            self._residual_active_target_xy[r] = None
+            return cg
+
+        plan = self.current_plans[r]
+        if plan is not None and str(plan.mode).upper() in ("RENDEZVOUS", "CLOSURE_RDV"):
+            self._residual_active_target_xy[r] = None
+            return cg
+
+        s = int(self.step_count)
+        if self._residual_active_target_xy[r] is not None:
+            tx, ty = self._residual_active_target_xy[r]
+            arrived = math.hypot(pos_xy[0] - tx, pos_xy[1] - ty) <= 22.0
+            expired = (s - self._residual_target_set_step[r]) >= 24
+            if arrived or expired:
+                vp_k = (int(round(tx / 4.0)), int(round(ty / 4.0)))
+                self._residual_visited_vp_memory[r][vp_k] = (
+                    self._residual_visited_vp_memory[r].get(vp_k, 0) + 1
+                )
+                self._residual_active_target_xy[r] = None
+
+        cg_nodes = getattr(cg, "nodes", None) or {}
+        all_comm_eff0 = bool(
+            cg_nodes and all(self._node_effective_frontiers(r, cn, cg_nodes) == 0 for cn in cg_nodes.values())
+        )
+        stalled = bool((s >= 18 and self._residual_zero_gain_streak[r] >= 12) or all_comm_eff0)
+        if self._residual_active_target_xy[r] is None and stalled:
+            cand = select_residual_frontier_target(
+                env=self,
+                robot_id=r,
+                allow_belief_free_fallback=self.enable_residual_belief_viewpoint,
+                visited_vp_memory=self._residual_visited_vp_memory[r],
+                max_graph_retries=1,
+            )
+            if cand.get("has_candidate") and cand.get("path"):
+                self._residual_active_target_xy[r] = tuple(cand["target_xy"])
+                self._residual_active_path[r] = [tuple(p) for p in cand["path"]]
+                self._residual_target_set_step[r] = s
+                if (
+                    cand.get("source") == "belief_free_viewpoint"
+                    and self.enable_residual_belief_viewpoint
+                ):
+                    if inject_belief_viewpoint_node(self, r, cand["target_xy"]):
+                        self._update_topo_for_robot(r)
+                        cg = self.topo_managers[r].community_graph
+                        cg_nodes = getattr(cg, "nodes", None) or {}
+
+        if self._residual_active_target_xy[r] is not None and self._residual_active_path[r]:
+            tx, ty = self._residual_active_target_xy[r]
+            raw_path = self._residual_active_path[r]
+            first_fwd = len(raw_path) - 1
+            for idx_p, pt_p in enumerate(raw_path):
+                if math.hypot(pt_p[0] - pos_xy[0], pt_p[1] - pos_xy[1]) > 14.0:
+                    first_fwd = idx_p
+                    break
+            mp = list(raw_path[first_fwd:])
+            if not mp or math.hypot(mp[-1][0] - tx, mp[-1][1] - ty) > 4.0:
+                mp.append((tx, ty))
+            tcid = (
+                int(
+                    min(
+                        cg_nodes.keys(),
+                        key=lambda c: math.hypot(
+                            float(cg_nodes[c].centroid[0]) - tx,
+                            float(cg_nodes[c].centroid[1]) - ty,
+                        ),
+                    )
+                )
+                if cg_nodes
+                else 0
+            )
+            self.current_plans[r] = SlowPlan(
+                mode="EXPLORE",
+                target_sequence=[tcid] if cg_nodes else [],
+                rendezvous_hub=None,
+                predicted_teammate_cleared=[],
+                switch_to_rdv_after_first_comm=False,
+                reason_summary="residual_vf_router",
+                macro_path=mp,
+                created_step=s,
+                fast_behavior="THOROUGH_CLOSURE",
+            )
+            self.fast_behaviors[r] = "THOROUGH_CLOSURE"
+            self.i_rdv[r] = 0.0
+            self.anchor_b_from_first[r] = True
+        return cg
 
     # ------------------------------------------------------------------
     # Observation Building & Two-Stage CommChannel Interaction
@@ -3814,6 +3978,13 @@ class FastSlowEnv:
             else:
                 obs_fr_cnt = len(old_fr)
             newly_observed_frontiers_per_robot.append(max(0, obs_fr_cnt))
+
+            cur_free_i = int(np.count_nonzero(self.robot_beliefs[i] == 255))
+            if (cur_free_i - self._residual_self_belief_px[i]) > 4:
+                self._residual_zero_gain_streak[i] = 0
+            else:
+                self._residual_zero_gain_streak[i] += 1
+            self._residual_self_belief_px[i] = cur_free_i
 
         self.step_count += 1
         self.explored_rate = self.compute_team_explored_rate()

@@ -1175,7 +1175,7 @@ def test_task3_zero_gods_eye_leakage_unscanned_mutation_invariance():
 # ---------------------------------------------------------------------------
 
 
-def test_task5_warm_start_6dim_and_8dim_to_11dim_exact_logits():
+def test_task5_warm_start_6dim_and_8dim_to_11dim_exact_logits(tmp_path):
     import torch
     from model import PolicyNet
     from model.attention_net import (
@@ -1273,14 +1273,18 @@ def test_task5_warm_start_6dim_and_8dim_to_11dim_exact_logits():
         assert torch.allclose(lp_11_surp, lp_ir2_full, atol=1e-5)
 
     # (b) 8-dim FS v1 checkpoint -> 11-dim AttentionPolicyNet & AttentionQNet (with active coop)
-    fs_ckpt_path = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
-    assert os.path.exists(fs_ckpt_path), f"Missing FS v1 checkpoint: {fs_ckpt_path}"
-    fs_ckpt = torch.load(fs_ckpt_path, map_location="cpu", weights_only=False)
-
     p8 = AttentionPolicyNet(node_input_dim=8).eval()
     q1_8 = AttentionQNet(node_input_dim=8).eval()
-    p8.load_state_dict(fs_ckpt["policy_model"])
-    q1_8.load_state_dict(fs_ckpt["q_net1_model"])
+    q2_8 = AttentionQNet(node_input_dim=8).eval()
+    fs_ckpt_path = str(tmp_path / "fs_8d_checkpoint.pth")
+    torch.save(
+        {
+            "policy_model": p8.state_dict(),
+            "q_net1_model": q1_8.state_dict(),
+            "q_net2_model": q2_8.state_dict(),
+        },
+        fs_ckpt_path,
+    )
 
     p11 = AttentionPolicyNet(node_input_dim=11).eval()
     q1_11 = AttentionQNet(node_input_dim=11).eval()

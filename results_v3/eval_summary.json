@@ -1,0 +1,665 @@
+{
+  "configs": [
+    "Ours"
+  ],
+  "regimes": [
+    "ideal",
+    "range_25m",
+    "range_12m_drop50",
+    "range_8m_blackout30"
+  ],
+  "done_thresh": 0.99,
+  "cells": {
+    "Ours": {
+      "ideal": {
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 30,
+        "merged_95_fraction": "30/30",
+        "merged_99_count": 29,
+        "merged_99_fraction": "29/30",
+        "host_99_count": 29,
+        "host_99_fraction": "29/30",
+        "premature_closure_count": 1,
+        "premature_closure_fraction": "1/30",
+        "success_rate": 0.9666666666666667,
+        "explored_rate": {
+          "mean": 0.995638860664666,
+          "std": 0.0032674872593712895
+        },
+        "team_union_explored_rate": {
+          "mean": 0.995638860664666,
+          "std": 0.0032674872593712895
+        },
+        "host_explored_rate": {
+          "mean": 0.995638860664666,
+          "std": 0.0032674872593712895
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9956318088816436,
+          "std": 0.003271720631091047
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9956295359707111,
+          "std": 0.0032732151511688477
+        },
+        "decentralized_done": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "host_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "premature_closure": {
+          "mean": 0.03333333333333333,
+          "std": 0.18257418583505533
+        },
+        "all_merged_success_rate": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "merged_95_success": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "merged_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 4634.949469337962,
+          "std": 2514.223167086157
+        },
+        "total_travel_dist": {
+          "mean": 18892.621149997125,
+          "std": 11744.706358757325
+        },
+        "mean_travel_dist": {
+          "mean": 3999.0656146481583,
+          "std": 2178.70213516152
+        },
+        "steps": {
+          "mean": 102.86666666666666,
+          "std": 39.440687317692046
+        },
+        "steps_to_host_closure": {
+          "mean": 101.86666666666666,
+          "std": 39.440687317692046
+        },
+        "recall_propagation_steps": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "steps_to_95_coverage": {
+          "mean": 51.03333333333333,
+          "std": 15.990262841714845
+        },
+        "steps_to_99_coverage": {
+          "mean": 73.66666666666667,
+          "std": 37.4002888918709
+        },
+        "steps_to_full_merge": {
+          "mean": 73.66666666666667,
+          "std": 37.4002888918709
+        },
+        "overlap_ratio": {
+          "mean": 2.1976144661197723,
+          "std": 0.49551356991030454
+        },
+        "target_overlap_rate_pct": {
+          "mean": 92.58119545089448,
+          "std": 9.329498693662021
+        },
+        "bits_per_step": {
+          "mean": 278469.5264128626,
+          "std": 134946.059194395
+        },
+        "total_comm_mb": {
+          "mean": 3.5660800615946453,
+          "std": 2.2281036947482127
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 876.5333333333333,
+          "std": 496.94735260826957
+        },
+        "llm_calls": {
+          "mean": 36.1,
+          "std": 15.916484623139015
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 0.9594929200916605,
+          "std": 0.2863615510837275
+        },
+        "reconnect_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "rdv_switch_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "closure_rdv_events": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "event_a_triggers": {
+          "mean": 33.36666666666667,
+          "std": 13.894884529637302
+        },
+        "event_b_triggers": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 0.0,
+          "std": 0.0
+        }
+      },
+      "range_25m": {
+        "n_episodes": 30,
+        "full_merge_count": 29,
+        "full_merge_fraction": "29/30",
+        "merged_95_count": 29,
+        "merged_95_fraction": "29/30",
+        "merged_99_count": 26,
+        "merged_99_fraction": "26/30",
+        "host_99_count": 29,
+        "host_99_fraction": "29/30",
+        "premature_closure_count": 0,
+        "premature_closure_fraction": "0/30",
+        "success_rate": 0.9666666666666667,
+        "explored_rate": {
+          "mean": 0.9964559729182972,
+          "std": 0.0024865874647007685
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9964559729182972,
+          "std": 0.0024865874647007685
+        },
+        "host_explored_rate": {
+          "mean": 0.9962208493431476,
+          "std": 0.002472717332603291
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9947810241694783,
+          "std": 0.0050430706468415935
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9906742570837745,
+          "std": 0.017338805723048648
+        },
+        "decentralized_done": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "host_99_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505536
+        },
+        "premature_closure": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "all_merged_success_rate": {
+          "mean": 0.8666666666666667,
+          "std": 0.34574590364176044
+        },
+        "merged_95_success": {
+          "mean": 0.9666666666666667,
+          "std": 0.18257418583505533
+        },
+        "merged_99_success": {
+          "mean": 0.8666666666666667,
+          "std": 0.34574590364176044
+        },
+        "mission_compliance_rate": {
+          "mean": 0.9986269483493456,
+          "std": 0.0037264980915879815
+        },
+        "max_travel_dist": {
+          "mean": 6839.451173588709,
+          "std": 4569.718914579616
+        },
+        "total_travel_dist": {
+          "mean": 28370.459603964806,
+          "std": 21660.37987582596
+        },
+        "mean_travel_dist": {
+          "mean": 5954.548685670053,
+          "std": 4134.28538055788
+        },
+        "steps": {
+          "mean": 148.56666666666666,
+          "std": 82.2325060877465
+        },
+        "steps_to_host_closure": {
+          "mean": 146.7,
+          "std": 81.70010340600386
+        },
+        "recall_propagation_steps": {
+          "mean": 1.8666666666666667,
+          "std": 2.161310798523917
+        },
+        "steps_to_95_coverage": {
+          "mean": 55.6,
+          "std": 19.63213410852657
+        },
+        "steps_to_99_coverage": {
+          "mean": 78.26666666666667,
+          "std": 27.58802005535578
+        },
+        "steps_to_full_merge": {
+          "mean": 127.33333333333333,
+          "std": 76.82462488359933
+        },
+        "overlap_ratio": {
+          "mean": 2.5226792650124747,
+          "std": 0.5109122044676951
+        },
+        "target_overlap_rate_pct": {
+          "mean": 88.89095449751925,
+          "std": 10.585627967456226
+        },
+        "bits_per_step": {
+          "mean": 158818.62727283748,
+          "std": 68772.62850703452
+        },
+        "total_comm_mb": {
+          "mean": 2.772851753234863,
+          "std": 1.706414658597407
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 316.4,
+          "std": 136.07087402754746
+        },
+        "llm_calls": {
+          "mean": 49.8,
+          "std": 33.14170203524712
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 1.6598741996516273,
+          "std": 0.5007613271753145
+        },
+        "reconnect_events": {
+          "mean": 101.86666666666666,
+          "std": 66.04112268168576
+        },
+        "rdv_switch_events": {
+          "mean": 10.0,
+          "std": 17.376162823902135
+        },
+        "closure_rdv_events": {
+          "mean": 1.5333333333333334,
+          "std": 0.6288102248298565
+        },
+        "event_a_triggers": {
+          "mean": 34.733333333333334,
+          "std": 25.036433222520877
+        },
+        "event_b_triggers": {
+          "mean": 38.06666666666667,
+          "std": 26.24149561198871
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 47.56258334280459,
+          "std": 49.06569732160539
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 8.948399738732862,
+          "std": 32.26442503862815
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 72.85067873303166,
+          "std": 133.72699569362285
+        }
+      },
+      "range_12m_drop50": {
+        "n_episodes": 30,
+        "full_merge_count": 26,
+        "full_merge_fraction": "26/30",
+        "merged_95_count": 27,
+        "merged_95_fraction": "27/30",
+        "merged_99_count": 24,
+        "merged_99_fraction": "24/30",
+        "host_99_count": 26,
+        "host_99_fraction": "26/30",
+        "premature_closure_count": 1,
+        "premature_closure_fraction": "1/30",
+        "success_rate": 0.8666666666666667,
+        "explored_rate": {
+          "mean": 0.996966377535227,
+          "std": 0.002132131075303339
+        },
+        "team_union_explored_rate": {
+          "mean": 0.996966377535227,
+          "std": 0.002132131075303339
+        },
+        "host_explored_rate": {
+          "mean": 0.9967624297132773,
+          "std": 0.002191567117536388
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9942690501848158,
+          "std": 0.005821955573338819
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9861747527849422,
+          "std": 0.024628808473506198
+        },
+        "decentralized_done": {
+          "mean": 0.9,
+          "std": 0.30512857662936466
+        },
+        "host_99_success": {
+          "mean": 0.8666666666666667,
+          "std": 0.34574590364176044
+        },
+        "premature_closure": {
+          "mean": 0.03333333333333333,
+          "std": 0.18257418583505533
+        },
+        "all_merged_success_rate": {
+          "mean": 0.8,
+          "std": 0.4068381021724863
+        },
+        "merged_95_success": {
+          "mean": 0.9,
+          "std": 0.30512857662936466
+        },
+        "merged_99_success": {
+          "mean": 0.8,
+          "std": 0.4068381021724863
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 7833.631676062296,
+          "std": 4784.992488598933
+        },
+        "total_travel_dist": {
+          "mean": 32140.665736545645,
+          "std": 22254.62860266641
+        },
+        "mean_travel_dist": {
+          "mean": 6772.167684378206,
+          "std": 4214.389566882395
+        },
+        "steps": {
+          "mean": 182.16666666666666,
+          "std": 91.37836585935666
+        },
+        "steps_to_host_closure": {
+          "mean": 172.9,
+          "std": 86.91269896499193
+        },
+        "recall_propagation_steps": {
+          "mean": 9.266666666666667,
+          "std": 8.370446094210987
+        },
+        "steps_to_95_coverage": {
+          "mean": 69.5,
+          "std": 29.755034346569275
+        },
+        "steps_to_99_coverage": {
+          "mean": 96.2,
+          "std": 45.10095954327511
+        },
+        "steps_to_full_merge": {
+          "mean": 162.0,
+          "std": 93.83698263661736
+        },
+        "overlap_ratio": {
+          "mean": 2.681528277504683,
+          "std": 0.3836290224139011
+        },
+        "target_overlap_rate_pct": {
+          "mean": 86.95624719981,
+          "std": 10.842426326076781
+        },
+        "bits_per_step": {
+          "mean": 95822.67465528547,
+          "std": 36427.714637981204
+        },
+        "total_comm_mb": {
+          "mean": 2.046002991994222,
+          "std": 1.1978688993292264
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 171.16666666666666,
+          "std": 63.71222117017096
+        },
+        "llm_calls": {
+          "mean": 54.3,
+          "std": 37.75889938489495
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 2.528957086378796,
+          "std": 1.0116966033226786
+        },
+        "reconnect_events": {
+          "mean": 90.83333333333333,
+          "std": 46.76580192710329
+        },
+        "rdv_switch_events": {
+          "mean": 9.666666666666666,
+          "std": 16.278467549100757
+        },
+        "closure_rdv_events": {
+          "mean": 1.2333333333333334,
+          "std": 0.43018306715207627
+        },
+        "event_a_triggers": {
+          "mean": 72.06666666666666,
+          "std": 70.15939160144605
+        },
+        "event_b_triggers": {
+          "mean": 37.166666666666664,
+          "std": 17.80949636905941
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 69.01223471549996,
+          "std": 66.08891484732726
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 36.185499673416075,
+          "std": 53.52989529996942
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 119.90950226244344,
+          "std": 159.45924036150396
+        }
+      },
+      "range_8m_blackout30": {
+        "n_episodes": 30,
+        "full_merge_count": 25,
+        "full_merge_fraction": "25/30",
+        "merged_95_count": 27,
+        "merged_95_fraction": "27/30",
+        "merged_99_count": 22,
+        "merged_99_fraction": "22/30",
+        "host_99_count": 25,
+        "host_99_fraction": "25/30",
+        "premature_closure_count": 1,
+        "premature_closure_fraction": "1/30",
+        "success_rate": 0.8333333333333334,
+        "explored_rate": {
+          "mean": 0.9966356186208122,
+          "std": 0.0027003336607167128
+        },
+        "team_union_explored_rate": {
+          "mean": 0.9966356186208122,
+          "std": 0.0027003336607167128
+        },
+        "host_explored_rate": {
+          "mean": 0.9964484068185364,
+          "std": 0.0027051874543895385
+        },
+        "mean_ind_explored_rate": {
+          "mean": 0.9932911541298154,
+          "std": 0.006843295554654465
+        },
+        "min_ind_explored_rate": {
+          "mean": 0.9843150053880708,
+          "std": 0.025610934501684852
+        },
+        "decentralized_done": {
+          "mean": 0.8666666666666667,
+          "std": 0.34574590364176044
+        },
+        "host_99_success": {
+          "mean": 0.8333333333333334,
+          "std": 0.3790490217894517
+        },
+        "premature_closure": {
+          "mean": 0.03333333333333333,
+          "std": 0.18257418583505533
+        },
+        "all_merged_success_rate": {
+          "mean": 0.7333333333333333,
+          "std": 0.44977644510880366
+        },
+        "merged_95_success": {
+          "mean": 0.9,
+          "std": 0.3051285766293646
+        },
+        "merged_99_success": {
+          "mean": 0.7333333333333333,
+          "std": 0.44977644510880366
+        },
+        "mission_compliance_rate": {
+          "mean": 1.0,
+          "std": 0.0
+        },
+        "max_travel_dist": {
+          "mean": 8268.218572892334,
+          "std": 5011.436047531859
+        },
+        "total_travel_dist": {
+          "mean": 33672.658723105225,
+          "std": 23577.436889950168
+        },
+        "mean_travel_dist": {
+          "mean": 7072.4799345744805,
+          "std": 4445.842954026416
+        },
+        "steps": {
+          "mean": 201.13333333333333,
+          "std": 99.01540574432165
+        },
+        "steps_to_host_closure": {
+          "mean": 170.83333333333334,
+          "std": 87.00340196810116
+        },
+        "recall_propagation_steps": {
+          "mean": 30.3,
+          "std": 29.731151664716
+        },
+        "steps_to_95_coverage": {
+          "mean": 79.03333333333333,
+          "std": 35.95253895723172
+        },
+        "steps_to_99_coverage": {
+          "mean": 106.0,
+          "std": 47.416714643532686
+        },
+        "steps_to_full_merge": {
+          "mean": 193.8,
+          "std": 87.09542923198352
+        },
+        "overlap_ratio": {
+          "mean": 2.820335925048819,
+          "std": 0.43091611096080235
+        },
+        "target_overlap_rate_pct": {
+          "mean": 86.8712047905863,
+          "std": 10.403579875064228
+        },
+        "bits_per_step": {
+          "mean": 64557.16387566983,
+          "std": 29458.165096772118
+        },
+        "total_comm_mb": {
+          "mean": 1.5785099029541017,
+          "std": 1.0007131510455294
+        },
+        "high_bw_sync_pair_steps": {
+          "mean": 127.9,
+          "std": 58.54697495056486
+        },
+        "llm_calls": {
+          "mean": 53.166666666666664,
+          "std": 37.16977204696026
+        },
+        "blocking_wait_ratio": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "async_llm_compute_ratio": {
+          "mean": 2.760317824313749,
+          "std": 0.666666335120054
+        },
+        "reconnect_events": {
+          "mean": 71.86666666666666,
+          "std": 43.44535476405633
+        },
+        "rdv_switch_events": {
+          "mean": 8.1,
+          "std": 12.169350987142899
+        },
+        "closure_rdv_events": {
+          "mean": 1.4,
+          "std": 0.6214554662658653
+        },
+        "event_a_triggers": {
+          "mean": 54.06666666666667,
+          "std": 49.98891831219184
+        },
+        "event_b_triggers": {
+          "mean": 31.2,
+          "std": 15.842761863017316
+        },
+        "degradation_rate_max_dist_pct": {
+          "mean": 78.38853751459202,
+          "std": 55.4076561184142
+        },
+        "degradation_rate_steps95_pct": {
+          "mean": 54.86610058785107,
+          "std": 54.08960501020839
+        },
+        "degradation_rate_full_merge_pct": {
+          "mean": 163.07692307692307,
+          "std": 149.69147680173305
+        }
+      }
+    }
+  },
+  "total_episodes": 120
+}

@@ -102,7 +102,7 @@ from planner.mock_slow_planner import (  # noqa: E402
 from planner.reflection_manager import ReflectionManager  # noqa: E402
 
 
-DEFAULT_OUTPUT_DIR: str = os.path.join(_PROJECT_ROOT, "results_v2")
+DEFAULT_OUTPUT_DIR: str = os.path.join(_PROJECT_ROOT, "results_v3")
 
 ALL_CONFIGS: Tuple[str, ...] = (
     "IR2 (Native)",

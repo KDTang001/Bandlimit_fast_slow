@@ -615,12 +615,11 @@ def _effective_node_frontiers(
     if not info:
         return 0
     raw_fr = int(info.get("frontier_count", 0))
-    if raw_fr <= 0:
-        return 0
     if has_vfr is None:
         has_vfr = any(int(c.get("valid_frontier_count") or 0) > 0 for c in communities.values())
-    if has_vfr:
-        return min(raw_fr, int(info.get("valid_frontier_count") or 0))
+    vfr_raw = info.get("valid_frontier_count")
+    if has_vfr and vfr_raw is not None:
+        return int(vfr_raw)
     return raw_fr
 
 

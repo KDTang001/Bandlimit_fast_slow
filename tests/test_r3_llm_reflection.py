@@ -995,8 +995,8 @@ def test_complex_maze_stepwise_trace_with_live_vllm_and_dual_events():
 
     v2_best = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint_best.pth")
     v2_last = os.path.join(PROJECT_ROOT, "model", "fast_slow_v2", "checkpoint.pth")
-    legacy_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
-    ckpt_path = v2_best if os.path.isfile(v2_best) else (v2_last if os.path.isfile(v2_last) else legacy_ckpt)
+    ir2_ckpt = os.path.join(PROJECT_ROOT, "model", "stage2", "checkpoint.pth")
+    ckpt_path = v2_best if os.path.isfile(v2_best) else (v2_last if os.path.isfile(v2_last) else ir2_ckpt)
     ckpt = torch.load(ckpt_path, map_location="cpu")
     net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,

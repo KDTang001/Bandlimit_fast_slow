@@ -1,10 +1,10 @@
-"""Publication-grade Visualization Suite for Bandlimit_fast_slow (ProcTHOR v2).
+"""Publication-grade Visualization Suite for Bandlimit_fast_slow (ProcTHOR v3).
 
 Generates 4 figures at 300 DPI strictly from real experimental logs & outputs:
-  1. results_v2/fig1_rl_convergence.png   (from results_v2/rl_training_log.csv)
-  2. results_v2/fig2_comm_degradation.png (from results_v2/eval_summary.json)
-  3. results_v2/fig3_ablation_metrics.png (from results_v2/eval_summary.json)
-  4. results_v2/fig4_trajectories.png     (from results_v2/fig4_trajectory_showcase.json + .npz)
+  1. results_v3/fig1_rl_convergence.png   (from results_v3/rl_training_log.csv)
+  2. results_v3/fig2_comm_degradation.png (from results_v3/eval_summary.json)
+  3. results_v3/fig3_ablation_metrics.png (from results_v3/eval_summary.json)
+  4. results_v3/fig4_trajectories.png     (from results_v3/fig4_trajectory_showcase.json + .npz)
 """
 
 from __future__ import annotations
@@ -768,7 +768,7 @@ def plot_fig4_trajectories(showcase_json: str, showcase_npz: str, out_path: str)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate publication figures for Bandlimit_fast_slow.")
-    parser.add_argument("--results-dir", type=str, default=os.path.join(_PROJECT_ROOT, "results_v2"))
+    parser.add_argument("--results-dir", type=str, default=os.path.join(_PROJECT_ROOT, "results_v3"))
     parser.add_argument("--figs", nargs="+", type=int, default=[1, 2, 3, 4])
     parser.add_argument("--rolling-window", type=int, default=15)
     args = parser.parse_args()

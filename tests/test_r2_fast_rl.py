@@ -627,7 +627,7 @@ def _make_synthetic_procthor_building(size: int = 400) -> ProcTHORBuilding:
     )
 
 
-def test_zero_llm_calls_in_rl_training_loop():
+def test_zero_llm_calls_in_rl_training_loop(tmp_path):
     forbidden_modules = {
         "openai",
         "vllm",
@@ -671,9 +671,9 @@ def test_zero_llm_calls_in_rl_training_loop():
     for req_param in ("dataset", "warm_start_fs", "warm_start_ir2"):
         assert req_param in sig_params, f"Missing parameter {req_param} on train_fast_rl"
     cli_parser = tfr.build_arg_parser()
-    parsed = cli_parser.parse_args(["--dataset", "procthor", "--warm-start-fs", "model/fast_slow/checkpoint.pth"])
+    parsed = cli_parser.parse_args(["--dataset", "procthor", "--warm-start-fs", "model/fast_slow_v2/checkpoint.pth"])
     assert parsed.dataset == "procthor"
-    assert parsed.warm_start_fs == "model/fast_slow/checkpoint.pth"
+    assert parsed.warm_start_fs == "model/fast_slow_v2/checkpoint.pth"
 
     # 2. Verify ProcTHOR & Dungeon curriculum spec selection
     rng = random.Random(7)
@@ -717,8 +717,36 @@ def test_zero_llm_calls_in_rl_training_loop():
     assert {"A", "B", "C"}.issubset({s["mission_directive"] for s in stage_b_specs})
 
     # 3. Verify 8 -> 11 warm-start lifting + _CurriculumSlowPlanner across directives, modes & behaviors
-    base_fs_ckpt = os.path.join(PROJECT_ROOT, "model", "fast_slow", "checkpoint.pth")
-    assert os.path.exists(base_fs_ckpt)
+    base_fs_ckpt = str(tmp_path / "fs_8d_checkpoint.pth")
+    p8_src = AttentionPolicyNet(
+        node_input_dim=8,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    q1_8_src = AttentionQNet(
+        node_input_dim=8,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    q2_8_src = AttentionQNet(
+        node_input_dim=8,
+        embedding_dim=EMBEDDING_DIM,
+        co_feature_dim=CO_FEATURE_DIM,
+        k_size=K_SIZE,
+        max_teammates=MAX_TEAMMATES,
+    )
+    torch.save(
+        {
+            "policy_model": p8_src.state_dict(),
+            "q_net1_model": q1_8_src.state_dict(),
+            "q_net2_model": q2_8_src.state_dict(),
+        },
+        base_fs_ckpt,
+    )
     policy_net = AttentionPolicyNet(
         node_input_dim=NODE_INPUT_DIM,
         embedding_dim=EMBEDDING_DIM,
@@ -890,7 +918,7 @@ def test_zero_llm_calls_in_rl_training_loop():
 
 
 def test_rl_training_log_and_checkpoint_loading():
-    log_path = os.path.join(PROJECT_ROOT, "results_v2", "rl_training_log.csv")
+    log_path = os.path.join(PROJECT_ROOT, "results_v3", "rl_training_log.csv")
     assert os.path.exists(log_path), f"Missing training log: {log_path}"
     df = pd.read_csv(log_path)
     assert len(df) >= 1700, f"Expected >= 1700 training episodes, got {len(df)}"

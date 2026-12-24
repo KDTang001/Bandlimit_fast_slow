@@ -1191,6 +1191,10 @@ class TopoCommunityManager:
         candidates = list(self.communities.values())
         if is_in_unknown:
             frontier_candidates = [c for c in candidates if c.frontier_count > 0]
+            if not frontier_candidates:
+                frontier_candidates = [
+                    c for c in candidates if int(getattr(c, "valid_frontier_count", 0) or 0) > 0
+                ]
             if frontier_candidates:
                 candidates = frontier_candidates
 
