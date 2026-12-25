@@ -777,6 +777,11 @@ class FastSlowEnv:
         self._recent_blockage_step: List[int] = [-999 for _ in range(self.n_agent)]
         self._recent_stall_step: List[int] = [-999 for _ in range(self.n_agent)]
         self._pending_event_a_replan: List[bool] = [False for _ in range(self.n_agent)]
+        self._last_event_a_reason: List[str] = ["" for _ in range(self.n_agent)]
+        self._last_rf_refl_step: List[int] = [-999 for _ in range(self.n_agent)]
+        self._last_event_b_pair_step: Dict[Tuple[int, int], int] = {}
+        self._rf_connected_streak: List[int] = [0 for _ in range(self.n_agent)]
+        self._rf_offline_streak: List[int] = [0 for _ in range(self.n_agent)]
 
         self.robot_positions: List[np.ndarray] = []
         for i in range(self.n_agent):
@@ -835,6 +840,8 @@ class FastSlowEnv:
         self.last_event_b_force_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.last_rdv_step: List[int] = [-100 for _ in range(self.n_agent)]
         self.rdv_entered_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self._last_fast_closure_step: List[int] = [-1 for _ in range(self.n_agent)]
+        self._local_cleared_ea_fired: List[bool] = [False for _ in range(self.n_agent)]
 
         self.i_rdv: List[float] = [0.0 for _ in range(self.n_agent)]
         self.fast_behaviors: List[str] = ["BALANCED_SWEEP" for _ in range(self.n_agent)]
@@ -1705,6 +1712,18 @@ class FastSlowEnv:
             rdv_hub = getattr(plan, "rendezvous_hub", None)
             switch_rdv = bool(getattr(plan, "switch_to_rdv_after_first_comm", False)) and mode == "EXPLORE"
 
+        # Protect an active residual_vf_router tail sweep from delayed EXPLORE/BACKBONE_FAST overwrites
+        if (
+            self._residual_active_target_xy[robot_id] is not None
+            and prev_plan is not None
+            and str(getattr(prev_plan, "reason_summary", "")) == "residual_vf_router"
+            and mode == "EXPLORE"
+            and "residual_vf_router" not in str(getattr(plan, "reason_summary", ""))
+            and len(self.valid_frontiers[robot_id]) > 0
+        ):
+            self._pending_event_a_replan[robot_id] = False
+            return
+
         fast_behavior = str(getattr(plan, "fast_behavior", "BALANCED_SWEEP") or "BALANCED_SWEEP").upper()
         if fast_behavior not in ("BACKBONE_FAST", "BALANCED_SWEEP", "THOROUGH_CLOSURE"):
             fast_behavior = "BALANCED_SWEEP"
@@ -1761,16 +1780,69 @@ class FastSlowEnv:
                     else:
                         adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(robot_id, cg, pos_xy)
 
-        # Ensure macro_path exists if downgraded to EXPLORE from an RDV plan
-        if adopted.mode == "EXPLORE" and raw_mode != "EXPLORE":
-            has_valid_frontier = any(
-                (cid in cg.nodes and self._node_effective_frontiers(robot_id, cg.nodes[cid], cg.nodes) > 0)
-                for cid in adopted.target_sequence
+        # Repair stale or downgraded EXPLORE plans before fast execution without wiping valid plans when no open vfr comms exist
+        adopted_anchor_fb = False
+        is_delayed_or_downgraded = (raw_mode != "EXPLORE") or (
+            int(getattr(plan, "created_step", cur_step)) < cur_step
+        )
+        if (
+            adopted.mode == "EXPLORE"
+            and is_delayed_or_downgraded
+            and "bootstrap" not in str(adopted.reason_summary)
+            and str(adopted.reason_summary) != "residual_vf_router"
+            and getattr(cg, "nodes", None)
+        ):
+            self._sync_valid_frontiers(robot_id)
+            has_open_vfr_ad = any(
+                int(getattr(cn, "valid_frontier_count", 0) or 0) > 0
+                for cn in cg.nodes.values()
             )
-            if not has_valid_frontier and getattr(cg, "nodes", None):
-                adopted.target_sequence, adopted.macro_path = self._pick_explore_fallback(
-                    robot_id, cg, pos_xy
-                )
+            if len(self.valid_frontiers[robot_id]) > 0 and (has_open_vfr_ad or raw_mode != "EXPLORE" or not adopted.target_sequence):
+                open_stops = [
+                    int(cid)
+                    for cid in adopted.target_sequence
+                    if (
+                        int(cid) in cg.nodes
+                        and self._node_effective_frontiers(robot_id, cg.nodes[int(cid)], cg.nodes) > 0
+                    )
+                ]
+                if not open_stops:
+                    if has_open_vfr_ad or raw_mode != "EXPLORE" or not adopted.target_sequence:
+                        fb_seq, fb_mp = self._pick_explore_fallback(robot_id, cg, pos_xy)
+                        if fb_seq and (list(fb_seq) != list(adopted.target_sequence) or not adopted.macro_path):
+                            adopted.target_sequence = fb_seq
+                            fwd_mp = [pt for pt in fb_mp if math.hypot(pt[0] - pos_xy[0], pt[1] - pos_xy[1]) > 15.0]
+                            adopted.macro_path = fwd_mp if fwd_mp else fb_mp
+                            adopted_anchor_fb = bool(fwd_mp)
+                elif not adopted.target_sequence or int(adopted.target_sequence[0]) != int(open_stops[0]):
+                    adopted.target_sequence = open_stops
+                    c_now_ad = min(
+                        cg.nodes.keys(),
+                        key=lambda c: math.hypot(
+                            float(cg.nodes[c].centroid[0]) - pos_xy[0],
+                            float(cg.nodes[c].centroid[1]) - pos_xy[1],
+                        ),
+                    )
+                    comm_dad = {
+                        cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+                        for cid, cn in cg.nodes.items()
+                    }
+                    new_mp_ad: List[Tuple[float, float]] = []
+                    prev_cad = c_now_ad
+                    for dst_cad in open_stops:
+                        for hcad in _astar_community_path(prev_cad, dst_cad, comm_dad, cg.adj):
+                            ptad = comm_dad[hcad]["centroid"]
+                            if not new_mp_ad or math.hypot(ptad[0] - new_mp_ad[-1][0], ptad[1] - new_mp_ad[-1][1]) > 1e-3:
+                                new_mp_ad.append(ptad)
+                        prev_cad = dst_cad
+                    fwd_mp_ad = [pt for pt in new_mp_ad if math.hypot(pt[0] - pos_xy[0], pt[1] - pos_xy[1]) > 15.0]
+                    if fwd_mp_ad:
+                        adopted.macro_path = fwd_mp_ad
+                        adopted_anchor_fb = True
+                    elif new_mp_ad:
+                        adopted.macro_path = new_mp_ad
+                else:
+                    adopted.target_sequence = open_stops
 
         in_rdv = adopted.mode in ("RENDEZVOUS", "CLOSURE_RDV")
         prev_in_rdv = prev_mode in ("RENDEZVOUS", "CLOSURE_RDV")
@@ -1828,6 +1900,8 @@ class FastSlowEnv:
                 "next_replan_step": max(raw_next, cur_step + 1),
             }
         self.plan_adopted_step[robot_id] = cur_step
+        if "bootstrap" not in str(adopted.reason_summary):
+            self._pending_event_a_replan[robot_id] = False
         if not hasattr(self.slow_planner, "submit_plan_request"):
             self.last_replan_step[robot_id] = cur_step
         self.awaiting_first_comm_switch[robot_id] = bool(
@@ -1836,7 +1910,7 @@ class FastSlowEnv:
             and adopted.mode == "EXPLORE"
             and adopted.switch_to_rdv_after_first_comm
         )
-        self.anchor_b_from_first[robot_id] = False
+        self.anchor_b_from_first[robot_id] = bool(adopted_anchor_fb)
         if self.reflection_manager is not None and self._is_direct_reflection_manager():
             target_cid = (
                 int(adopted.target_sequence[0])
@@ -2481,6 +2555,7 @@ class FastSlowEnv:
     def _record_event_a_stall(self, robot_id: int, res: Any, default_triggered: bool = False) -> bool:
         force_re = bool(getattr(res, "force_replan", getattr(res, "triggered", default_triggered)))
         reason = str(getattr(res, "reason", getattr(res, "trigger_reason", "")))
+        self._last_event_a_reason[int(robot_id)] = reason if force_re else ""
         if force_re and reason in _STALL_EVENT_A_REASONS:
             self._recent_stall_step[int(robot_id)] = int(self.step_count)
         return force_re
@@ -2550,8 +2625,13 @@ class FastSlowEnv:
                                 geo_dist = float(d_sum)
 
             if nodes and hasattr(self.reflection_manager, "snapshot_pre_merge"):
+                rm_snaps = (
+                    getattr(self.reflection_manager._get_state(rid), "snapshots", {})
+                    if hasattr(self.reflection_manager, "_get_state")
+                    else {}
+                )
                 for tid in range(self.n_agent):
-                    if tid != rid:
+                    if tid != rid and int(tid) not in rm_snaps:
                         self.reflection_manager.snapshot_pre_merge(
                             robot_id=rid,
                             teammate_id=tid,
@@ -2559,21 +2639,63 @@ class FastSlowEnv:
                             communities=nodes,
                             step=self.step_count,
                         )
-            if in_flight or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV"):
+            if (
+                in_flight
+                or self.host_confirmed[rid]
+                or self.recall_received[rid]
+                or self.stand_down[rid]
+                or plan_mode in ("RENDEZVOUS", "CLOSURE_RDV")
+                or (plan is not None and str(getattr(plan, "reason_summary", "")) == "residual_vf_router")
+            ):
+                return False
+            has_active_plan_or_sync = bool(
+                self.last_replan_step[rid] >= 0
+                or not hasattr(self.slow_planner, "submit_plan_request")
+                or (
+                    self.plan_adopted_step[rid] > 0
+                    and plan is not None
+                    and "bootstrap" not in str(getattr(plan, "reason_summary", ""))
+                )
+            )
+            if not has_active_plan_or_sync:
+                self._pending_blockage_discovered[rid] = False
+                self._pending_rf_blackout_entry[rid] = False
                 return False
             blockage_disc = bool(self._pending_blockage_discovered[rid])
-            rf_blackout = bool(self._pending_rf_blackout_entry[rid])
+            raw_rf_blackout = bool(self._pending_rf_blackout_entry[rid])
+            rf_blackout = bool(
+                raw_rf_blackout and (int(self.step_count) - self._last_rf_refl_step[rid]) >= 30
+            )
+            if rf_blackout:
+                self._last_rf_refl_step[rid] = int(self.step_count)
             self._pending_blockage_discovered[rid] = False
             self._pending_rf_blackout_entry[rid] = False
             self._sync_valid_frontiers(rid)
-            local_frontiers_cleared = bool(len(self.valid_frontiers[rid]) == 0)
+            vf_cnt = int(len(self.valid_frontiers[rid]))
+            local_frontiers_cleared = bool(vf_cnt == 0)
+            if not local_frontiers_cleared:
+                self._local_cleared_ea_fired[rid] = False
+            elif self._local_cleared_ea_fired[rid]:
+                return False
             has_unsynced_peers = bool(len(self._get_unsynced_peers(rid)) > 0)
+            # In low-frontier sliver tail (0 < valid_frontiers <= 15), suppress 700px/10step
+            # mi_stall interrupts for all robots (heavy uses residual_vf_router; light uses heartbeat).
+            in_low_vf_tail = bool(0 < vf_cnt <= 15)
+            rm_delta_free = (
+                max(
+                    delta_free,
+                    float(getattr(self.reflection_manager, "window_size", 10))
+                    * float(getattr(self.reflection_manager, "i_ref", 200.0)),
+                )
+                if in_low_vf_tail
+                else delta_free
+            )
             target_comm_obj = nodes.get(target_cid) if (target_cid is not None and isinstance(nodes, dict)) else None
             res = _call_with_supported_kwargs(
                 self.reflection_manager.update_step,
                 required_kwargs={
                     "step": self.step_count,
-                    "delta_free": delta_free,
+                    "delta_free": rm_delta_free,
                     "target_community_id": target_cid,
                     "target_frontier_count": target_frontiers,
                     "geo_dist_to_target": geo_dist,
@@ -2587,7 +2709,10 @@ class FastSlowEnv:
                     "has_unsynced_peers": has_unsynced_peers,
                 },
             )
-            return self._record_event_a_stall(rid, res, default_triggered=False)
+            triggered_ea = self._record_event_a_stall(rid, res, default_triggered=False)
+            if local_frontiers_cleared and triggered_ea:
+                self._local_cleared_ea_fired[rid] = True
+            return triggered_ea
 
         if hasattr(self.reflection_manager, "check_event_a"):
             res = _call_with_supported_kwargs(
@@ -2604,6 +2729,67 @@ class FastSlowEnv:
             )
             return self._record_event_a_stall(rid, res, default_triggered=bool(res))
         return False
+
+    def _track_rf_blackout_state(self, robot_id: int, has_any_link_now: bool) -> bool:
+        """Detect sustained RF blackout entry (>=3 offline steps after >=2 connected steps)."""
+        rid = int(robot_id)
+        if has_any_link_now:
+            self._rf_connected_streak[rid] += 1
+            self._rf_offline_streak[rid] = 0
+            self._prev_any_comm_link[rid] = True
+            return False
+        self._rf_offline_streak[rid] += 1
+        if (
+            self._prev_any_comm_link[rid]
+            and self._rf_connected_streak[rid] >= 2
+            and self._rf_offline_streak[rid] == 3
+        ):
+            self._pending_rf_blackout_entry[rid] = True
+            self._prev_any_comm_link[rid] = False
+            self._rf_connected_streak[rid] = 0
+            return True
+        return False
+
+    def _can_fire_event_b_stage3(self, robot_id: int) -> bool:
+        """Allow Stage-3 Event-B processing/replan only after initial LLM submission."""
+        rid = int(robot_id)
+        return bool(
+            self.last_replan_step[rid] >= 0
+            or not hasattr(self.slow_planner, "submit_plan_request")
+        )
+
+    def _filter_meaningful_event_b_peers(
+        self,
+        robot_id: int,
+        reconnected_peers: Sequence[int],
+        pre_merge_last_hbw: Optional[np.ndarray],
+        delta_m_row: Optional[np.ndarray],
+    ) -> List[int]:
+        """Exclude transient short packet-drop reconnects and respect per-pair Event B cooldown."""
+        rid = int(robot_id)
+        dm_thresh = max(250, int(0.0015 * float(self.map_area)))
+        meaningful: List[int] = []
+        for peer in reconnected_peers:
+            pid = int(peer)
+            if (int(self.step_count) - self._last_event_b_pair_step.get((rid, pid), -999)) < 20:
+                continue
+            dm = (
+                int(delta_m_row[pid])
+                if (delta_m_row is not None and 0 <= pid < len(delta_m_row))
+                else 0
+            )
+            if dm >= dm_thresh:
+                meaningful.append(pid)
+                continue
+            prev_hbw = (
+                int(pre_merge_last_hbw[pid])
+                if (pre_merge_last_hbw is not None and 0 <= pid < len(pre_merge_last_hbw))
+                else -1
+            )
+            disc = int(self.step_count) - max(0, prev_hbw) if prev_hbw >= 0 else int(self.step_count)
+            if prev_hbw < 0 or disc >= 5:
+                meaningful.append(pid)
+        return meaningful
 
     def _check_event_b_trigger(
         self,
@@ -2637,6 +2823,8 @@ class FastSlowEnv:
                     },
                     optional_kwargs={"teammate_speed_bias_out": bias_out},
                 )
+                if bool(getattr(ev_b, "triggered", False)):
+                    self._last_event_b_pair_step[(rid, tid)] = int(self.step_count)
                 if bool(getattr(ev_b, "force_replan", getattr(ev_b, "triggered", False))):
                     any_force = True
             return any_force
@@ -2796,6 +2984,13 @@ class FastSlowEnv:
                 or self.last_reconnected_step[i] == self.step_count - 1
                 or target_cleared
                 or self._pending_blockage_discovered[i]
+                or (
+                    len(self.valid_frontiers[i]) == 0
+                    and any(
+                        int(getattr(cn, "valid_frontier_count", 0) or 0) > 0
+                        for cn in tm.communities.values()
+                    )
+                )
             )
             if need_topo:
                 self._update_topo_for_robot(i)
@@ -2828,6 +3023,8 @@ class FastSlowEnv:
                 and not self._is_ideal_comm()
                 and self.enable_slow_rdv
             )
+            if (not closure_needed) or (plan is not None and plan.mode == "CLOSURE_RDV"):
+                self._last_fast_closure_step[i] = -1
 
             # Async LLM slow planner path (R3/R4) vs synchronous MockSlowPlanner/HeuristicSlowPlanner
             if hasattr(self.slow_planner, "poll_completed_plan") and hasattr(
@@ -2839,6 +3036,70 @@ class FastSlowEnv:
                     self.reflection_manager is not None
                     and getattr(self.reflection_manager, "is_periodic_only", False)
                 )
+
+                # Repair cleared/exhausted EXPLORE head targets with open local fallback BEFORE Event-A runs
+                # (only when an open valid-frontier community exists and target actually changes; keep periodic_only clean).
+                cg_nodes_pre = getattr(cg, "nodes", {}) or {}
+                has_open_vfr_pre = bool(
+                    cg_nodes_pre
+                    and any(int(getattr(cn, "valid_frontier_count", 0) or 0) > 0 for cn in cg_nodes_pre.values())
+                )
+                pre_plan_i = self.current_plans[i]
+                pre_exhausted_explore = bool(
+                    (not periodic_only)
+                    and has_open_vfr_pre
+                    and pre_plan_i is not None
+                    and pre_plan_i.mode == "EXPLORE"
+                    and str(getattr(pre_plan_i, "reason_summary", "")) != "residual_vf_router"
+                    and cg_nodes_pre
+                    and len(self.valid_frontiers[i]) > 0
+                    and (
+                        not pre_plan_i.target_sequence
+                        or int(pre_plan_i.target_sequence[0]) not in cg_nodes_pre
+                        or self._node_effective_frontiers(i, cg_nodes_pre[int(pre_plan_i.target_sequence[0])], cg_nodes_pre) == 0
+                    )
+                )
+                if pre_exhausted_explore and pre_plan_i is not None:
+                    old_seq_pre = [int(c) for c in (pre_plan_i.target_sequence or [])]
+                    open_rem_pre = [
+                        int(c) for c in pre_plan_i.target_sequence
+                        if int(c) in cg_nodes_pre and self._node_effective_frontiers(i, cg_nodes_pre[int(c)], cg_nodes_pre) > 0
+                    ]
+                    if open_rem_pre and not target_cleared:
+                        fb_seq_pre = open_rem_pre
+                        c_now_pre = min(
+                            cg_nodes_pre.keys(),
+                            key=lambda c: math.hypot(
+                                float(cg_nodes_pre[c].centroid[0]) - pos_xy[0],
+                                float(cg_nodes_pre[c].centroid[1]) - pos_xy[1],
+                            ),
+                        )
+                        comm_dpre = {
+                            cid: {"centroid": (float(cn.centroid[0]), float(cn.centroid[1]))}
+                            for cid, cn in cg_nodes_pre.items()
+                        }
+                        fb_mp_pre: List[Tuple[float, float]] = []
+                        prev_cpre = c_now_pre
+                        for dst_cpre in open_rem_pre:
+                            for hcpre in _astar_community_path(prev_cpre, dst_cpre, comm_dpre, cg.adj):
+                                ptpre = comm_dpre[hcpre]["centroid"]
+                                if not fb_mp_pre or math.hypot(ptpre[0] - fb_mp_pre[-1][0], ptpre[1] - fb_mp_pre[-1][1]) > 1e-3:
+                                    fb_mp_pre.append(ptpre)
+                            prev_cpre = dst_cpre
+                    else:
+                        fb_seq_pre, fb_mp_pre = self._pick_explore_fallback(i, cg, pos_xy)
+                    if fb_seq_pre and any(
+                        int(c) in cg_nodes_pre
+                        and self._node_effective_frontiers(i, cg_nodes_pre[int(c)], cg_nodes_pre) > 0
+                        for c in fb_seq_pre
+                    ):
+                        head_diff_pre = (not old_seq_pre) or (int(fb_seq_pre[0]) != int(old_seq_pre[0]))
+                        pre_plan_i.target_sequence = fb_seq_pre
+                        if head_diff_pre and fb_mp_pre:
+                            fwd_mp_pre = [pt for pt in fb_mp_pre if math.hypot(pt[0] - pos_xy[0], pt[1] - pos_xy[1]) > 15.0]
+                            pre_plan_i.macro_path = fwd_mp_pre if fwd_mp_pre else fb_mp_pre
+                            self.anchor_b_from_first[i] = bool(fwd_mp_pre)
+                        target_cleared = False
 
                 event_a_trigger = (
                     False
@@ -2872,15 +3133,18 @@ class FastSlowEnv:
                     self.reflection_manager is None
                     or getattr(self.reflection_manager, "enabled_event_a", True)
                 )
-                plan_exhausted = (
-                    self.current_plans[i] is None
-                    or not self.current_plans[i].target_sequence
-                    or (
-                        self.current_plans[i].mode == "EXPLORE"
-                        and all(
-                            (int(c) not in getattr(cg, "nodes", {}))
-                            or self._node_effective_frontiers(i, cg.nodes[int(c)], cg.nodes) == 0
-                            for c in self.current_plans[i].target_sequence
+                plan_exhausted = bool(
+                    len(self.valid_frontiers[i]) > 0
+                    and (
+                        self.current_plans[i] is None
+                        or not self.current_plans[i].target_sequence
+                        or (
+                            self.current_plans[i].mode == "EXPLORE"
+                            and all(
+                                (int(c) not in getattr(cg, "nodes", {}))
+                                or self._node_effective_frontiers(i, cg.nodes[int(c)], cg.nodes) == 0
+                                for c in self.current_plans[i].target_sequence
+                            )
                         )
                     )
                 )
@@ -2897,52 +3161,78 @@ class FastSlowEnv:
                     if not has_submitted_llm:
                         should_submit = self.step_count >= init_phase
                     else:
-                        min_gap_ok = (self.step_count - self.last_replan_step[i]) >= 10
+                        interval_max = max(1, int(self.fs_config.llm.plan_interval_max))
+                        interval_min = max(1, min(int(self.fs_config.llm.plan_interval_min), interval_max))
+                        adopt_grace = max(8, interval_min // 2)
+                        min_gap_ok = (
+                            (self.step_count - self.last_replan_step[i]) >= interval_min
+                            and (
+                                self.plan_adopted_step[i] <= 0
+                                or (self.step_count - self.plan_adopted_step[i]) >= adopt_grace
+                            )
+                        )
                         if event_a_trigger and event_a_enabled:
-                            self._pending_event_a_replan[i] = True
+                            ev_reason = self._last_event_a_reason[i]
+                            if ev_reason != "rf_blackout_entry" or (plan_exhausted and not is_residual_plan):
+                                self._pending_event_a_replan[i] = True
                         periodic_due = (
                             self.current_plans[i] is None
-                            or (self.step_count - self.last_replan_step[i]) >= (self.fs_config.llm.plan_interval_max + (i % 3) * 2)
+                            or (self.step_count - self.last_replan_step[i]) >= (interval_max + (i % 3) * 2)
                         )
                         fast_closure_due = bool(
                             closure_needed
+                            and self._last_fast_closure_step[i] < 0
                             and (self.current_plans[i] is None or self.current_plans[i].mode == "EXPLORE")
                             and (self.step_count - self.last_replan_step[i]) >= 4
+                        )
+                        is_residual_plan = bool(
+                            self.current_plans[i] is not None
+                            and str(getattr(self.current_plans[i], "reason_summary", "")) == "residual_vf_router"
                         )
                         if event_a_enabled:
                             should_submit = (
                                 periodic_due
                                 or fast_closure_due
-                                or (plan_exhausted and min_gap_ok)
-                                or (min_gap_ok and (self._pending_event_a_replan[i] or target_cleared))
+                                or (plan_exhausted and (not is_residual_plan) and min_gap_ok)
+                                or (min_gap_ok and self._pending_event_a_replan[i])
                             )
                         else:
                             should_submit = periodic_due or fast_closure_due
-                # Keep non-Event-A ablations (Fixed-30 / w/o MI) locally guided when target_sequence exhausts between ticks
+                # Keep EXPLORE configs locally guided without snapping backward or clobbering existing plans when all valid_frontier_count==0
+                cg_nodes_fb = getattr(cg, "nodes", {}) or {}
+                has_open_vfr_fb = bool(
+                    cg_nodes_fb
+                    and any(int(getattr(cn, "valid_frontier_count", 0) or 0) > 0 for cn in cg_nodes_fb.values())
+                )
                 if (
                     (not should_submit)
                     and (not in_flight_i)
                     and plan_exhausted
-                    and (periodic_only or (not event_a_enabled))
                     and self.current_plans[i] is not None
                     and self.current_plans[i].mode == "EXPLORE"
-                    and getattr(cg, "nodes", None)
+                    and str(getattr(self.current_plans[i], "reason_summary", "")) != "residual_vf_router"
+                    and cg_nodes_fb
                     and len(self.valid_frontiers[i]) > 0
+                    and (has_open_vfr_fb or not self.current_plans[i].target_sequence)
                 ):
+                    old_seq_fb = [int(c) for c in (self.current_plans[i].target_sequence or [])]
                     fb_seq, fb_mp = self._pick_explore_fallback(i, cg, pos_xy)
-                    if fb_seq:
+                    if fb_seq and ((not old_seq_fb) or int(fb_seq[0]) != int(old_seq_fb[0])):
                         self.current_plans[i].target_sequence = fb_seq
-                        self.current_plans[i].macro_path = fb_mp
-                        self.anchor_b_from_first[i] = True
+                        fwd_mp_fb = [pt for pt in fb_mp if math.hypot(pt[0] - pos_xy[0], pt[1] - pos_xy[1]) > 15.0]
+                        self.current_plans[i].macro_path = fwd_mp_fb if fwd_mp_fb else fb_mp
+                        self.anchor_b_from_first[i] = bool(fwd_mp_fb)
                 if should_submit and not self._planner_is_in_flight(i):
                     memories = self._get_reflection_memories(i)
-                    self._submit_async_plan_request(
+                    req_id_sub = self._submit_async_plan_request(
                         robot_id=i,
                         cg=cg,
                         pos_xy=pos_xy,
                         memories=memories,
                         force=False,
                     )
+                    if req_id_sub >= 0 and (not periodic_only) and closure_needed and self._last_fast_closure_step[i] < 0:
+                        self._last_fast_closure_step[i] = int(self.step_count)
             else:
                 raw_inputs = self._build_slow_planner_inputs(
                     i, cg, pos_xy, unsynced_peers=unsynced_peers, closure_needed=closure_needed
@@ -3401,6 +3691,7 @@ class FastSlowEnv:
                 and (self.pair_unsynced[i][k_in] or int(self.last_highbw_sync_matrix[i, k_in]) < 0)
                 for k_in in comp_i
             )
+            pre_merge_last_hbw_row = self.last_highbw_sync_matrix[i].copy()
             any_semantic_merged = False
             if len(comp_i) > 1:
                 self.last_highbw_sync_step[i] = int(self.step_count)
@@ -3439,9 +3730,7 @@ class FastSlowEnv:
                 for k in range(self.n_agent)
                 if k != i
             )
-            if self._prev_any_comm_link[i] and not has_any_link_now:
-                self._pending_rf_blackout_entry[i] = True
-            self._prev_any_comm_link[i] = has_any_link_now
+            self._track_rf_blackout_state(i, has_any_link_now)
 
             if delta_sum > 0:
                 self.robot_beliefs[i] = merged_b.copy()
@@ -3560,8 +3849,28 @@ class FastSlowEnv:
                             "delta_m": delta_sum,
                         }
                     )
-                    if self.reflection_manager is not None and self.enable_reconnect_refl:
-                        force_replan = self._check_event_b_trigger(i, reconnected_with)
+                    if (
+                        self.reflection_manager is not None
+                        and self.enable_reconnect_refl
+                        and self._can_fire_event_b_stage3(i)
+                    ):
+                        meaningful_reconn = self._filter_meaningful_event_b_peers(
+                            robot_id=i,
+                            reconnected_peers=reconnected_with,
+                            pre_merge_last_hbw=pre_merge_last_hbw_row,
+                            delta_m_row=comm_res.delta_m_matrix[i],
+                        )
+                        for peer_m in meaningful_reconn:
+                            pm_i = int(peer_m)
+                            if 0 <= pm_i < len(pre_merge_last_hbw_row):
+                                self._rm_last_sync_step.setdefault(
+                                    (i, pm_i), max(0, int(pre_merge_last_hbw_row[pm_i]))
+                                )
+                        force_replan = (
+                            self._check_event_b_trigger(i, meaningful_reconn)
+                            if meaningful_reconn
+                            else False
+                        )
                         cg_post = self.topo_managers[i].community_graph
                         cur_p_b = self.current_plans[i]
                         target_invalidated = (
@@ -3610,12 +3919,20 @@ class FastSlowEnv:
                                 if fb_seq:
                                     cur_p_b.target_sequence = fb_seq
                                     cur_p_b.macro_path = fb_mp
+                        interval_max_b = max(1, int(self.fs_config.llm.plan_interval_max))
+                        interval_min_b = max(1, min(int(self.fs_config.llm.plan_interval_min), interval_max_b))
+                        adopt_grace_b = max(8, interval_min_b // 2)
                         if (
                             force_replan
                             and hasattr(self.slow_planner, "submit_plan_request")
+                            and self._can_fire_event_b_stage3(i)
                             and (target_invalidated or delta_sum >= 16000)
                             and (self.step_count - self.last_event_b_force_step[i]) >= 22
-                            and (self.step_count - self.last_replan_step[i]) >= 10
+                            and (self.step_count - self.last_replan_step[i]) >= interval_min_b
+                            and (
+                                self.plan_adopted_step[i] <= 0
+                                or (self.step_count - self.plan_adopted_step[i]) >= adopt_grace_b
+                            )
                         ):
                             self.last_event_b_force_step[i] = int(self.step_count)
                             memories = self._get_reflection_memories(i)

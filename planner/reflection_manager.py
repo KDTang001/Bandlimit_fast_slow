@@ -358,13 +358,13 @@ class ReflectionManager:
         closure_trigger = (
             bool(local_frontiers_cleared)
             and bool(has_unsynced_peers)
-            and (step - st.last_closure_trigger_step) >= max(3, self.window_size // 2)
+            and (step - st.last_closure_trigger_step) >= self.window_size
         )
         blockage_trigger = bool(blockage_discovered) and (
             target_community_id != st.last_blockage_cid
-            or (step - st.last_blockage_step) >= 3
+            or (step - st.last_blockage_step) >= max(8, self.window_size)
         )
-        rf_trigger = bool(rf_blackout_entry) and (step - st.last_rf_blackout_step) >= 3
+        rf_trigger = bool(rf_blackout_entry) and (step - st.last_rf_blackout_step) >= max(15, self.window_size)
 
         cleared_trigger = (
             target_community_id is not None
@@ -383,7 +383,7 @@ class ReflectionManager:
             and (progress < self.d_progress_min)
         )
 
-        if closure_trigger or blockage_trigger or rf_trigger or cleared_trigger or stall_trigger:
+        if closure_trigger or blockage_trigger or cleared_trigger or stall_trigger or rf_trigger:
             if closure_trigger:
                 reason = "local_frontiers_cleared"
                 raw_msg = "0 fr, peers unsynced; CLOSURE"
@@ -396,27 +396,28 @@ class ReflectionManager:
                     raw_msg = "Blocked route: reroute"
                 st.last_blockage_cid = target_community_id
                 st.last_blockage_step = step
-            elif rf_trigger:
+            elif cleared_trigger:
+                reason = "target_cleared"
+                raw_msg = f"C{target_community_id} cleared; replan"
+                st.last_cleared_cid = target_community_id
+            elif stall_trigger:
+                reason = "mi_stall"
+                if target_community_id is not None:
+                    raw_msg = f"Stall C{target_community_id} MI={mi_proxy:.2f}"
+                else:
+                    raw_msg = f"Stall MI={mi_proxy:.2f}; replan"
+            else:
                 reason = "rf_blackout_entry"
                 if target_community_id is not None:
                     raw_msg = f"RF blk C{target_community_id}: low sig"
                 else:
                     raw_msg = "RF blackout: low signal"
                 st.last_rf_blackout_step = step
-            elif cleared_trigger:
-                reason = "target_cleared"
-                raw_msg = f"C{target_community_id} cleared; replan"
-                st.last_cleared_cid = target_community_id
-            else:
-                reason = "mi_stall"
-                if target_community_id is not None:
-                    raw_msg = f"Stall C{target_community_id} MI={mi_proxy:.2f}"
-                else:
-                    raw_msg = f"Stall MI={mi_proxy:.2f}; replan"
 
             mem = self.push_memory(raw_msg, robot_id=robot_id, step=step)
             mem_out: Optional[str] = mem if mem else None
-            st.last_plan_or_event_a_step = step
+            if reason != "rf_blackout_entry":
+                st.last_plan_or_event_a_step = step
             st.last_event_a_step = step
             self.event_a_triggers += 1
             return EventAResult(
@@ -725,6 +726,20 @@ class ReflectionManager:
                 teammate_id=tid,
                 disconnected_steps=disc_steps,
                 diagnosis_tag="disabled",
+                teammate_speed_bias=old_bias,
+            )
+
+        if len(pred_set) == 0 and (len(real_set) < 3 or disc_steps < 12):
+            return EventBResult(
+                triggered=False,
+                tom_error=tom_error,
+                predicted_cleared=pred_set,
+                real_cleared=real_set,
+                memory_entry=None,
+                force_replan=False,
+                teammate_id=tid,
+                disconnected_steps=disc_steps,
+                diagnosis_tag="none",
                 teammate_speed_bias=old_bias,
             )
 
